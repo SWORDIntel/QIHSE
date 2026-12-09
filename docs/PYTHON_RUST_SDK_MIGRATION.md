@@ -122,7 +122,11 @@ roots, production keys, or owner-only systemd units. The current
 `--container-test` mode. That mode requires a non-default prefix, data directory,
 keys directory, bind address, client/bus ports, and node index; it implies
 `--no-service --no-launch --no-clean` and refuses to manage host units. Do not run
-it against the production prefix.
+it against the production prefix. In this host-only exercise, Proxmox CT creation
+was blocked by no quorum, so the same checks run in three disposable Docker
+containers on a private bridge; their daemon `PONG`/membership smoke passes, but
+slot agreement remains a known harness failure (`cluster_state:fail`) until the
+installer supplies the complete cluster bootstrap/slot propagation flow.
 
 Required gates are installer dry-run and dependency check, isolated native build,
 three-node start/join, authenticated health and slot agreement, low/high and
