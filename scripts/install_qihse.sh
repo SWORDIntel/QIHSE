@@ -111,6 +111,7 @@ DO_SERVICE=1
 DO_LAUNCH=1
 DRY_RUN=0
 CHECK_DEPENDENCIES_ONLY=0
+CONTAINER_TEST=0
 VERBOSE=1
 
 # ── Usage / Help ──────────────────────────────────────────────────────────────
@@ -147,6 +148,8 @@ Build & Execution Options:
   --clean                  Run 'make clean' before compiling (default: always clean)
   --no-clean               Skip 'make clean' before compiling
   --no-service             Install binaries and keys, but do not create/modify systemd unit
+  --container-test         Disposable LXC/test mode; requires explicit prefix/data/keys/bind/ports/index
+                           and implies --no-service --no-launch --no-clean
   --launch                 Start/restart systemd cluster service immediately (default: enabled)
   --no-launch              Create systemd unit, but leave daemon offline until started manually
   --check-dependencies     Check required runtime libraries and exit without modifying system
@@ -184,6 +187,7 @@ while [ "$#" -gt 0 ]; do
         --clean)             DO_CLEAN=1; shift ;;
         --no-clean)          DO_CLEAN=0; shift ;;
         --no-service)        DO_SERVICE=0; shift ;;
+        --container-test)    CONTAINER_TEST=1; DO_SERVICE=0; DO_LAUNCH=0; DO_CLEAN=0; shift ;;
         --launch)            DO_LAUNCH=1; shift ;;
         --no-launch)         DO_LAUNCH=0; shift ;;
         --check-dependencies) CHECK_DEPENDENCIES_ONLY=1; shift ;;
@@ -198,6 +202,20 @@ while [ "$#" -gt 0 ]; do
             ;;
     esac
 done
+
+if [ "$CONTAINER_TEST" -eq 1 ]; then
+    [ "$PREFIX" != "$DEFAULT_PREFIX" ] || { echo "[ERROR] --container-test requires --prefix" >&2; exit 2; }
+    [ "$DATA_DIR" != "$DEFAULT_DATA_DIR" ] || { echo "[ERROR] --container-test requires --data-dir" >&2; exit 2; }
+    [ "$KEYS_DIR" != "$DEFAULT_KEYS_DIR" ] || { echo "[ERROR] --container-test requires --keys-dir" >&2; exit 2; }
+    [ -n "$BIND_IP" ] || { echo "[ERROR] --container-test requires --bind" >&2; exit 2; }
+    [ "$PORT" != "$DEFAULT_PORT" ] || { echo "[ERROR] --container-test requires --port" >&2; exit 2; }
+    [ "$BUS_PORT" != "$DEFAULT_BUS_PORT" ] || { echo "[ERROR] --container-test requires --bus-port" >&2; exit 2; }
+    [ -n "$NODE_INDEX" ] || { echo "[ERROR] --container-test requires --node-index" >&2; exit 2; }
+    if [ "$DO_SERVICE" -ne 0 ] || [ "$DO_LAUNCH" -ne 0 ]; then
+        echo "[ERROR] container-test cannot manage host services" >&2
+        exit 2
+    fi
+fi
 
 # Fail before credentials, builds, installation or service changes. SQL FTS uses
 # dlopen, so ldd on libqihse alone cannot establish this runtime dependency.

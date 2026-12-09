@@ -19,13 +19,13 @@ These are release instructions, not evidence of test success or deployment.
 The separate LXC exercise is disposable validation, not an owner upgrade. Use fresh
 container IDs, private test keys/data, non-production ports and a private test bridge;
 do not reuse the owner-only units, production prefix, `/opt/qihse-data`, keys or
-backups. The current `scripts/install_qihse.sh` is host-oriented and launches a
-service by default, so it must first gain an explicit container/test mode with
-required prefix/data/bind/port/node-index inputs and `--no-service`/`--no-launch`
-defaults. The test gates are installer dry-run/dependency check, isolated native
-build, three-node join, authenticated health and slot agreement, low/high and
-wrong-SCI negatives, then clean stop/removal and proof that production state was
-unchanged. This does not authorize starting the deferred owners.
+backups. Use the installer only with its explicit `--container-test` mode, which
+requires non-default prefix/data/keys/bind/client-port/bus-port/node-index inputs
+and implies `--no-service --no-launch --no-clean`; it cannot manage host units.
+The test gates are installer dry-run/dependency check, isolated native build,
+three-node join, authenticated health and slot agreement, low/high and wrong-SCI
+negatives, then clean stop/removal and proof that production state was unchanged.
+This does not authorize starting the deferred owners.
 
 ## Deferred three-owner topology
 

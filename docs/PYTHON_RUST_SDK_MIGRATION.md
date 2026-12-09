@@ -118,11 +118,11 @@ The next deployment exercise is a **disposable three-node LXC test only**. It mu
 use fresh container IDs, isolated test data/key directories, non-production ports,
 and a private test bridge; it must not reuse `qihse-node0/1/5`, their owner data
 roots, production keys, or owner-only systemd units. The current
-`scripts/install_qihse.sh` assumes a host install under `/opt/QIHSE`, discovers
-existing `qihse-node*.service` units, and may launch a service by default. Before
-using it in containers, add an explicit container/test mode requiring a prefix,
-data directory, bind address, ports, node index, private test keys, and
-`--no-service`/`--no-launch` defaults. Do not run it against the production prefix.
+`scripts/install_qihse.sh` is host-oriented by default, but now has an explicit
+`--container-test` mode. That mode requires a non-default prefix, data directory,
+keys directory, bind address, client/bus ports, and node index; it implies
+`--no-service --no-launch --no-clean` and refuses to manage host units. Do not run
+it against the production prefix.
 
 Required gates are installer dry-run and dependency check, isolated native build,
 three-node start/join, authenticated health and slot agreement, low/high and
