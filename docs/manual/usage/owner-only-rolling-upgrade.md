@@ -14,6 +14,19 @@ and the complete `make test TEST_JOBS=32` release gate. Python imports, routing 
 slot ownership stay unchanged; stored data requires **no migration or reindex**.
 These are release instructions, not evidence of test success or deployment.
 
+## Disposable three-node LXC test
+
+The separate LXC exercise is disposable validation, not an owner upgrade. Use fresh
+container IDs, private test keys/data, non-production ports and a private test bridge;
+do not reuse the owner-only units, production prefix, `/opt/qihse-data`, keys or
+backups. The current `scripts/install_qihse.sh` is host-oriented and launches a
+service by default, so it must first gain an explicit container/test mode with
+required prefix/data/bind/port/node-index inputs and `--no-service`/`--no-launch`
+defaults. The test gates are installer dry-run/dependency check, isolated native
+build, three-node join, authenticated health and slot agreement, low/high and
+wrong-SCI negatives, then clean stop/removal and proof that production state was
+unchanged. This does not authorize starting the deferred owners.
+
 ## Deferred three-owner topology
 
 The production cluster has **one active owner service per host**: T420 `qihse-node0.service` (A), T320 `qihse-node1.service` (C), and 730xd `qihse-node5-host.service` (B). The three CT successors and six read-only namespace replicas are disabled and must not be re-enabled by an ordinary upgrade. The owners, on-host ports and split B slot remain declared in `scripts/owner_only_unit.py`.

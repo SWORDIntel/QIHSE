@@ -111,3 +111,22 @@ pinned post-switch checks. Do not require three connected owners while the other
 are off or start them to satisfy that check. The
 [owner-only runbook](manual/usage/owner-only-rolling-upgrade.md) preserves the deferred
 multi-host procedure; the [Rust README](../sdks/rust/README.md) retains API details.
+
+## Disposable three-node LXC validation
+
+The next deployment exercise is a **disposable three-node LXC test only**. It must
+use fresh container IDs, isolated test data/key directories, non-production ports,
+and a private test bridge; it must not reuse `qihse-node0/1/5`, their owner data
+roots, production keys, or owner-only systemd units. The current
+`scripts/install_qihse.sh` assumes a host install under `/opt/QIHSE`, discovers
+existing `qihse-node*.service` units, and may launch a service by default. Before
+using it in containers, add an explicit container/test mode requiring a prefix,
+data directory, bind address, ports, node index, private test keys, and
+`--no-service`/`--no-launch` defaults. Do not run it against the production prefix.
+
+Required gates are installer dry-run and dependency check, isolated native build,
+three-node start/join, authenticated health and slot agreement, low/high and
+wrong-SCI negative tests, clean stop/removal, and confirmation that no production
+unit, port, key, store, or backup changed. This is not a production rollout and
+leaves the no-cutover decision unchanged; stored data needs no migration or
+reindex.
