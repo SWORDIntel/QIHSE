@@ -5,6 +5,7 @@ use crate::query::{Row, SimpleQueryMessage, SimpleQueryRow};
 use std::future::Future;
 use std::io;
 use std::pin::Pin;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use tokio::sync::Mutex;
 use tokio_postgres::config::SslMode;
@@ -142,7 +143,7 @@ impl Config {
             closed: false,
             auth_state: AuthState::Authenticated,
         }));
-        Ok((Client { inner }, Connection { task }))
+        Ok((Client { inner, abandoned: Arc::new(AtomicBool::new(false)) }, Connection { task }))
     }
 }
 
@@ -155,6 +156,7 @@ impl Default for Config {
 /// Database client. Calls are serialized on the underlying connection.
 pub struct Client {
     inner: Arc<Mutex<ClientInner>>,
+    abandoned: Arc<AtomicBool>,
 }
 
 struct ClientInner {
@@ -164,6 +166,11 @@ struct ClientInner {
 }
 
 impl Client {
+    /// Create a buffered cursor over this client's authenticated PostgreSQL query path.
+    pub fn cursor(&self) -> crate::pg_cursor::PgCursor<'_> {
+        crate::pg_cursor::PgCursor::new(self)
+    }
+
     /// Create a disconnected client. Use [`Config::connect`] for a usable one.
     pub fn new() -> Self {
         Self {
@@ -172,6 +179,7 @@ impl Client {
                 closed: false,
                 auth_state: AuthState::Unauthenticated,
             })),
+            abandoned: Arc::new(AtomicBool::new(false)),
         }
     }
 
@@ -180,7 +188,8 @@ impl Client {
     /// one without a server handshake.
     pub async fn authenticate(&self, _username: &str, _password: &str) -> Result<(), UwpError> {
         let inner = self.inner.lock().await;
-        if inner.client.is_some() && inner.auth_state == AuthState::Authenticated {
+        if !self.abandoned.load(Ordering::Acquire)
+            && inner.client.is_some() && inner.auth_state == AuthState::Authenticated {
             Ok(())
         } else {
             Err(UwpError::Auth(
@@ -190,11 +199,16 @@ impl Client {
     }
 
     pub async fn is_authenticated(&self) -> bool {
-        self.inner.lock().await.auth_state == AuthState::Authenticated
+        let inner = self.inner.lock().await;
+        !self.abandoned.load(Ordering::Acquire)
+            && inner.auth_state == AuthState::Authenticated
     }
 
     async fn pg_client(&self) -> io::Result<Arc<tokio_postgres::Client>> {
         let inner = self.inner.lock().await;
+        if self.abandoned.load(Ordering::Acquire) {
+            return Err(io::Error::new(io::ErrorKind::NotConnected, "transaction was abandoned"));
+        }
         inner
             .auth_state
             .check(target::SQL)
@@ -265,6 +279,7 @@ impl Client {
         self.batch_execute("BEGIN").await?;
         Ok(Transaction {
             inner: self.inner.clone(),
+            abandoned: self.abandoned.clone(),
             done: false,
         })
     }
@@ -282,7 +297,8 @@ impl Client {
     }
 
     pub fn is_closed(&self) -> bool {
-        self.inner.try_lock().map(|g| g.closed).unwrap_or(false)
+        self.abandoned.load(Ordering::Acquire)
+            || self.inner.try_lock().map(|g| g.closed).unwrap_or(false)
     }
 }
 
@@ -309,11 +325,15 @@ impl Statement {
 /// pooled connection cannot accidentally be reused with an open transaction.
 pub struct Transaction {
     inner: Arc<Mutex<ClientInner>>,
+    abandoned: Arc<AtomicBool>,
     done: bool,
 }
 impl Transaction {
     async fn client(&self) -> io::Result<Arc<tokio_postgres::Client>> {
         let inner = self.inner.lock().await;
+        if self.abandoned.load(Ordering::Acquire) {
+            return Err(io::Error::new(io::ErrorKind::NotConnected, "transaction was abandoned"));
+        }
         inner
             .auth_state
             .check(target::SQL)
@@ -383,6 +403,7 @@ impl Transaction {
 impl Drop for Transaction {
     fn drop(&mut self) {
         if !self.done {
+            self.abandoned.store(true, Ordering::Release);
             if let Ok(mut inner) = self.inner.try_lock() {
                 inner.closed = true;
                 inner.client.take();
@@ -440,12 +461,30 @@ mod tests {
                 closed: false,
                 auth_state: AuthState::Authenticated,
             })),
+            abandoned: Arc::new(AtomicBool::new(false)),
             done: false,
         };
         match transaction.commit_outcome().await {
             CommitOutcome::NotSent(error) => assert_eq!(error.kind(), io::ErrorKind::NotConnected),
             other => panic!("unexpected commit outcome: {other:?}"),
         }
+    }
+
+    #[tokio::test]
+    async fn abandoned_transaction_closes_even_when_lock_is_held() {
+        let client = Client::new();
+        let transaction = Transaction {
+            inner: client.inner.clone(),
+            abandoned: client.abandoned.clone(),
+            done: false,
+        };
+        let guard = client.inner.lock().await;
+        drop(transaction);
+        assert!(client.is_closed());
+        drop(guard);
+        assert!(!client.is_authenticated().await);
+        assert!(matches!(client.simple_query("SELECT 1").await, Err(error)
+            if error.kind() == io::ErrorKind::NotConnected));
     }
 
     #[test]

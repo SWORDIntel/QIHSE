@@ -14,6 +14,7 @@
 #include <unistd.h>
 #include "qihse_auth.h"
 #include "qihse_cluster_slot.h"
+#include "qihse_cluster_ownership.h"
 #include "qihse_kv_store.h"
 #include "aimem_fixture_cleanup.h"
 
@@ -825,9 +826,163 @@ static void run_child(const char* self, const char* phase,
     assert(WIFEXITED(status) && WEXITSTATUS(status) == 0);
 }
 
+/* This test double is used only by the isolated publication-race child. */
+struct qihse_cluster_ct_activation_receipt {
+    qihse_cluster_ownership_txn_t txn;
+};
+
+bool qihse_resp_ct_activation_receipt_validate(
+    const qihse_cluster_ct_activation_receipt_t* receipt,
+    const char* transfer, const char* source, const char* target,
+    const char* source_qkp, const char* target_qkp, const char* generation,
+    uint16_t first, uint16_t last, uint64_t source_lsn, uint64_t epoch,
+    uint64_t* target_lsn, unsigned char checksum[32]) {
+    if (!receipt) return false;
+    const qihse_cluster_ownership_txn_t* t = &receipt->txn;
+    if (strcmp(transfer, t->transfer_id) || strcmp(source, t->source_id) ||
+        strcmp(target, t->target_id) || strcmp(source_qkp, t->source_qkp_id) ||
+        strcmp(target_qkp, t->target_qkp_id) || strcmp(generation, t->generation) ||
+        first != t->start || last != t->end || source_lsn != t->source_lsn ||
+        epoch != t->config_epoch) return false;
+    *target_lsn = t->target_lsn;
+    memcpy(checksum, t->proof_digest, 32u);
+    return true;
+}
+
+typedef struct {
+    const char* data_dir;
+    unsigned conflict;
+    unsigned finalize_calls, check_calls;
+} publish_race_t;
+
+static bool publish_race_peer(void* opaque, const char* node,
+    char out[QIHSE_KV_CT_ID_MAX + 1u]) {
+    (void)opaque;
+    snprintf(out, QIHSE_KV_CT_ID_MAX + 1u, "qkp-%s", node);
+    return true;
+}
+
+static bool publish_race_reserve(void* opaque, qihse_user_t* principal,
+    qihse_cluster_ownership_txn_t* txn, char* err, size_t cap) {
+    (void)opaque; (void)principal; (void)txn; (void)err; (void)cap;
+    return true;
+}
+
+static bool publish_race_check(void* opaque, qihse_user_t* principal,
+    const qihse_cluster_ownership_txn_t* txn, char* err, size_t cap) {
+    publish_race_t* race = opaque;
+    (void)principal; (void)err; (void)cap;
+    assert(txn->phase == QIHSE_OWNERSHIP_FINALIZED);
+    race->check_calls++;
+    return race->conflict != 3u;
+}
+
+static bool publish_race_abort(void* opaque, qihse_user_t* principal,
+    const qihse_cluster_ownership_txn_t* txn, char* err, size_t cap) {
+    (void)opaque; (void)principal; (void)txn; (void)err; (void)cap;
+    return true;
+}
+
+static bool publish_race_finalize(void* opaque, qihse_user_t* principal,
+    const qihse_cluster_ownership_txn_t* txn,
+    const qihse_cluster_ct_activation_receipt_t* receipt, char* err, size_t cap) {
+    publish_race_t* race = opaque;
+    (void)principal; (void)receipt; (void)err; (void)cap;
+    assert(txn->phase == QIHSE_OWNERSHIP_COMMITTED);
+    race->finalize_calls++;
+    qihse_cluster_ownership_txn_t final = *txn;
+    final.phase = QIHSE_OWNERSHIP_FINALIZED;
+    if (race->conflict == 1u) final.target_lsn++;
+    if (race->conflict == 2u) final.proof_digest[0] ^= 1u;
+    /* Advance the real journal between publish's COMMITTED read and append.
+     * Cursor/digest conflicts are SHA-valid records, not corrupt frames. */
+    assert(qihse_cluster_ownership_journal_append_txn(race->data_dir, &final) == 0);
+    return true;
+}
+
+static bool publish_race_count(const qihse_cluster_ownership_txn_t* txn, void* opaque) {
+    (void)txn;
+    (*(unsigned*)opaque)++;
+    return true;
+}
+
+static void publish_race_phase(const char* data_dir) {
+    assert(setenv("QIHSE_DATA_DIR", data_dir, 1) == 0);
+    assert(setenv("QIHSE_FIPS_MODE", "disabled", 1) == 0);
+    assert(qihse_auth_init());
+    assert(qihse_auth_bootstrap_operator("CtTransferOperator1!"));
+    qihse_user_t* op = qihse_auth_authenticate_id(0u, "CtTransferOperator1!");
+    assert(op);
+    qihse_kv_store_t* store = open_store(op);
+    assert(store);
+    for (unsigned conflict = 0; conflict < 4u; conflict++) {
+        qihse_cluster_topology_t* topology = qihse_cluster_topology_create();
+        assert(topology);
+        qihse_cluster_node_t source = {0}, target = {0};
+        strcpy(source.id, "000000000000000000000000000000000000000a");
+        strcpy(target.id, "000000000000000000000000000000000000000b");
+        strcpy(source.host, "127.0.0.1"); strcpy(target.host, "127.0.0.1");
+        source.port = 7500u; target.port = 7501u;
+        source.bus_port = 17500u; target.bus_port = 17501u;
+        source.role = target.role = QIHSE_CLUSTER_NODE_PRIMARY;
+        source.primary_index = target.primary_index = QIHSE_CLUSTER_NODE_NONE;
+        source.healthy = target.healthy = true;
+        source.config_epoch = target.config_epoch = 1u;
+        uint16_t source_index, target_index;
+        assert(qihse_cluster_topology_upsert_node(topology, &source, &source_index));
+        assert(qihse_cluster_topology_upsert_node(topology, &target, &target_index));
+        assert(qihse_cluster_topology_set_local_node(topology, source_index));
+        assert(qihse_cluster_topology_adopt_range(topology, 10u, 12u, source_index, 1u));
+        qihse_cluster_ownership_txn_t txn = {0};
+        snprintf(txn.transfer_id, sizeof(txn.transfer_id), "publish-race-%u", conflict);
+        strcpy(txn.source_id, source.id); strcpy(txn.target_id, target.id);
+        assert(publish_race_peer(NULL, source.id, txn.source_qkp_id));
+        assert(publish_race_peer(NULL, target.id, txn.target_qkp_id));
+        strcpy(txn.generation, "generation-1");
+        strcpy(txn.owner_id, source.id);
+        txn.start = 10u; txn.end = 12u; txn.config_epoch = 2u; txn.source_lsn = 4u;
+        txn.phase = QIHSE_OWNERSHIP_INTENT;
+        assert(qihse_cluster_ownership_journal_append_txn(data_dir, &txn) == 0);
+        txn.phase = QIHSE_OWNERSHIP_PREPARED;
+        assert(qihse_cluster_ownership_journal_append_txn(data_dir, &txn) == 0);
+        txn.phase = QIHSE_OWNERSHIP_COMMITTED;
+        strcpy(txn.owner_id, target.id);
+        txn.target_lsn = 6u; memset(txn.proof_digest, 7, sizeof(txn.proof_digest));
+        assert(qihse_cluster_ownership_journal_append_txn(data_dir, &txn) == 0);
+        qihse_cluster_ct_activation_receipt_t receipt = {.txn = txn};
+        publish_race_t race = {.data_dir = data_dir, .conflict = conflict};
+        qihse_cluster_ownership_context_t context = {
+            .topology = topology, .store = store, .principal = op,
+            .peer_id = publish_race_peer, .range_authority_context = &race,
+            .range_reserve = publish_race_reserve,
+            .range_check_reserved = publish_race_abort,
+            .range_finalize = publish_race_finalize,
+            .range_check_finalized = publish_race_check,
+            .range_abort = publish_race_abort
+        };
+        char err[256] = {0};
+        bool ok = qihse_cluster_ownership_transfer_publish(&context,
+            txn.transfer_id, &receipt, err, sizeof(err));
+        assert(ok == (conflict == 0u));
+        assert(race.finalize_calls == 1u);
+        assert(race.check_calls == (conflict == 0u || conflict == 3u ? 1u : 0u));
+        uint16_t owner;
+        assert(qihse_cluster_topology_get_slot(topology, 10u, &owner, NULL, NULL));
+        assert(owner == (ok ? target_index : source_index));
+        unsigned count = 0u; bool unresolved = true;
+        assert(qihse_cluster_ownership_journal_replay_txn(data_dir,
+            publish_race_count, &count, &unresolved) == (int)((conflict + 1u) * 4u));
+        assert(count == (conflict + 1u) * 4u && !unresolved);
+        qihse_cluster_topology_destroy(topology);
+    }
+    qihse_kv_store_destroy(store);
+}
+
 int main(int argc, char** argv) {
     if (argc == 4) {
-        if (!strncmp(argv[1], "custody-", 8u))
+        if (!strcmp(argv[1], "publish-race"))
+            publish_race_phase(argv[2]);
+        else if (!strncmp(argv[1], "custody-", 8u))
             custody_phase(argv[1], argv[2]);
         else child_phase(argv[1], argv[2], argv[3]);
         return 0;
@@ -844,7 +999,10 @@ int main(int argc, char** argv) {
     assert(mkdir(source_dir, 0700) == 0);
     assert(mkdir(target_dir, 0700) == 0);
     if (!large) {
-        char custody_dir[4096], cut_dir[4096];
+        char custody_dir[4096], cut_dir[4096], publish_dir[4096];
+        path_join(publish_dir, base, "publish-race");
+        assert(mkdir(publish_dir, 0700) == 0);
+        run_child(argv[0], "publish-race", publish_dir, base);
         path_join(custody_dir, base, "custody-source");
         path_join(cut_dir, base, "custody-cut");
         assert(mkdir(custody_dir, 0700) == 0 && mkdir(cut_dir, 0700) == 0);

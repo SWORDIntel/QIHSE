@@ -2239,8 +2239,33 @@ bool qihse_cluster_ownership_transfer_publish(
         qihse_cluster_ownership_txn_t finalized = txn;
         finalized.phase = QIHSE_OWNERSHIP_FINALIZED;
         if (qihse_cluster_ownership_journal_append_txn(data_dir, &finalized) != 0) {
-            set_error(err, err_cap, "target activation is verified but FINALIZED publication evidence failed");
-            return false;
+            /* Reconciliation may have published FINALIZED after our COMMITTED
+             * read. Accept only the complete durable result we intended. */
+            find_txn_t durable = {.transfer_id = txn.transfer_id};
+            bool unresolved = false;
+            if (qihse_cluster_ownership_journal_replay_txn(
+                    data_dir, find_txn_cb, &durable, &unresolved) < 0 ||
+                !durable.found || durable.txn.phase != QIHSE_OWNERSHIP_FINALIZED ||
+                strcmp(durable.txn.transfer_id, finalized.transfer_id) ||
+                strcmp(durable.txn.source_id, finalized.source_id) ||
+                strcmp(durable.txn.target_id, finalized.target_id) ||
+                strcmp(durable.txn.source_qkp_id, finalized.source_qkp_id) ||
+                strcmp(durable.txn.target_qkp_id, finalized.target_qkp_id) ||
+                strcmp(durable.txn.generation, finalized.generation) ||
+                strcmp(durable.txn.lane_id, finalized.lane_id) ||
+                strcmp(durable.txn.next_generation, finalized.next_generation) ||
+                strcmp(durable.txn.owner_id, finalized.owner_id) ||
+                durable.txn.start != finalized.start || durable.txn.end != finalized.end ||
+                durable.txn.config_epoch != finalized.config_epoch ||
+                durable.txn.source_lsn != finalized.source_lsn ||
+                durable.txn.target_lsn != finalized.target_lsn ||
+                CRYPTO_memcmp(durable.txn.slot_bitmap, finalized.slot_bitmap,
+                    sizeof(finalized.slot_bitmap)) ||
+                CRYPTO_memcmp(durable.txn.proof_digest, finalized.proof_digest,
+                    sizeof(finalized.proof_digest))) {
+                set_error(err, err_cap, "target activation is verified but FINALIZED publication evidence failed");
+                return false;
+            }
         }
         txn = finalized;
     }

@@ -811,6 +811,12 @@ static bson_t* reply_document(const uint8_t* frame, size_t len) {
     size_t off = 0;
     bson_t* doc = mongo_msg_get_document(&msg, &off);
     assert(doc != NULL);
+    if (msg.opcode == MONGO_OP_MSG) {
+        assert(len == 21 + bson_size(doc));
+    } else {
+        assert(msg.opcode == MONGO_OP_REPLY);
+        assert(len == 36 + bson_size(doc));
+    }
     return doc;
 }
 

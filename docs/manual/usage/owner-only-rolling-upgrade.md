@@ -1,10 +1,26 @@
 # Three-owner in-place rolling upgrade
 
+## Current release scope: THIS PC ONLY
+
+Other owners are currently off. Any installed runtime switch for this release is
+limited to **this PC**; multi-host rolling upgrade is deferred. The three-host
+topology and procedure below are retained for that future operation, not a command
+to start or upgrade the other owners now. Do not require three connected owners
+for the current local-only acceptance check.
+
+Follow the [canonical Python/Rust SDK migration note](../../PYTHON_RUST_SDK_MIGRATION.md)
+for compatibility, isolated native build, downstream Rust rebuild, focused tests
+and the complete `make test TEST_JOBS=32` release gate. Python imports, routing and
+slot ownership stay unchanged; stored data requires **no migration or reindex**.
+These are release instructions, not evidence of test success or deployment.
+
+## Deferred three-owner topology
+
 The production cluster has **one active owner service per host**: T420 `qihse-node0.service` (A), T320 `qihse-node1.service` (C), and 730xd `qihse-node5-host.service` (B). The three CT successors and six read-only namespace replicas are disabled and must not be re-enabled by an ordinary upgrade. The owners, on-host ports and split B slot remain declared in `scripts/owner_only_unit.py`.
 
 `${QIHSE_RUNTIME_ROOT}` is the service-facing runtime path. On T320 it is a symlink to the **same physical ZFS installation** at the lowercase path; that alias is not a second deployment. Do not move the mounted dataset as part of a rolling binary upgrade. The old CT-backed data directories, sealed off-host records and root-only owner-data backups are rollback evidence, **not** active installations. This owner-only mode does not provide off-host CT durability.
 
-## Git-first, one host at a time
+## Deferred procedure: Git-first, one host at a time
 
 1. Push the signed change to `main`, then fast-forward the source checkout on each host with `git pull --ff-only origin main`. Leave the running runtime untouched until that host's native build passes. The source checkout may be separate from the runtime directory.
 2. Build on each host with `make build-native`. On a GCC installation that needs the system BFD linker for both linkers, use `make build-native CC='gcc -fuse-ld=bfd' CXX='g++ -fuse-ld=bfd'`. Test the matching new daemon and library with `ldd -r` before replacing either. Keep a host-local copy of the previous runtime files; replace the daemon, CLI and library together via temporary files and atomic renames. Never copy a library from another host's native build.
@@ -24,4 +40,4 @@ The production cluster has **one active owner service per host**: T420 `qihse-no
 
 The versioned owner-only manifest does not change the QKP protocol or on-disk format. **No additional stored-data migration or reindex is required** for this configuration-only upgrade: the currently active owner-only stores were previously populated using authenticated `BACKUP_OWNER_DATA` exports into fresh CT-disabled directories. A future host without those stores must follow an authenticated, quiesced owner-data backup/restore procedure before installing the owner-only unit. Do not point the owner-only unit at an old CT-enabled store or delete its CT state by hand.
 
-Focused validation: `make test-owner-only-unit`, `make check`, and the affected backup/cluster tests. Follow the operator's test-duration instructions; do not imply a full suite ran when it did not.
+Focused manifest validation: `make test-owner-only-unit`, `make check`, and the affected backup/cluster tests. These do not replace the complete release gate `make test TEST_JOBS=32`. Follow the operator's test-duration instructions; do not imply a full suite ran when it did not.

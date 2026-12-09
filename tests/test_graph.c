@@ -10,6 +10,7 @@
 #include <errno.h>
 #include <math.h>
 #include <sys/stat.h>
+#include <signal.h>
 #include <sys/wait.h>
 #include <unistd.h>
 
@@ -578,7 +579,10 @@ static void test_ingest_rejects_bad_jsonl_and_limits(void) {
     ASSERT(qihse_graph_ingest_vertices_json(g, fifo, true, &errors) == -1,
            "non-seekable input unexpectedly parsed through seek-based loader");
     int status = 0;
-    ASSERT(waitpid(writer, &status, 0) == writer && WIFEXITED(status) && WEXITSTATUS(status) == 0,
+    ASSERT(waitpid(writer, &status, 0) == writer &&
+           ((WIFEXITED(status) && WEXITSTATUS(status) == 0) ||
+            /* The reader may close before the buffered FIFO write completes. */
+            (WIFSIGNALED(status) && WTERMSIG(status) == SIGPIPE)),
            "FIFO writer failed");
     ASSERT(errors == 1 && qihse_graph_vertex_count(g) == 0,
            "non-seekable input partially modified graph");

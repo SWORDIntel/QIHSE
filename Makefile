@@ -524,7 +524,7 @@ test-machine-auth: lib
 	$(CC) $(CFLAGS) -o tests/test_machine_auth tests/test_machine_auth.c -L. -lqihse $(LDFLAGS)
 	LD_LIBRARY_PATH=. ./tests/test_machine_auth
 
-.PHONY: test-admin-cli test-admin-protocol test-admin-protocol-sanitize
+.PHONY: test-admin-cli test-admin-protocol test-admin-protocol-sanitize test-rust-qkp-negative-bin
 test-admin-protocol: lib
 	$(CC) $(CFLAGS) -o tests/test_admin_protocol tests/test_admin_protocol.c -L. -lqihse $(LDFLAGS)
 	LD_LIBRARY_PATH=. ./tests/test_admin_protocol
@@ -533,9 +533,12 @@ test-admin-protocol-sanitize: lib
 	$(CC) $(filter-out -O3,$(CFLAGS)) -O1 -g -fsanitize=address,undefined -fno-omit-frame-pointer -o tests/test_admin_protocol_sanitize tests/test_admin_protocol.c -L. -lqihse $(LDFLAGS)
 	LD_LIBRARY_PATH=. ./tests/test_admin_protocol_sanitize
 
-test-admin-cli: admin-cli redis-server test-admin-protocol
+test-rust-qkp-negative-bin: lib
+	cargo build --locked --offline --manifest-path sdks/rust/Cargo.toml --features qkp-admin-auth-preview --bin qkp_admin_negative --jobs 30
+
+test-admin-cli: admin-cli redis-server test-admin-protocol test-rust-qkp-negative-bin
 	$(CC) $(CFLAGS) -o tests/test_qkp_admin tests/test_qkp_admin.c -L. -lqihse $(LDFLAGS)
-	LD_LIBRARY_PATH=. ./tests/test_qkp_admin
+	QIHSE_RUST_ADMIN_NEGATIVE_BIN=sdks/rust/target/debug/qkp_admin_negative LD_LIBRARY_PATH=. ./tests/test_qkp_admin
 
 test-serial: test-admin-cli
 
@@ -1691,7 +1694,7 @@ test-trinary-trie-foreach:
 	$(CC) $(CFLAGS) -UNDEBUG -Wl,--wrap=malloc -o tests/test_trinary_trie_foreach tests/test_trinary_trie_foreach.c algorithms/qihse_trinary_trie.c
 	./tests/test_trinary_trie_foreach
 
-test-serial: test-public-api-install test-sql-cpp-headers test-python-pg-tls test-rust-pg-tls test-machine-token-refresh
+test-serial: test-public-api-install test-sql-cpp-headers test-python-pg-tls test-rust-pg-tls test-rust-sdk test-rust-qkp-preview test-machine-token-refresh
 test-parallel: lib admin-cli redis-server cluster-daemon tests/gold/gold_runner $(GOLD_WORKLOAD_BINS)
 	GOLD_PACK='$(GOLD_PACK)' python3 tests/run_parallel_suite.py $(if $(TEST_JOBS),--jobs $(TEST_JOBS))
 
@@ -1706,7 +1709,7 @@ test-pgwire-app-compat:
 	python3 -c 'import pytest, psycopg2, psycopg, asyncpg'
 	python3 -m pytest -q tests/test_pgwire_app_compat.py tests/test_pgwire_numeric.py
 
-.PHONY: test-sql-cpp-headers test-python-pg-tls test-rust-pg-tls test-machine-token-refresh
+.PHONY: test-sql-cpp-headers test-python-pg-tls test-rust-pg-tls test-rust-sdk test-rust-qkp-preview test-machine-token-refresh
 test-sql-cpp-headers: lib
 	python3 tests/test_sql_cpp_headers.py
 
@@ -1715,6 +1718,12 @@ test-python-pg-tls:
 
 test-rust-pg-tls:
 	python3 -m pytest -q sdks/rust/tests/test_tls.py
+
+test-rust-sdk:
+	cargo test --locked --offline --manifest-path sdks/rust/Cargo.toml --jobs 30
+
+test-rust-qkp-preview: lib
+	LD_LIBRARY_PATH="$(CURDIR)$${LD_LIBRARY_PATH:+:$${LD_LIBRARY_PATH}}" cargo test --locked --offline --manifest-path sdks/rust/Cargo.toml --features qkp-admin-auth-preview --jobs 30
 
 test-machine-token-refresh: lib
 	python3 tests/test_machine_token_refresh.py
@@ -2049,9 +2058,13 @@ test-mongo-wire: lib
 # denied every access form — query, direct-ID, enumeration, aggregate, update,
 # delete, drop, handle materialisation, NULL context, forged labels, and the
 # same over a real socket — with no protected payload byte in any reply.
-test-mongo-wire-security: lib
+.PHONY: test-rust-mongo-negative-bin
+test-rust-mongo-negative-bin:
+	cargo build --locked --offline --manifest-path sdks/rust/Cargo.toml --bin mongo_negative --jobs 30
+
+test-mongo-wire-security: lib test-rust-mongo-negative-bin
 	$(CC) $(CFLAGS) -o tests/test_mongo_wire_security tests/test_mongo_wire_security.c -L. -lqihse $(LDFLAGS)
-	LD_LIBRARY_PATH=. ./tests/test_mongo_wire_security
+	QIHSE_RUST_MONGO_NEGATIVE_BIN=sdks/rust/target/debug/mongo_negative LD_LIBRARY_PATH=. ./tests/test_mongo_wire_security
 
 test-repl: lib
 	$(CC) $(CFLAGS) -o tests/test_repl tests/test_repl.c -L. -lqihse $(LDFLAGS)

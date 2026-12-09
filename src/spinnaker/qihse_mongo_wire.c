@@ -2916,7 +2916,7 @@ static int mongo_send_reply(int fd, int32_t request_id, int32_t response_to,
     const uint8_t* ddata = bson_data(doc);
     if (!ddata || dlen == 0 || dlen > MONGO_MAX_BSON_SIZE) return -1;
     size_t head = (opcode == MONGO_OP_REPLY) ? 36u : 21u;
-    size_t total = 16u + head + dlen;
+    size_t total = head + dlen;
     uint8_t* frame = (uint8_t*)malloc(total);
     if (!frame) return -1;
     mongo_wr_i32(frame, (int32_t)total);

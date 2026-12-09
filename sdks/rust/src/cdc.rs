@@ -1,8 +1,8 @@
 //! CDC (Change Data Capture) client for QIHSE
 
+use std::io::{self, ErrorKind};
 use std::sync::Arc;
 use std::sync::Mutex;
-use std::thread;
 
 /// CDC event operation type
 #[derive(Debug, Clone)]
@@ -35,19 +35,12 @@ pub type CdcCallback = Arc<dyn Fn(CdcEvent) + Send + Sync>;
 
 /// CDC client
 pub struct CdcClient {
-    host: String,
-    port: u16,
     subscriptions: Mutex<Vec<(String, CdcCallback)>>,
-    running: Mutex<bool>,
 }
 
 impl CdcClient {
-    pub fn new(host: &str, port: u16) -> Self {
-        CdcClient {
-            host: host.to_string(), port,
-            subscriptions: Mutex::new(Vec::new()),
-            running: Mutex::new(false),
-        }
+    pub fn new(_host: &str, _port: u16) -> Self {
+        CdcClient { subscriptions: Mutex::new(Vec::new()) }
     }
 
     pub fn subscribe<F>(&self, name: &str, callback: F)
@@ -61,17 +54,15 @@ impl CdcClient {
         subs.retain(|(n, _)| n != name);
     }
 
-    pub fn start_blocking(&self) {
-        *self.running.lock().unwrap() = true;
-        // In real implementation, connect and receive events
-        while *self.running.lock().unwrap() {
-            thread::sleep(std::time::Duration::from_millis(100));
-        }
+    /// CDC transport is unavailable; no connection or callback is started.
+    pub fn start_blocking(&self) -> io::Result<()> {
+        Err(io::Error::new(ErrorKind::Unsupported, "CDC transport is unavailable"))
     }
 
-    pub fn stop(&self) {
-        *self.running.lock().unwrap() = false;
-    }
+    pub fn stop(&self) {}
 
-    pub fn get_lsn(&self) -> u64 { 0 }
+    /// No server LSN can be reported without an authenticated CDC transport.
+    pub fn get_lsn(&self) -> io::Result<u64> {
+        Err(io::Error::new(ErrorKind::Unsupported, "CDC LSN is unavailable"))
+    }
 }

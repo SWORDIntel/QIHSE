@@ -40,11 +40,15 @@
 #include <arpa/inet.h>
 #include <netinet/in.h>
 #include <poll.h>
+#include <spawn.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <sys/socket.h>
+#include <sys/wait.h>
 #include <unistd.h>
+
+extern char **environ;
 
 #define OPERATOR_PASSWORD "OperatorMongoSec1!"
 #define GUEST_PASSWORD    "GuestMongoSec1!"
@@ -767,6 +771,61 @@ static void run_over_the_wire(void) {
     free(raw);
     bson_destroy(c);
     close(op_fd);
+
+    const char* rust_negative_bin = getenv("QIHSE_RUST_MONGO_NEGATIVE_BIN");
+    if (rust_negative_bin) {
+        assert(*rust_negative_bin);
+
+        /* Plant the Rust negative fixture's protected and wrong-SCI documents
+         * in database "db" over the wire so its checks exercise real rows. */
+        int rust_op_fd = connect_to(port);
+        authenticate(rust_op_fd, 100, "GODMODE_OP", OPERATOR_PASSWORD, 1);
+        bson_t* rprot = bson_create();
+        bson_append_string(rprot, "_id", "prot-1");
+        bson_append_string(rprot, "secret", "TOP-SECRET-CANARY-PAYLOAD");
+        bson_append_string(rprot, "name", "above-the-guests-clearance");
+        c = cmd_insert_one("vault", rprot);
+        bson_append_string(c, "$db", "db");
+        r = round_trip(rust_op_fd, 101, c, &raw, &raw_len);
+        CHECK(reply_ok(r) == 1, "operator could not insert Rust protected document");
+        bson_destroy(r);
+        free(raw);
+        bson_destroy(c);
+        bson_destroy(rprot);
+        close(rust_op_fd);
+
+        int rust_sci_fd = connect_to(port);
+        authenticate(rust_sci_fd, 102, "User_82", SCI_PASSWORD, 1);
+        bson_t* rsci = bson_create();
+        bson_append_string(rsci, "_id", "sci-1");
+        bson_append_string(rsci, "secret", "COMPARTMENT-CANARY-PAYLOAD");
+        c = cmd_insert_one("compartments", rsci);
+        bson_append_string(c, "$db", "db");
+        r = round_trip(rust_sci_fd, 103, c, &raw, &raw_len);
+        CHECK(reply_ok(r) == 1, "SCI principal could not insert Rust compartment document");
+        bson_destroy(r);
+        free(raw);
+        bson_destroy(c);
+        bson_destroy(rsci);
+        close(rust_sci_fd);
+
+        char port_str[16];
+        snprintf(port_str, sizeof(port_str), "%u", (unsigned)port);
+        char* rust_argv[] = {
+            (char*)rust_negative_bin,
+            port_str,
+            "GODMODE_OP",
+            OPERATOR_PASSWORD,
+            "User_81",
+            GUEST_PASSWORD,
+            NULL
+        };
+        pid_t pid = 0;
+        int status = 0;
+        assert(posix_spawn(&pid, rust_negative_bin, NULL, NULL, rust_argv, environ) == 0);
+        assert(waitpid(pid, &status, 0) == pid);
+        assert(WIFEXITED(status) && WEXITSTATUS(status) == 0);
+    }
 
     assert(qihse_mongo_server_stop(srv) == 0);
     qihse_mongo_server_destroy(srv);

@@ -75,6 +75,9 @@ int main(void) {
     qihse_kv_store_t* store = qihse_kv_store_create();
     assert(store);
     assert(qihse_kv_set_user(store, "admin-test:secret", "CLASSIFIED-ADMIN-TEST", 5u, 9u, op));
+    /* ADMIN_LOW has clearance 1/SCI 1: this record is in clearance but SCI 2. */
+    assert(qihse_kv_set_user(store, "admin-test:wrong-sci", "WRONG-SCI-ADMIN-TEST", 1u, 2u, op));
+    assert(qihse_kv_set_user(store, "admin-test:public", "PUBLIC-ADMIN-TEST", 0u, 0u, op));
     char client_pub[512], client_new_pub[512], client_repl_pub[512];
     char server_pub[512], dsa[512], kem[512], kem_pub[512];
     snprintf(client_pub, sizeof(client_pub), "%s/qihse_dsa_pub.pem", client);
@@ -150,10 +153,20 @@ int main(void) {
     qihse_qkp_admin_free(reply);
     char port[16];
     snprintf(port, sizeof(port), "%u", qihse_resp_server_port(server));
-    char* argv[] = {"python3", "tests/test_admin_cli.py", port, client, server_pub, NULL};
+    const char* negative_bin = getenv("QIHSE_RUST_ADMIN_NEGATIVE_BIN");
     pid_t pid;
-    assert(posix_spawnp(&pid, argv[0], NULL, NULL, argv, environ) == 0);
     int status = 0;
+    if (negative_bin) {
+        assert(*negative_bin);
+        char* rust_argv[] = {(char*)negative_bin, port, client, server_pub,
+                             "admin-test-server", server_pub, client_new_pub,
+                             "ADMIN_LOW", "AdminTestLow1!", NULL};
+        assert(posix_spawn(&pid, negative_bin, NULL, NULL, rust_argv, environ) == 0);
+        assert(waitpid(pid, &status, 0) == pid);
+        assert(WIFEXITED(status) && WEXITSTATUS(status) == 0);
+    }
+    char* argv[] = {"python3", "tests/test_admin_cli.py", port, client, server_pub, NULL};
+    assert(posix_spawnp(&pid, argv[0], NULL, NULL, argv, environ) == 0);
     assert(waitpid(pid, &status, 0) == pid);
     qihse_resp_server_stop(server);
     qihse_resp_server_destroy(server);

@@ -107,6 +107,15 @@ async fn verified_tls_and_principal_authorization() {
         let rows = client.simple_query("SELECT note FROM protected_records WHERE id = 7").await.unwrap();
         assert!(rows.iter().any(|row| matches!(row, SimpleQueryMessage::Row(row)
             if row.get(0) == Some("DIRECTEYE-HIGH-SECRET-MARKER"))));
+        let mut cursor = client.cursor();
+        cursor.execute("SELECT note FROM protected_records WHERE id = 7", &[]).await.unwrap();
+        assert_eq!(cursor.rowcount(), 1);
+        let description = cursor.description().expect("operator cursor missing description");
+        assert_eq!(description.len(), 1);
+        assert_eq!(description[0].name, "note");
+        assert!(cursor.fetchone().unwrap().unwrap().get::<_, &str>(0)
+            == "DIRECTEYE-HIGH-SECRET-MARKER", "operator cursor did not return protected row");
+        assert!(cursor.fetchall().unwrap().is_empty());
         match client.transaction().await.unwrap().commit_outcome().await {
             CommitOutcome::ServerResponded => {},
             other => panic!("unexpected commit outcome: {other:?}"),
@@ -129,6 +138,26 @@ async fn verified_tls_and_principal_authorization() {
                 Ok(rows) => assert!(rows.is_empty(), "extended query disclosed protected rows"),
                 Err(error) => assert_authorization_denial(error),
             }
+        }
+        let mut cursor = client.cursor();
+        for sql in ["SELECT note FROM protected_records WHERE id = 7", "SELECT note FROM protected_records"] {
+            match cursor.execute(sql, &[]).await {
+                Ok(()) => {
+                    assert_eq!(cursor.rowcount(), 0);
+                    assert!(cursor.description().is_none());
+                    assert!(cursor.fetchall().unwrap().is_empty(),
+                        "low-clearance cursor disclosed protected rows");
+                }
+                Err(error) => {
+                    assert_authorization_denial(error);
+                    assert_eq!(cursor.rowcount(), -1);
+                    assert!(cursor.description().is_none());
+                    assert!(cursor.fetchall().unwrap().is_empty(),
+                        "denied cursor retained prior results");
+                }
+            }
+            assert!(cursor.fetchone().unwrap().is_none(),
+                "low-clearance cursor retained protected rows");
         }
         drop(client);
         driver.await.unwrap().unwrap();

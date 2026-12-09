@@ -5,6 +5,19 @@ edition = "2021"
 description = "tokio-postgres-compatible Rust SDK for QIHSE"
 license = "MIT"
 
+[features]
+# Opt-in authenticated QKP admin session; run the loopback authorization negative fixture.
+qkp-admin-auth-preview = []
+
+[[bin]]
+name = "qkp_admin_negative"
+path = "src/bin/qkp_admin_negative.rs"
+required-features = ["qkp-admin-auth-preview"]
+
+[[bin]]
+name = "mongo_negative"
+path = "src/bin/mongo_negative.rs"
+
 [dependencies]
 tokio = { version = "1", features = ["full"] }
 bytes = "1"

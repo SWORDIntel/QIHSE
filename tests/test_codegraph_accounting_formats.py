@@ -157,6 +157,19 @@ def assert_block_categories(report: dict, account: dict, directory: Path) -> Non
         assert actual == authorized, (actual, authorized)
 
 
+def allocated_sample(paths: list[Path]) -> dict[Path, int]:
+    return {path: path.stat().st_blocks * 512 for path in paths}
+
+
+def assert_observed_allocation(value: int, paths: list[Path],
+                               before: dict[Path, int], after: dict[Path, int]) -> None:
+    # ZFS can settle physical allocation without a file write; a stable
+    # st_blocks sample requires exact equality, a changing one bounds the read.
+    low = sum(min(before[path], after[path]) for path in paths)
+    high = sum(max(before[path], after[path]) for path in paths)
+    assert low <= value <= high, (value, low, high)
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--binary', type=Path, required=True)
@@ -215,7 +228,6 @@ def main() -> None:
                     value['name'] = 'target_v2'
             write_records(source, rows)
             invoke(fmt, 'import', '--input', str(source), '--storage-format', fmt)
-            report = invoke(fmt, 'stats'); section_sum(report, fmt)
             directory = (Path(environments[fmt]['XDG_STATE_HOME'])/'qihse/codegraph'/
                          hashlib.sha256(os.fsencode(repo)).hexdigest())
             manifest = json.loads((directory/'current.json').read_text())
@@ -236,25 +248,31 @@ def main() -> None:
                 assert SENTINEL not in result.stdout + result.stderr
                 return json.loads(result.stdout)
 
+            fixture_files = list(blocks.glob('*.qgb'))
             with (directory/'.storage.lock').open('r+b') as lease:
                 fcntl.flock(lease, fcntl.LOCK_SH)
+                before = allocated_sample(fixture_files)
                 current_only = helper('account', current)
                 previous_only = helper('account', previous)
                 union = helper('account', current, previous)
+                report = invoke(fmt, 'stats'); section_sum(report, fmt)
+                after = allocated_sample(fixture_files)
             expected = generation_account(report)
+            for account in (union, expected):
+                assert_observed_allocation(account['referenced_allocated_bytes'], fixture_files,
+                                           before, after)
             # The authenticated Operator helper has complete coverage; guest
             # CLI totals stay deliberately incomplete to avoid existence leaks.
             assert union['coverage_complete'] and not expected['coverage_complete'], expected
-            for key in ('referenced_blocks', 'referenced_bytes', 'referenced_allocated_bytes'):
+            for key in ('referenced_blocks', 'referenced_bytes'):
                 assert expected[key] == union[key], (key, expected, union)
             assert current_only['referenced_blocks'] + previous_only['referenced_blocks'] > union['referenced_blocks']
             assert current_only['referenced_bytes'] + previous_only['referenced_bytes'] > union['referenced_bytes']
-            assert_block_categories(report, union, blocks)
+            assert_block_categories(report, expected, blocks)
             if 'required_current_generation_bytes' in report:
                 assert report['required_current_generation_bytes'] == current.stat().st_size + current_only['referenced_bytes']
                 assert report['referenced_current_block_bytes'] == current_only['referenced_bytes']
             assert not report['storage_accounting']['historical_authorization_complete'], report
-            fixture_files = list(blocks.glob('*.qgb'))
             assert len(fixture_files) == union['referenced_blocks']
             assert sum(p.stat().st_size for p in fixture_files) == union['referenced_bytes']
             # Unknown files are not managed block records. Their bytes must
@@ -271,8 +289,19 @@ def main() -> None:
                 fcntl.flock(lease, fcntl.LOCK_EX)
                 unknown.unlink()
                 public = helper('orphan-public')
-            public_report = invoke(fmt, 'stats')
+            public_files = list(blocks.glob('*.qgb'))
+            orphan_files = list(set(public_files) - set(fixture_files))
+            with (directory/'.storage.lock').open('r+b') as lease:
+                fcntl.flock(lease, fcntl.LOCK_SH)
+                before = allocated_sample(public_files)
+                public_report = invoke(fmt, 'stats')
+                after = allocated_sample(public_files)
             public_account = generation_account(public_report)
+            assert len(orphan_files) == public['new_blocks']
+            assert_observed_allocation(public_account['referenced_allocated_bytes'], fixture_files,
+                                       before, after)
+            assert_observed_allocation(public_account['orphan_allocated_bytes'], orphan_files,
+                                       before, after)
             assert public_account['orphan_blocks'] == public['new_blocks'] > 0
             assert public_account['orphan_bytes'] == public['new_block_bytes']
             assert not public_account['coverage_complete']
@@ -281,12 +310,19 @@ def main() -> None:
                 fcntl.flock(lease, fcntl.LOCK_EX)
                 protected = helper('orphan-protected')
             assert protected['new_blocks'] > 0
-            protected_report = invoke(fmt, 'stats')
+            with (directory/'.storage.lock').open('r+b') as lease:
+                fcntl.flock(lease, fcntl.LOCK_SH)
+                before = allocated_sample(public_files)
+                protected_report = invoke(fmt, 'stats')
+                after = allocated_sample(public_files)
             protected_account = generation_account(protected_report)
             assert not protected_account['coverage_complete']
-            for key in ('referenced_blocks', 'referenced_bytes', 'referenced_allocated_bytes',
-                        'orphan_blocks', 'orphan_bytes', 'orphan_allocated_bytes'):
+            for key in ('referenced_blocks', 'referenced_bytes', 'orphan_blocks', 'orphan_bytes'):
                 assert protected_account[key] == public_account[key], (key, protected_account, public_account)
+            assert_observed_allocation(protected_account['referenced_allocated_bytes'], fixture_files,
+                                       before, after)
+            assert_observed_allocation(protected_account['orphan_allocated_bytes'], orphan_files,
+                                       before, after)
             assert_block_categories(protected_report, protected_account, blocks)
             # Protected or malformed block files must not leak through the
             # generic directory recursion's "other" category either.
