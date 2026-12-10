@@ -112,25 +112,23 @@ are off or start them to satisfy that check. The
 [owner-only runbook](manual/usage/owner-only-rolling-upgrade.md) preserves the deferred
 multi-host procedure; the [Rust README](../sdks/rust/README.md) retains API details.
 
-## Disposable three-node LXC validation
+## Disposable three-node Docker validation
 
-The next deployment exercise is a **disposable three-node LXC test only**. It must
-use fresh container IDs, isolated test data/key directories, non-production ports,
-and a private test bridge; it must not reuse `qihse-node0/1/5`, their owner data
-roots, production keys, or owner-only systemd units. The current
-`scripts/install_qihse.sh` is host-oriented by default, but now has an explicit
-`--container-test` mode. That mode requires a non-default prefix, data directory,
-keys directory, bind address, client/bus ports, and node index; it implies
-`--no-service --no-launch --no-clean` and refuses to manage host units. Do not run
-it against the production prefix. In this host-only exercise, Proxmox CT creation
-was blocked by no quorum, so the same checks run in three disposable Docker
-containers on a private bridge; their daemon `PONG`/membership smoke passes, but
-slot agreement remains a known harness failure (`cluster_state:fail`) until the
-installer supplies the complete cluster bootstrap/slot propagation flow.
+When Proxmox quorum is unavailable, use the **disposable Docker fallback only**:
 
-Required gates are installer dry-run and dependency check, isolated native build,
-three-node start/join, authenticated health and slot agreement, low/high and
-wrong-SCI negative tests, clean stop/removal, and confirmation that no production
-unit, port, key, store, or backup changed. This is not a production rollout and
-leaves the no-cutover decision unchanged; stored data needs no migration or
-reindex.
+```sh
+scripts/test_keystone_three_node_container.sh
+# retain containers, the private bridge, and fresh temporary data for diagnosis:
+scripts/test_keystone_three_node_container.sh --keep
+```
+
+The harness creates three fresh containers and key/data directories on a private
+Docker bridge, uses non-production loopback ports, starts each daemon with the
+supported static `--node`/`--slot-range-of` bootstrap, authenticates `PONG` and
+`CLUSTER INFO`, and hard-asserts `cluster_state:ok`, 16,384 assigned/healthy
+slots, three known nodes, and cluster size three. It deliberately does not issue
+unsafe `CLUSTER ADDSLOTS`/`SETSLOT` commands. Cleanup removes containers, bridge,
+and temporary data by default. This is a disposable Docker fallback, not LXC and
+not production; it must never reuse `qihse-node0/1/5`, `/opt/qihse-data`,
+`/etc/qihse` keys, owner units, or production ports. Stored data needs no migration
+or reindex.

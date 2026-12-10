@@ -396,8 +396,16 @@ static void test_keystone_node_cap_cluster_bus_integration(void) {
     printf("Testing KEYSTONE NODE_CAP Frame Integration into QIHSE Cluster Bus...\n");
 
     /* KEYSTONE is a soft dependency; negative auth paths still run in CI.
-     * Explicit integration gating must fail if a required library is absent. */
-    int init_rc = qihse_fabric_index_init(NULL, NULL);
+     * Use the test's private 0700 data root rather than /tmp: the index
+     * rejects shared world-writable ancestors to stay fail-closed. */
+    const char* data_dir = getenv("QIHSE_DATA_DIR");
+    const char* keystone_lib = getenv("QIHSE_KEYSTONE_LIB");
+    char index_dir[512];
+    assert(data_dir && *data_dir);
+    int written = snprintf(index_dir, sizeof(index_dir), "%s/fabric-index", data_dir);
+    assert(written > 0 && (size_t)written < sizeof(index_dir));
+    qihse_fabric_index_shutdown();
+    int init_rc = qihse_fabric_index_init(index_dir, keystone_lib);
     if (init_rc == QIHSE_FABRIC_INDEX_EUNAVAILABLE &&
         !getenv("QIHSE_REQUIRE_KEYSTONE_INTEGRATION")) {
         fprintf(stderr, "[SKIP] Native KEYSTONE NODE_CAP integration: optional libkeystone.so unavailable\n");
@@ -406,6 +414,7 @@ static void test_keystone_node_cap_cluster_bus_integration(void) {
     }
     assert(init_rc == QIHSE_FABRIC_INDEX_OK);
     assert(qihse_fabric_index_is_available());
+    assert(qihse_fabric_index_init(index_dir, keystone_lib) == QIHSE_FABRIC_INDEX_OK);
 
     /* 1. Derive valid 40-character node ID and export capability frame from KEYSTONE */
     char test_node_id[QIHSE_CLUSTER_NODE_ID_LEN + 1u];

@@ -14,18 +14,26 @@ and the complete `make test TEST_JOBS=32` release gate. Python imports, routing 
 slot ownership stay unchanged; stored data requires **no migration or reindex**.
 These are release instructions, not evidence of test success or deployment.
 
-## Disposable three-node LXC test
+## Disposable three-node Docker fallback
 
-The separate LXC exercise is disposable validation, not an owner upgrade. Use fresh
-container IDs, private test keys/data, non-production ports and a private test bridge;
-do not reuse the owner-only units, production prefix, `/opt/qihse-data`, keys or
-backups. Use the installer only with its explicit `--container-test` mode, which
-requires non-default prefix/data/keys/bind/client-port/bus-port/node-index inputs
-and implies `--no-service --no-launch --no-clean`; it cannot manage host units.
-The test gates are installer dry-run/dependency check, isolated native build,
-three-node join, authenticated health and slot agreement, low/high and wrong-SCI
-negatives, then clean stop/removal and proof that production state was unchanged.
-This does not authorize starting the deferred owners.
+If Proxmox quorum is unavailable, run this disposable fallback—not an owner
+upgrade—from the repository root:
+
+```sh
+scripts/test_keystone_three_node_container.sh
+# Use only when retaining the disposable evidence for diagnosis:
+scripts/test_keystone_three_node_container.sh --keep
+```
+
+It uses fresh temporary key/data directories, a private Docker bridge, and
+non-production loopback ports. Each daemon receives the supported static
+`--node`/`--slot-range-of` bootstrap; the script authenticates `PONG` and asserts
+all three nodes report `cluster_state:ok`, 16,384 slots, three known nodes, and
+cluster size three. It never forces unsafe slot commands. Default cleanup removes
+all containers, the bridge, and temporary data. This is Docker-only fallback
+validation, not LXC or production: never reuse `qihse-node0/1/5`, owner units,
+`/opt/qihse-data`, `/etc/qihse` keys, or production ports. It does not authorize
+starting the deferred owners.
 
 ## Deferred three-owner topology
 

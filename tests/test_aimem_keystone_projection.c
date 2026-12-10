@@ -100,11 +100,29 @@ int main(void) {
     assert(errno == ENOTSUP);
     const char* model = getenv("QIHSE_AIMEM_EMBEDDER_ONNX_TEST_DIR");
     const char* lib = getenv("QIHSE_AIMEM_KEYSTONE_TEST_LIBRARY");
-    if (!model || !*model || !lib || !*lib) {
+    char generated_model[512];
+    if (!model || !*model) {
+        assert(snprintf(generated_model, sizeof generated_model, "%s/model", dir) <
+            (int)sizeof generated_model);
+        char command[1024];
+        assert(snprintf(command, sizeof command,
+            "python3 scripts/aimem_test_model.py '%s'", generated_model) <
+            (int)sizeof command);
+        if (system(command) != 0) {
+            fprintf(stderr, "AIMEM prerequisite missing: scripts/aimem_test_model.py could not generate %s\n",
+                generated_model);
+            qihse_resp_server_destroy(server); qihse_kv_store_destroy(kv);
+            qihse_audit_shutdown();
+            assert(nftw(dir, remove_fixture, 16, FTW_DEPTH | FTW_PHYS) == 0);
+            return 77;
+        }
+        model = generated_model;
+    }
+    if (!lib || !*lib) {
         qihse_resp_server_destroy(server); qihse_kv_store_destroy(kv);
         qihse_audit_shutdown();
         assert(nftw(dir, remove_fixture, 16, FTW_DEPTH | FTW_PHYS) == 0);
-        puts("SKIP: configure QIHSE_AIMEM_EMBEDDER_ONNX_TEST_DIR and QIHSE_AIMEM_KEYSTONE_TEST_LIBRARY");
+        puts("SKIP: configure QIHSE_AIMEM_KEYSTONE_TEST_LIBRARY");
         return 77;
     }
     assert(qihse_aimem_onnx_embedder_install(model));

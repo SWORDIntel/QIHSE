@@ -13,8 +13,18 @@ import time
 ROOT = Path(__file__).resolve().parent.parent
 MODEL = os.environ.get("QIHSE_AIMEM_EMBEDDER_ONNX_TEST_DIR")
 KEYSTONE = os.environ.get("QIHSE_AIMEM_KEYSTONE_TEST_LIBRARY")
-if not MODEL or not KEYSTONE:
-    print("SKIP: configure QIHSE_AIMEM_EMBEDDER_ONNX_TEST_DIR and QIHSE_AIMEM_KEYSTONE_TEST_LIBRARY")
+_test_model_tmp = None
+if not MODEL:
+    _test_model_tmp = tempfile.TemporaryDirectory(prefix="aimem-test-model-", dir=ROOT / "build")
+    generated = Path(_test_model_tmp.name)
+    result = subprocess.run([sys.executable, str(ROOT / "scripts" / "aimem_test_model.py"),
+                             str(generated)], check=False)
+    if result.returncode != 0:
+        print("AIMEM prerequisite missing: offline test ONNX model generation failed", file=sys.stderr)
+        sys.exit(77)
+    MODEL = str(generated)
+if not KEYSTONE:
+    print("SKIP: configure QIHSE_AIMEM_KEYSTONE_TEST_LIBRARY")
     sys.exit(77)
 
 with tempfile.TemporaryDirectory(prefix="aimem-qkp-isolated-", dir=ROOT / "build") as path:
