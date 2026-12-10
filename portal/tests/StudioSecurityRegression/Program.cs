@@ -1,6 +1,7 @@
 using System.Net;
 using System.Reflection;
 using Qihse.Studio.Server.Services;
+using Microsoft.Extensions.Logging.Abstractions;
 using Microsoft.AspNetCore.Http;
 using Microsoft.Extensions.Configuration;
 using Microsoft.Extensions.Logging.Abstractions;
@@ -120,6 +121,22 @@ Check(!Allowed("192.168.1.55") && !Allowed("10.0.0.2") &&
 using (var noAuthClient = new QihseRespClient("127.0.0.1", 7100))
 {
     Check(!await noAuthClient.ConnectAsync(), "no anonymous RESP connection on missing credential");
+}
+
+// Model/service cold-start telemetry must not synthesize values from hostnames
+// or from a merely configured (possibly offline) cluster endpoint.
+using (var mesh = new ClusterMeshService(
+    null!, NullLogger<ClusterMeshService>.Instance, config))
+{
+    var snapshot = mesh.LatestFrame;
+    Check(snapshot.Qps is null && snapshot.LatencyP50Us is null &&
+          snapshot.LatencyP95Us is null && snapshot.LatencyP99Us is null &&
+          snapshot.ActiveVectors is null && snapshot.TotalOperations is null &&
+          snapshot.ActiveSlots is null, "cold-start fleet measurements are unknown, never fabricated");
+    Check(snapshot.ClusterState == "UNAVAILABLE" &&
+          snapshot.Nodes.All(n => n.MemoryBytes is null && n.Qps is null &&
+                                  n.PingMs is null),
+          "configured inventory never claims live QIHSE metrics");
 }
 
 Console.WriteLine($"Studio auth regression passed: {assertions} assertions");
