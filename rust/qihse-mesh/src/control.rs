@@ -147,6 +147,49 @@ pub fn confirm_hello<L:VerifiedLink>(
     Ok(())
 }
 
+/// Generate a fresh, channel-scoped 128-bit challenge and independent
+/// request ID. Caller must actually send it on the SAME verified TLS session
+/// before accepting its corresponding application-level ACK.
+pub fn hello(local:NodeId, remote:NodeId, cluster:[u8;16], epoch:u64)
+    ->Result<Envelope,ControlError> {
+    let request=crate::random_id().map_err(|_|ControlError::Invalid("request RNG failed"))?;
+    let nonce=crate::random_id().map_err(|_|ControlError::Invalid("challenge RNG failed"))?;
+    if cluster==[0;16] || epoch==0 {return Err(ControlError::Invalid("invalid identity epoch"));}
+    Ok(Envelope{
+        kind:Kind::Hello,request,cluster,sender:local,receiver:remote,
+        epoch,generation:0,payload:nonce.to_vec(),
+    })
+}
+
+/// Only a completed, *application-acknowledged* TLS session has this type.
+/// Future membership APIs accept this wrapper, never an arbitrary UDP hint or
+/// a bare TLS connection. Per-message recheck is mandatory.
+pub struct ConfirmedPeer<L:VerifiedLink> {
+    inner:AdmittedPeer<L>,
+    local:NodeId,
+    cluster:[u8;16],
+    epoch:u64,
+}
+impl<L:VerifiedLink> ConfirmedPeer<L> {
+    pub fn establish(mut peer:AdmittedPeer<L>, local:NodeId, cluster:[u8;16],
+                     sent:&Envelope, authenticated_ack:&[u8])
+        ->Result<Self,ControlError> {
+        confirm_hello(&mut peer,local,cluster,sent,authenticated_ack)?;
+        Ok(Self{inner:peer,local,cluster,epoch:sent.epoch})
+    }
+    pub fn peer_id(&self)->NodeId {self.inner.identity()}
+    pub fn current_trust(&mut self)->Result<crate::peer::RuntimeTrust,ControlError> {
+        Ok(self.inner.current_trust()?)
+    }
+    pub fn receive(&mut self,frame:&[u8])->Result<Envelope,ControlError> {
+        let decoded=decode_from_peer(&mut self.inner,self.local,self.cluster,frame)?;
+        if decoded.epoch!=self.epoch {
+            return Err(ControlError::Invalid("session epoch changed; renegotiate"));
+        }
+        Ok(decoded)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
