@@ -1,6 +1,6 @@
 # QIHSE zero-touch discovery, authenticated mesh join and local-first federation
 
-> **Status: proposed design, not implemented.** Repository baseline: main at 6e974d6f38cd5215bc8a9264a7de94c4a4a92a9e (2026-12-10). This is an additive migration design, not authorization to deploy, rotate secrets, migrate slots, or alter a live cluster. Delivery state remains governed by ROADMAP.md. This plan must not supersede the security and operational invariants in AGENTS.md.
+> **Status: partial implementation — P1 encrypted discovery helper and Rust codec committed, observe-only; not built or integration-tested here. P2–P7 remain planned.** Repository baseline: main at 6e974d6f38cd5215bc8a9264a7de94c4a4a92a9e (2026-12-10). This is an additive migration design, not authorization to deploy, rotate secrets, migrate slots, or alter a live cluster. Delivery state remains governed by ROADMAP.md. This plan must not supersede the security and operational invariants in AGENTS.md.
 
 ## 1. Decision and outcome
 
