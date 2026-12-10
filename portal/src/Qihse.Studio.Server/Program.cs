@@ -18,11 +18,13 @@ builder.Services.AddCors(options => options.AddPolicy("AllowViteDev", policy =>
 var app = builder.Build();
 // Neither private source addresses nor CORS are authentication.
 app.UseMiddleware<LanOnlyMiddleware>();
-app.UseMiddleware<StudioAuthMiddleware>();
+app.UseRouting();
+// Preflight responses contain no classified data. Authorize every actual
+// API/SignalR request after CORS while retaining LAN transport constraints.
 app.UseCors("AllowViteDev");
+app.UseMiddleware<StudioAuthMiddleware>();
 app.UseDefaultFiles();
 app.UseStaticFiles();
-app.UseRouting();
 app.UseAuthorization();
 app.MapControllers();
 app.MapHub<TelemetryHub>("/hub/telemetry");
