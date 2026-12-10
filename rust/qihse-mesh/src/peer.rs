@@ -94,6 +94,9 @@ pub struct AdmittedPeer<L: VerifiedLink> {
 }
 impl<L: VerifiedLink> AdmittedPeer<L> {
     pub fn identity(&self) -> NodeId { self.identity }
+    /// The actual destination whose TLS peer identity was verified.
+    /// Never treat an address supplied by third-party gossip as this binding.
+    pub fn endpoint(&self) -> SocketAddr { self.endpoint }
     pub fn current_trust(&mut self) -> Result<RuntimeTrust, PeerError> {
         let current = self.transport.recheck()?;
         if current.node != self.identity { return Err(PeerError::WrongNode); }
