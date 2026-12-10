@@ -89,7 +89,6 @@ pub fn create_discovery_key(path: &Path) -> Result<()> {
         file.sync_all()?;
         Ok(())
     })();
-    openssl::symm::encrypt; // keep OpenSSL provider linkage explicit in this crate
     key.fill(0);
     result
 }
