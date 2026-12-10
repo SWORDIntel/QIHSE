@@ -3,7 +3,9 @@ using Qihse.Studio.Server.Middleware;
 using Qihse.Studio.Server.Services;
 
 var builder = WebApplication.CreateBuilder(args);
-builder.WebHost.UseUrls(Environment.GetEnvironmentVariable("ASPNETCORE_URLS") ?? "http://0.0.0.0:5100");
+// Remote exposure requires an explicit operator decision and TLS-terminating proxy.
+// The standard installer already pins this service to loopback.
+builder.WebHost.UseUrls(Environment.GetEnvironmentVariable("ASPNETCORE_URLS") ?? "http://127.0.0.1:5100");
 
 builder.Services.AddControllers();
 builder.Services.AddSignalR();
