@@ -37,3 +37,15 @@ tests/test_uwp_secure_default: tests/test_uwp_secure_default.c libqihse.so
 # Extend the normal regression suite with both the existing real TLS 1.3
 # handshake test and the new fail-closed default-policy test.
 test: test-uwp-tls test-uwp-secure-default
+
+# QDISC1 Rust discovery is an explicitly opt-in, observe-only helper.
+# Do not merge candidates into QIHSE membership or slot ownership from here.
+.PHONY: mesh-discovery test-mesh-discovery
+mesh-discovery:
+	cargo build --manifest-path rust/qihse-mesh/Cargo.toml --release
+
+test-mesh-discovery:
+	cargo test --manifest-path rust/qihse-mesh/Cargo.toml --all-targets
+
+# The repository's normal full test target must include this security adapter.
+test: test-mesh-discovery
