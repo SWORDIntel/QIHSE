@@ -2,6 +2,27 @@
 
 > **Status: implementation proposal / backlog, NOT completed code.** Prepared against `main` at `abafeea57a6fbafb3c15a610cbcf345385caaffd` on 2026-12-10. This is an additive design companion to `docs/plans/QIHSE_STUDIO_DISPLAY_ARCHITECTURE.md`, not a replacement for `ROADMAP.md`. No deployment, credential rotation, CT migration or existing data modification is authorized. New API, RPC, service integration and client-facing implementation is **Rust**, not Python. The current C database, federation auth/consensus and durable ownership mechanisms remain authoritative. No new GitHub Actions/CI tooling.
 
+## Bug-sweep implementation status (2026-12-10)
+
+**Source fixes added to this Studio PR (#32):**
+
+- `portal/src/Qihse.Studio.Server/Middleware/StudioAuthMiddleware.cs`: require the configured bearer for every API and SignalR read/negotiation; no LAN/loopback anonymous bypass. Remote plaintext API requests now refuse, and query tokens are restricted to actual WebSocket upgrades at the exact hub path.
+- `portal/src/Qihse.Studio.Server/Program.cs`: listener defaults to loopback; preserve LAN transport gate and route CORS preflight before the bearer middleware without serving protected data.
+- `portal/src/Qihse.Studio.Client/src/App.tsx` and `src/hooks/useSignalR.ts`: remove browser-persistent localStorage bearer; provide explicit in-memory token unlock/lock, cancel old requests and clear state on token replacement, with authenticated WebSocket-only legacy transport.
+- `portal/src/Qihse.Studio.Client/src/views/ClusterMeshView.tsx` and `src/lib/slotMap.ts`: no fabricated all-slot owner for empty telemetry, inclusive end-slot ring geometry, strict parsed ranges with overlap/gap/malformed warnings; disable unimplemented MOVESLOTS action; mark static throughput numbers as historical rather than live.
+- `portal/tests/StudioSecurityRegression/`: actual ASP.NET Core middleware negative/positive test harness; `portal/tests/slot-map-regression.mjs`: seven runtime hash-slot geometry tests; both wired to the existing GNUmakefile aggregate as `test-studio-auth` and `test-studio-slotmap`.
+
+**Validation executed:** the committed TypeScript slot-map helper and its tests were independently mounted with identical Git blob hashes, and Node v22.16.0 passed **7/7** tests. **Not executed:** .NET 8 security harness (dotnet unavailable here), Studio React build, `make test TEST_JOBS=32`, deployment or live HTTP/SignalR handshake. A source hotfix does **not** establish that the deployed service is patched. The temporary shared-token middleware is not per-principal authorization; the Rust v2 migration remains necessary.
+
+**Independent native bugfix PRs (not merged by this Studio change):**
+
+- [#33](https://github.com/SWORDIntel/QIHSE/pull/33) repairs a HASH bulk-load NULL dereference, adds hash/wrapper negative tests and clarifies native semantics. Full engine tests pending.
+- [#34](https://github.com/SWORDIntel/QIHSE/pull/34) repairs unchecked trace JSON export growth and escaping, inherited trace IDs, weak random IDs and allocation safety. The exact committed tracing source passed an isolated GCC C99 ASan+UBSan smoke with a large payload; full engine tests pending.
+
+These are separate reviewable PRs to keep native changes out of the Studio migration diff.
+
+---
+
 ## Decision: rewrite Studio (B), not the legacy browser (A)
 
 Target `portal/src/Qihse.Studio.Server` (ASP.NET Core 8 / SignalR) for a Rust-native API; retain the React/Vite TypeScript client at `portal/src/Qihse.Studio.Client`. Keep `python/qihse/browser` + `dashboard/` available as a security/behaviour reference and fallback until the Rust Studio passes *equivalent* negative-auth tests and the frontend has been migrated. Do not rewrite the existing C QIHSE engine just to build an operations UI.
