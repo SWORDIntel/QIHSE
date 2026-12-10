@@ -25,6 +25,7 @@ pub mod membership;
 pub mod reconcile;
 pub mod provisioning;
 pub mod placement;
+pub mod rollout;
 #[cfg(feature = "native-federation")]
 pub mod native;
 
