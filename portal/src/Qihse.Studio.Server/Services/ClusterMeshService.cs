@@ -362,13 +362,21 @@ public class ClusterMeshService : BackgroundService
                 _clients.Remove(k);
             }
 
-            // Add new clients for LAN nodes
+            // Reconnect when an existing node ID reports a changed endpoint.
+            // Do not keep polling the former IP indefinitely under the same
+            // hostname or allow two nodes to collide on a display-name key.
             foreach (var n in _configuredNodes)
             {
-                if (n.ClusterType == "lan" && !_clients.ContainsKey(n.Id))
+                if (n.ClusterType != "lan") continue;
+                if (_clients.TryGetValue(n.Id, out var existing))
                 {
-                    _clients[n.Id] = new QihseRespClient(n.ConnectHost, n.Port, _clusterPassword);
+                    if (existing.Port == n.Port &&
+                        string.Equals(existing.Host, n.ConnectHost, StringComparison.OrdinalIgnoreCase))
+                        continue;
+                    existing.Dispose();
+                    _clients.Remove(n.Id);
                 }
+                _clients[n.Id] = new QihseRespClient(n.ConnectHost, n.Port, _clusterPassword);
             }
         }
     }
@@ -386,10 +394,13 @@ public class ClusterMeshService : BackgroundService
 
             foreach (var line in lines)
             {
-                var parts = line.Trim().Split(' ');
+                var parts = line.Trim().Split(' ', StringSplitOptions.RemoveEmptyEntries);
                 if (parts.Length < 8) continue;
 
                 var rawId = parts[0];
+                // Keep the actual 40-digit cluster node ID as the view key.
+                // Hostnames are mutable and multiple hosts can share a name.
+                if (rawId.Length != 40 || !rawId.All(Uri.IsHexDigit)) continue;
                 var endpoint = parts[1].Split('@')[0];
                 var hostPort = endpoint.Split(':');
                 if (hostPort.Length < 2) continue;
@@ -400,8 +411,8 @@ public class ClusterMeshService : BackgroundService
                 bool isMyself = flags.Contains("myself");
                 bool isMaster = flags.Contains("master");
                 bool isFail = flags.Contains("fail");
-                string role = isMaster ? "master" : "slave";
-                if (isFail) role = "standby";
+                string role = isMaster ? "reported-master" : "reported-replica";
+                if (isFail) role = "reported-failed";
 
                 // Dynamically resolve machine name (t420, 730xd, t320, etc.)
                 string machineName = await ResolveMachineNameAsync(host, isMyself);
@@ -409,7 +420,7 @@ public class ClusterMeshService : BackgroundService
                 string connectHost = host;
                 string displayHost = host;
                 string slots = parts.Length > 8 ? string.Join(" ", parts.Skip(8)) : (isFail ? "Standby / Offline" : "unassigned");
-                string nodeId = isMyself ? "node-0" : $"node-{machineName}";
+                string nodeId = rawId; // display index, NOT proof of enrolled identity
 
                 string arch;
                 List<string> caps;
