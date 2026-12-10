@@ -178,6 +178,7 @@ impl<L:VerifiedLink> ConfirmedPeer<L> {
         Ok(Self{inner:peer,local,cluster,epoch:sent.epoch})
     }
     pub fn peer_id(&self)->NodeId {self.inner.identity()}
+    pub fn endpoint(&self)->std::net::SocketAddr {self.inner.endpoint()}
     pub fn current_trust(&mut self)->Result<crate::peer::RuntimeTrust,ControlError> {
         Ok(self.inner.current_trust()?)
     }
