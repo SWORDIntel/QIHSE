@@ -89,6 +89,7 @@ impl std::error::Error for PeerError {}
 /// separately bind a current principal and namespace policy before acting.
 pub struct AdmittedPeer<L: VerifiedLink> {
     identity: NodeId,
+    endpoint: SocketAddr,
     transport: L,
 }
 impl<L: VerifiedLink> AdmittedPeer<L> {
