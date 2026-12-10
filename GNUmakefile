@@ -59,3 +59,11 @@ test-studio-auth:
 	dotnet run --project portal/tests/StudioSecurityRegression/StudioSecurityRegression.csproj --configuration Release
 
 test: test-studio-auth
+
+# Node.js built-in test runner exercises the exact TypeScript slot geometry
+# (including negative cases) without a browser or new npm test dependencies.
+.PHONY: test-studio-slotmap
+test-studio-slotmap:
+	node --experimental-strip-types --test portal/tests/slot-map-regression.mjs
+
+test: test-studio-slotmap
