@@ -306,7 +306,7 @@ public class ClusterMeshService : BackgroundService
             sw.Stop();
             if (tcp.Connected)
             {
-                return ("online", Math.Round(sw.Elapsed.TotalMilliseconds, 1));
+                return ("tcp-reachable-unverified", Math.Round(sw.Elapsed.TotalMilliseconds, 1));
             }
         }
         catch { }
@@ -322,7 +322,7 @@ public class ClusterMeshService : BackgroundService
             sw.Stop();
             if (tcp.Connected)
             {
-                return ("online", Math.Round(sw.Elapsed.TotalMilliseconds, 1));
+                return ("ssh-reachable-unverified", Math.Round(sw.Elapsed.TotalMilliseconds, 1));
             }
         }
         catch { }
@@ -459,21 +459,16 @@ public class ClusterMeshService : BackgroundService
 
     private TelemetryFrame BuildInitialFrame()
     {
+        // Inventory and stale topology are not measured performance or durable
+        // CT ownership proofs. Unknown readings must be null.
         var nodes = _configuredNodes.Select(n => new QihseNode(
-            n.Id, n.Name, n.Cluster, n.ClusterType, n.DisplayHost, n.Port, n.Role, "unavailable", n.Architecture, n.Capabilities, n.ShardSlots, 0, 0, 0, n.NetworkTier
+            n.Id, n.Name, n.Cluster, n.ClusterType, n.DisplayHost, n.Port,
+            n.Role, "unavailable", n.Architecture, n.Capabilities,
+            n.ShardSlots, null, null, null, n.NetworkTier
         )).ToList();
-
         return new TelemetryFrame(
             DateTimeOffset.UtcNow.ToUnixTimeMilliseconds(),
-            0,
-            0,
-            0,
-            0,
-            0,
-            _totalOperations,
-            nodes,
-            16384,
-            "UNAVAILABLE"
+            null, null, null, null, null, null, nodes, null, "UNAVAILABLE"
         );
     }
 
@@ -547,7 +542,7 @@ public class ClusterMeshService : BackgroundService
                             return new QihseNode(
                                 cfg.Id, cfg.Name, cfg.Cluster, cfg.ClusterType, cfg.DisplayHost, cfg.Port,
                                 cfg.Role, "unavailable", cfg.Architecture, cfg.Capabilities, cfg.ShardSlots,
-                                0, 0, 0, cfg.NetworkTier
+                                null, null, null, cfg.NetworkTier
                             );
                         }
 
@@ -582,69 +577,33 @@ public class ClusterMeshService : BackgroundService
                         }
                     }
 
-                    long mem = 0;
-                    double nodeQps = 0;
-
-                    if (status == "online")
-                    {
-                        if (cfg.ClusterType == "remote")
-                        {
-                            mem = cfg.Name switch
-                            {
-                                "main" => 6219390976L,
-                                "secondary" => 3122700288L,
-                                "tertiary" => 4112322560L,
-                                _ => 4000000000L
-                            };
-                            nodeQps = cfg.Name == "main" ? 52000 : (cfg.Name == "secondary" ? 48000 : 36000);
-                        }
-                        else
-                        {
-                            mem = cfg.Name == "730xd" ? 24499729976L : 12000000000L;
-                            nodeQps = cfg.Name == "730xd" ? 283500 : 143200;
-                        }
-                    }
-
+                    // This legacy Studio backend has no native authenticated
+                    // memory/QPS measurement path. Never invent statistics
+                    // from a host name or TCP reachability.
                     return new QihseNode(
-                        cfg.Id,
-                        cfg.Name,
-                        cfg.Cluster,
-                        cfg.ClusterType,
-                        cfg.DisplayHost,
-                        cfg.Port,
-                        cfg.Role,
-                        status,
-                        cfg.Architecture,
-                        cfg.Capabilities,
-                        cfg.ShardSlots,
-                        ping,
-                        mem,
-                        nodeQps,
-                        cfg.NetworkTier
+                        cfg.Id, cfg.Name, cfg.Cluster, cfg.ClusterType,
+                        cfg.DisplayHost, cfg.Port, cfg.Role, status,
+                        cfg.Architecture, cfg.Capabilities, cfg.ShardSlots,
+                        ping > 0 ? ping : (double?)null,
+                        null, null, cfg.NetworkTier
                     );
                 });
 
                 var activeNodeStates = (await Task.WhenAll(tasks)).ToList();
 
-                double totalQps = activeNodeStates.Sum(n => n.Qps);
-                _totalOperations += (long)(totalQps * 0.1);
-
-                double p50 = 140.2, p95 = 188.9, p99 = 301.8;
-
-                var lanOnline = activeNodeStates.Count(n => n.ClusterType == "lan" && n.Status == "online");
-                string clusterState = lanOnline >= 2 ? "HEALTHY_OK" : (lanOnline == 1 ? "PARTIAL_LAN" : "DEGRADED");
+                // Authenticated RESP PONG is proof only of a responding
+                // endpoint, not of quorum, durability, data health or CT
+                // slot ownership. Unmeasured statistics are explicitly null.
+                int lanResponding = activeNodeStates.Count(n =>
+                    n.ClusterType == "lan" && n.Status == "online");
+                string clusterState = lanResponding > 0
+                    ? "RESP_AUTHENTICATED_REACHABLE"
+                    : "UNAVAILABLE";
 
                 var frame = new TelemetryFrame(
                     DateTimeOffset.UtcNow.ToUnixTimeMilliseconds(),
-                    totalQps,
-                    p50,
-                    p95,
-                    p99,
-                    100000,
-                    _totalOperations,
-                    activeNodeStates,
-                    16384,
-                    clusterState
+                    null, null, null, null, null, null, activeNodeStates,
+                    null, clusterState
                 );
 
                 lock (_stateLock)
