@@ -20,12 +20,12 @@ Status marks: `[x]` implemented with repository evidence (source + build wiring 
 |---|---|---|
 | P0 — baseline and threat model | [~] | Source, authority boundaries and existing recovery limitations inspected; formal live inventory, full toolchain and multi-host baseline not yet verified. |
 | P1 — encrypted LAN candidate discovery | [~] | `rust/qihse-mesh/` provides OpenSSL AES-256-GCM QDISC1 codec, fixed wire ABI, private key handling, replay/rate/source gates, explicit-interface multicast observer and Rust unit tests; `GNUmakefile` wires build/full-suite target. **Compile, unit execution and LAN test evidence outstanding; observer has no daemon bridge or admission authority.** |
-| P2 — automatic mTLS peer verification | [ ] | Requires typed Rust lifecycle, existing federation TLS/CRL/runtime trust binding, no TOFU and current authorization on all operations; no QDISC1 hint may directly call MEET. |
-| P3 — trusted membership convergence | [ ] | Requires durable enrolled UUID-to-topology identity binding, scoped consensus and no automatic voter enrollment. |
-| P4 — authorized automatic anti-entropy | [ ] | Requires namespace/tenant/classification/SCI policy, durable cursors, checksum-verified rejoin and partition tests. |
-| P5 — zero-touch pre-enrolled provisioning | [ ] | CA/voucher workflow, key rotation, safe installer/daemon lifecycle and operators' control/status UX. |
-| P6 — optional CT1/CT2 ownership | [ ] | Separate recovery gates: quorum-authorized promotion, generation fencing and capacity-aware movement. |
-| P7 — rollout/rollback | [ ] | Staged mixed-mode canary and full `make test TEST_JOBS=32` on a real build host, rollback without affecting local database. |
+| P2 — automatic mTLS peer verification | [~] | [PR #26](https://github.com/SWORDIntel/QIHSE/pull/26) adds Rust typed link lifecycle, current trust recheck and optional native federation TLS adapter. **Not yet connected to daemon-owned C context or real TLS integration tests; no application authority.** |
+| P3 — trusted membership convergence | [~] | [PR #27](https://github.com/SWORDIntel/QIHSE/pull/27) adds bounded Rust QMSC control frames, HELLO/ACK and admission-filtered peer observations. **Runtime frame I/O, real signed/current durable registry adapter and convergence drills pending.** |
+| P4 — authorized automatic anti-entropy | [~] | [PR #28](https://github.com/SWORDIntel/QIHSE/pull/28) adds per-namespace Rust queue with current principal/scope/tenant/classification/SCI gates and strict LOCAL/strong exclusions. **No native F3/F8 transfer, stored cursor/ACK or end-to-end convergence yet.** |
+| P5 — zero-touch pre-enrolled provisioning | [~] | [PR #29](https://github.com/SWORDIntel/QIHSE/pull/29) adds Rust enrollment manifest and read-only CA/node cert/private key preflight. **Unattended CA issuance, renewal, installer and systemd rollout pending.** |
+| P6 — optional CT1/CT2 ownership | [~] | [PR #30](https://github.com/SWORDIntel/QIHSE/pull/30) adds a Rust capacity-aware, read-only CT2 proposal guard; **no CT mutation execution and automatic CT1 promotion remains disabled** pending existing recovery gates. |
+| P7 — rollout/rollback | [~] | [PR #31](https://github.com/SWORDIntel/QIHSE/pull/31) adds Rust fail-closed staged rollout policy and a detailed canary/rollback runbook. **No production rollout or full test evidence; P2–P5 remain partially integrated.** |
 
 **Live deployment:** unchanged; this work only modifies source/documentation on its own draft PR. Keep existing static topology and replication pin defaults until P2–P4 have complete, exercised integration.
 
