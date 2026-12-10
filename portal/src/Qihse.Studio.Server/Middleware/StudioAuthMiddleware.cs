@@ -81,7 +81,7 @@ public sealed class StudioAuthMiddleware
 
         // In particular: no LAN/loopback GET and no hub subscription bypass.
         context.Response.StatusCode = StatusCodes.Status401Unauthorized;
-        context.Response.Headers.WWWAuthenticate = "Bearer";
+        context.Response.Headers["WWW-Authenticate"] = "Bearer";
         context.Response.ContentType = "application/json";
         await context.Response.WriteAsync(
             "{\"error\":\"unauthorized\",\"message\":\"Valid QIHSE_STUDIO_API_TOKEN bearer token required.\"}");
