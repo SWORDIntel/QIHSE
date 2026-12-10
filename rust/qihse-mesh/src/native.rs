@@ -94,10 +94,9 @@ impl VerifiedLink for NativeFederationLink<'_> {
         };
         if verdict!=0 { return Err(PeerError::Revoked); }
         // Re-read identity after revocation check, not an IP-address hint.
-        self.verified_peer().map(|mut peer| {
-            peer.trust=decode_trust(trust).unwrap_or(RuntimeTrust::Unknown);
-            peer
-        })
+        let mut peer=self.verified_peer()?;
+        peer.trust=decode_trust(trust)?;
+        Ok(peer)
     }
 }
 impl<'a> FederationConnector for NativeFederationConnector<'a> {
