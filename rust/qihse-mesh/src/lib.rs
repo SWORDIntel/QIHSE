@@ -22,6 +22,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 pub mod peer;
 pub mod control;
 pub mod membership;
+pub mod reconcile;
 #[cfg(feature = "native-federation")]
 pub mod native;
 
