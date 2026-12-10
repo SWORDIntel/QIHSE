@@ -13,6 +13,14 @@ Status marks: `[x]` implemented with repository evidence (source + build wiring 
 ---
 
 ## Mesh federation — zero-touch discovery and Rust control-plane conversion (2026-12-10)
+## Studio Rust v2 — cross-project improvements (proposal, 2026-12-10)
+
+**[Design and cross-project enhancement backlog](docs/plans/QIHSE_STUDIO_RUST_V2_PROJECTWIDE_ENHANCEMENTS.md)** replaces the *future direction* of the ASP.NET/SignalR Studio backend with a typed Rust HTTP/stream gateway while preserving the React client, the legacy browser as a temporary parity oracle, and QIHSE's authoritative C principal/ACL/CT controls. Proposed high-leverage work includes LAN auth hotfix, session/WebAuthn/CSRF, classified-data-safe typed Rust FFI, versioned read snapshots and SSE deltas, per-principal cache, provenance/CT receipt visualisation, bandwidth-aware telemetry, index crash fix, tracing and SQL semantic corrections, QIHSE WAL checkpoint evidence, and differential vector/ISA benchmarks.
+
+**Status: [ ] proposal, not implemented.** No Studio Rust rewrite branch or PR was open when this plan was created; implementation, security regression gates, migration and deployment require separate evidence. The historic `docs/plans/QIHSE_STUDIO_DISPLAY_ARCHITECTURE.md` records the ASP.NET prototype rather than asserting that Rust v2 already exists. Engine changes are independent PRs; do not merge them as incidental UI modifications. Do not add Python API code.
+
+---
+
 
 **Design:** [Zero-touch mesh federation plan](docs/plans/qihse_zero_touch_mesh_federation.md). New API-facing components, RPC and SDK code must be written in **Rust**; do not add Python API layers. Reuse existing C storage, durable trust and cryptographic transport primitives only behind narrow, verified integration contracts. Discovery is a hint source and cannot confer membership or any authorization.
 
