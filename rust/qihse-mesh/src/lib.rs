@@ -20,6 +20,8 @@ use std::path::Path;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 pub mod peer;
+pub mod control;
+pub mod membership;
 #[cfg(feature = "native-federation")]
 pub mod native;
 
