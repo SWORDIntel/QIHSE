@@ -33,9 +33,18 @@ struct Config {
 }
 fn uuid_hex(s: &str) -> Option<[u8; 16]> {
     let mut value = [0u8;16];
-    if s.len()!=32 { return None; }
-    for i in 0..16 {
-        value[i]=u8::from_str_radix(&s[i*2..i*2+2],16).ok()?;
+    let bytes = s.as_bytes();
+    if bytes.len()!=32 { return None; }
+    fn digit(b: u8) -> Option<u8> {
+        match b {
+            b'0'..=b'9' => Some(b-b'0'),
+            b'a'..=b'f' => Some(b-b'a'+10),
+            b'A'..=b'F' => Some(b-b'A'+10),
+            _ => None,
+        }
+    }
+    for (i, slot) in value.iter_mut().enumerate() {
+        *slot = digit(bytes[2*i])? << 4 | digit(bytes[2*i+1])?;
     }
     if value == [0;16] { None } else { Some(value) }
 }
@@ -174,6 +183,9 @@ mod tests {
         assert!(parse_run(&o).is_err());
         o.insert("--interface".into(),"192.168.0.25".into());
         o.insert("--cluster-id".into(),"00000000000000000000000000000000".into());
+        assert!(parse_run(&o).is_err());
+        // UTF-8 input must reject, never panic on a non-character boundary.
+        o.insert("--cluster-id".into(),"é111111111111111111111111111111".into());
         assert!(parse_run(&o).is_err());
     }
     #[test]
