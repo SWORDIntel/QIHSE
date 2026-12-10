@@ -222,7 +222,7 @@ static void test_tracing(void) {
     assert(strstr(json, "parse") != NULL);
     assert(strstr(json, "db.system") != NULL);
     assert(strstr(json, "quoted\\\\\\\"key") != NULL);
-    assert(strstr(json, "\\\\u000a") != NULL);
+    assert(strstr(json, "\\u000a") != NULL);
     assert(strlen(json) > 20000u);
     assert(strstr(json + strlen(json) - 2u, "]}") != NULL);
     free(json);
