@@ -131,7 +131,10 @@ impl ReconcileQueue {
         if !trust.federation_read() {return Err(SyncError::Unauthenticated);}
         let peer_id=peer.peer_id();
         let grant=grants.current_grant(peer_id).ok_or(SyncError::NoGrant)?;
-        if !grant.read_federation {return Err(SyncError::NoGrant);}
+        if !grant.read_federation || grant.cluster!=peer.cluster_id() ||
+            grant.enrolled_epoch==0 || grant.enrolled_epoch!=peer.enrollment_epoch() {
+            return Err(SyncError::NoGrant);
+        }
         if direction==Direction::Push && (!grant.write_federation || trust!=RuntimeTrust::Trusted) {
             return Err(SyncError::NoGrant);
         }
