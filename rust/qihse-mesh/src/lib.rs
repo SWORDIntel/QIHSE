@@ -23,6 +23,7 @@ pub mod peer;
 pub mod control;
 pub mod membership;
 pub mod reconcile;
+pub mod provisioning;
 #[cfg(feature = "native-federation")]
 pub mod native;
 
