@@ -23,9 +23,8 @@
  *   13. Bulk load (sort-then-build) from an unsorted array
  *   14. Wrapped (HNSW/FTS) index registration through the vtable
  *
- * Not covered here, and not claimed by the document: qihse_index_bulk_load()
- * on a non-BTREE handle dereferences idx->btree (NULL for hash indexes), so
- * only the BTREE path is exercised below.
+ * Bulk load additionally covers HASH raw-int64 and string keys, invalid
+ * argument refusal, empty input, and wrapped-index non-support.
  */
 #include "qihse_btree.h"
 #include "qihse_hash_index.h"
@@ -738,6 +737,62 @@ static void test_bulk_load(void) {
     printf("PASS bulk load: unsorted %d-entry load, sorted iteration\n", N);
 }
 
+/* ── 13b. HASH bulk load / malformed inputs ──────────────────────────── */
+
+static void test_bulk_load_hash(void) {
+    qihse_index_manager_t* mgr = qihse_index_manager_create();
+    assert(mgr);
+    qihse_idx_col_def_t int_col;
+    memset(&int_col, 0, sizeof(int_col));
+    int_col.type = QIHSE_IDX_COL_INT64;
+    snprintf(int_col.name, sizeof(int_col.name), "uid");
+    qihse_index_t* hash = qihse_index_manager_add_hash(
+        mgr, "bulk_hash_int64", &int_col, 1, 8);
+    assert(hash && qihse_index_hash(hash));
+
+    int64_t values[4] = {42, -7, 0, 12345};
+    const void* keys[4] = {&values[0], &values[1], &values[2], &values[3]};
+    size_t lengths[4] = {8, 8, 8, 8};
+    const uint64_t rows[4] = {1042, 1007, 1000, 1123};
+
+    /* This previously dereferenced hash->btree == NULL. */
+    assert(qihse_index_bulk_load(hash, rows, keys, lengths, 4));
+    assert(qihse_hash_index_size(qihse_index_hash(hash)) == 4);
+    for (size_t i = 0; i < 4; ++i) {
+        uint64_t got = 0u;
+        assert(qihse_hash_index_lookup(
+            qihse_index_hash(hash), keys[i], lengths[i], &got));
+        assert(got == rows[i]);
+    }
+
+    /* A zero-row load does not need arrays. Missing nonempty input refuses. */
+    assert(qihse_index_bulk_load(hash, NULL, NULL, NULL, 0));
+    assert(!qihse_index_bulk_load(hash, rows, NULL, lengths, 4));
+    assert(!qihse_index_bulk_load(hash, rows, keys, NULL, 4));
+
+    qihse_idx_col_def_t string_col;
+    memset(&string_col, 0, sizeof(string_col));
+    string_col.type = QIHSE_IDX_COL_STRING;
+    snprintf(string_col.name, sizeof(string_col.name), "name");
+    qihse_index_t* strings = qihse_index_manager_add_hash(
+        mgr, "bulk_hash_string", &string_col, 1, 8);
+    assert(strings && qihse_index_hash(strings));
+    const char* names[3] = {"zebra", "alpha", "bravo"};
+    const void* str_keys[3] = {names[0], names[1], names[2]};
+    size_t str_lengths[3] = {5, 5, 5};
+    const uint64_t str_rows[3] = {3, 1, 2};
+    assert(qihse_index_bulk_load(strings, str_rows, str_keys, str_lengths, 3));
+    for (size_t i = 0; i < 3; ++i) {
+        uint64_t got = 0u;
+        assert(qihse_hash_index_lookup(qihse_index_hash(strings),
+                                       str_keys[i], str_lengths[i], &got));
+        assert(got == str_rows[i]);
+    }
+
+    qihse_index_manager_destroy(mgr);
+    printf("PASS hash bulk load: raw int64 / string, NULL-array refusal, empty no-op\n");
+}
+
 /* ── 14. Wrapped (HNSW/FTS) index registration ──────────────────────────── */
 
 typedef struct {
@@ -830,6 +885,14 @@ static void test_wrapped_index(void) {
     assert(qihse_index_manager_add_wrapped(mgr, "bad", QIHSE_INDEX_BTREE,
                                            &col, 1, &vtbl) == NULL);
 
+    /* Raw bulk keys have no defined meaning for a wrapped HNSW/FTS index;
+     * it must refuse safely instead of dereferencing a NULL B-tree. */
+    uint64_t bulk_row_id = 99;
+    const void* bulk_key = text;
+    size_t bulk_len = strlen(text);
+    assert(!qihse_index_bulk_load(widx, &bulk_row_id, &bulk_key, &bulk_len, 1));
+    assert(!qihse_index_bulk_load(widx, NULL, NULL, NULL, 0));
+
     /* Dropping the wrapped index invokes the wrapper's destroy callback. */
     assert(qihse_index_manager_drop(mgr, "fts_wrap"));
     assert(state->destroyed == 1);
@@ -856,6 +919,7 @@ int main(void) {
     test_index_manager();
     test_index_scan_executor();
     test_bulk_load();
+    test_bulk_load_hash();
     test_wrapped_index();
     printf("test_indexes: all secondary-index tests passed\n");
     return 0;
