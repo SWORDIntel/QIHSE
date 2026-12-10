@@ -12,6 +12,25 @@ Status marks: `[x]` implemented with repository evidence (source + build wiring 
 
 ---
 
+## Mesh federation — zero-touch discovery and Rust control-plane conversion (2026-12-10)
+
+**Design:** [Zero-touch mesh federation plan](docs/plans/qihse_zero_touch_mesh_federation.md). New API-facing components, RPC and SDK code must be written in **Rust**; do not add Python API layers. Reuse existing C storage, durable trust and cryptographic transport primitives only behind narrow, verified integration contracts. Discovery is a hint source and cannot confer membership or any authorization.
+
+| Stage | Status | Evidence and gate |
+|---|---|---|
+| P0 — baseline and threat model | [~] | Source, authority boundaries and existing recovery limitations inspected; formal live inventory, full toolchain and multi-host baseline not yet verified. |
+| P1 — encrypted LAN candidate discovery | [~] | `rust/qihse-mesh/` provides OpenSSL AES-256-GCM QDISC1 codec, fixed wire ABI, private key handling, replay/rate/source gates, explicit-interface multicast observer and Rust unit tests; `GNUmakefile` wires build/full-suite target. **Compile, unit execution and LAN test evidence outstanding; observer has no daemon bridge or admission authority.** |
+| P2 — automatic mTLS peer verification | [ ] | Requires typed Rust lifecycle, existing federation TLS/CRL/runtime trust binding, no TOFU and current authorization on all operations; no QDISC1 hint may directly call MEET. |
+| P3 — trusted membership convergence | [ ] | Requires durable enrolled UUID-to-topology identity binding, scoped consensus and no automatic voter enrollment. |
+| P4 — authorized automatic anti-entropy | [ ] | Requires namespace/tenant/classification/SCI policy, durable cursors, checksum-verified rejoin and partition tests. |
+| P5 — zero-touch pre-enrolled provisioning | [ ] | CA/voucher workflow, key rotation, safe installer/daemon lifecycle and operators' control/status UX. |
+| P6 — optional CT1/CT2 ownership | [ ] | Separate recovery gates: quorum-authorized promotion, generation fencing and capacity-aware movement. |
+| P7 — rollout/rollback | [ ] | Staged mixed-mode canary and full `make test TEST_JOBS=32` on a real build host, rollback without affecting local database. |
+
+**Live deployment:** unchanged; this work only modifies source/documentation on its own draft PR. Keep existing static topology and replication pin defaults until P2–P4 have complete, exercised integration.
+
+---
+
 ## 1. Historical W0–W10 baseline (reviewed 2026-10-24)
 
 The historical W0–W10 checklist is closed. W0–W9 are implemented, including the W8 I2P replica transport live SOCKS5 smoke test across stageb containers and W9 runtime-dispatched hardware acceleration on the R730xd, dual E5-2470 v2 host, and AMD Zen 4/Zen 2 hosts. Audit continuity and exact-prefix challenge gates are implemented but intentionally undeployed pending retained-log review and the required negative CI coverage. At that historical checkpoint, the verification gold suite recorded 72/72 workloads on `make -s test`. Its cluster smokes verify fail-closed behavior; they do not implement the two cluster-transport follow-ups below.
