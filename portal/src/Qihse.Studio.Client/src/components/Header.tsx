@@ -78,7 +78,7 @@ export const Header: React.FC<HeaderProps> = ({
               className={isConnected ? 'text-emerald-400 animate-pulse' : 'text-rose-400'}
             />
             <span className={isConnected ? 'text-emerald-400 font-semibold' : 'text-slate-400'}>
-              {isConnected ? 'SignalR 10Hz' : 'Polling REST'}
+              {isConnected ? 'Authenticated stream' : 'Stream unavailable'}
             </span>
           </div>
 
