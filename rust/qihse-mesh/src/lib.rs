@@ -19,6 +19,10 @@ use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::path::Path;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
+pub mod peer;
+#[cfg(feature = "native-federation")]
+pub mod native;
+
 pub const MAGIC: [u8; 4] = *b"QDS1";
 pub const VERSION: u8 = 1;
 pub const TYPE_BEACON: u8 = 1;
