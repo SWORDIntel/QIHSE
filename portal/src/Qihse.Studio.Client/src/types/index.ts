@@ -10,22 +10,22 @@ export interface QihseNode {
   architecture: string;
   isaCapabilities: string[];
   shardSlots: string;
-  pingMs: number;
-  memoryBytes: number;
-  qps: number;
+  pingMs: number | null;
+  memoryBytes: number | null;
+  qps: number | null;
   networkTier: string;
 }
 
 export interface TelemetryFrame {
   timestamp: number;
-  qps: number;
-  latencyP50Us: number;
-  latencyP95Us: number;
-  latencyP99Us: number;
-  activeVectors: number;
-  totalOperations: number;
+  qps: number | null;
+  latencyP50Us: number | null;
+  latencyP95Us: number | null;
+  latencyP99Us: number | null;
+  activeVectors: number | null;
+  totalOperations: number | null;
   nodes: QihseNode[];
-  activeSlots: number;
+  activeSlots: number | null;
   clusterState: string;
 }
 
