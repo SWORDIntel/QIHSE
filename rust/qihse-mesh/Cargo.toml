@@ -1,0 +1,19 @@
+[package]
+name = "qihse-mesh"
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.74"
+description = "QIHSE encrypted, hint-only LAN discovery (no membership or data authority)"
+license = "LicenseRef-SRSL-1.1"
+
+[lib]
+name = "qihse_mesh"
+path = "src/lib.rs"
+
+[[bin]]
+name = "qihse-mesh-discovery"
+path = "src/main.rs"
+
+[dependencies]
+openssl = "0.10"
+libc = "0.2"
