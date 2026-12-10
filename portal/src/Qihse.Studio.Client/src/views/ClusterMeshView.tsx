@@ -177,7 +177,7 @@ export const ClusterMeshView: React.FC<ClusterMeshViewProps> = ({ telemetry }) =
                     </div>
                     <div>
                       <div className="text-slate-400 text-[10px]">WIRE RTT</div>
-                      <div className="text-emerald-400 font-bold">{node.pingMs > 0 ? `${node.pingMs.toFixed(2)} ms` : '—'}</div>
+                      <div className="text-emerald-400 font-bold">{node.pingMs !== null && node.pingMs > 0 ? `${node.pingMs.toFixed(2)} ms` : '—'}</div>
                     </div>
                     <div>
                       <div className="text-slate-400 text-[10px]">STATUS</div>
@@ -237,7 +237,7 @@ export const ClusterMeshView: React.FC<ClusterMeshViewProps> = ({ telemetry }) =
                     </div>
                     <div>
                       <div className="text-slate-400 text-[10px]">WIRE RTT</div>
-                      <div className="text-purple-400 font-bold">{node.pingMs > 0 ? `${node.pingMs.toFixed(2)} ms` : '—'}</div>
+                      <div className="text-purple-400 font-bold">{node.pingMs !== null && node.pingMs > 0 ? `${node.pingMs.toFixed(2)} ms` : '—'}</div>
                     </div>
                     <div>
                       <div className="text-slate-400 text-[10px]">STATUS</div>
