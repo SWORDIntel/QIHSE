@@ -164,7 +164,7 @@ impl ReconcileQueue {
         }
         if self.queued.len()>=MAX_QUEUED_SYNC ||
            self.queued.iter().filter(|t|t.peer==peer_id).count()>=MAX_SYNC_PER_PEER
-           || self.active.len()>MAX_OBSERVED_PEERS {
+           || self.active.len()>=MAX_OBSERVED_PEERS {
             return Err(SyncError::Capacity);
         }
         self.queued.push_back(SyncTask{peer:peer_id,namespace:policy.namespace.clone(),
