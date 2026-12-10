@@ -23,6 +23,20 @@ These are separate reviewable PRs to keep native changes out of the Studio migra
 
 ---
 
+### Second sweep — fabricated telemetry and plaintext backend transport
+
+**Additional source fixes committed to Studio PR #32 (not deployed):**
+
+- `Services/QihseRespClient.cs` previously sent shared QIHSE `AUTH` over plain TCP to **any RFC1918 endpoint**, without an authenticated QKP/mTLS peer handshake. The legacy client now refuses non-loopback connections and missing credentials; only an explicitly authorized local endpoint can receive the password. This is an **intentional temporary loss of remote LAN telemetry** until the Rust v2 bridge uses pinned QKP/mTLS and current enrolled principal. The query/UI layer must never silently fall back to cleartext or anonymous RESP.
+- `Services/ClusterMeshService.cs` previously **fabricated numeric measurements** (QPS, memory, P50/P95/P99 latency, vector residency, operation counts, 16,384 active slots) and even inferred `HEALTHY_OK` from a count of responding nodes. Every unmeasured number now serializes as `null`; an authenticated RESP PONG says only `RESP_AUTHENTICATED_REACHABLE`, not quorum/CT ownership health. The source no longer invents a current owner map or remote servers from hard-coded fallback inventory, IPs, roles or hardware. It rejects malformed inventory candidates and labels bare TCP/SSH reachability as `*-reachable-unverified`, never as a healthy QIHSE node.
+- Discovered LAN nodes now use the stable 40-hex cluster ID rather than hostname-derived `node-...` display keys; existing clients are replaced on changed endpoints. This ID is **not cryptographic identity proof**; actual federation UUID and ownership validation remains separate.
+- `Models/NodeModels.cs` and React `types/index.ts` express unmeasured metric fields as nullable. `TelemetryView.tsx`, `ClusterMeshView.tsx`, `Header.tsx` display unknown values as `—`/`UNAVAILABLE`, not fabricated 0 or `HEALTHY_OK`. Old benchmark figures and disabled vector actions are labelled historical/unavailable.
+- `portal/tests/StudioSecurityRegression/Program.cs` adds cold-start assertions that no fleet metrics are invented, plus non-loopback plaintext RESP refusal. These C# tests remain **authored but unexecuted** because .NET 8 was unavailable here.
+
+**Potential compatibility impact:** legacy Studio cannot poll remote QIHSE nodes over plaintext RESP anymore. It continues to serve local-loopback data where credentialed, while the Rust v2 QKP/mTLS adapter is built. This is a security fix, not an automatic remote-mesh transport implementation. No stored data migration or privileged key changes are required.
+
+**Verification outstanding:** `dotnet run --project portal/tests/StudioSecurityRegression/StudioSecurityRegression.csproj --configuration Release`, `npm run build` and `make test TEST_JOBS=32` must pass before merging/deployment. The already completed 7/7 slot-map tests do not establish C# or React integration correctness. Preserve the old reviewed production binaries and units for rollback.
+
 ## Decision: rewrite Studio (B), not the legacy browser (A)
 
 Target `portal/src/Qihse.Studio.Server` (ASP.NET Core 8 / SignalR) for a Rust-native API; retain the React/Vite TypeScript client at `portal/src/Qihse.Studio.Client`. Keep `python/qihse/browser` + `dashboard/` available as a security/behaviour reference and fallback until the Rust Studio passes *equivalent* negative-auth tests and the frontend has been migrated. Do not rewrite the existing C QIHSE engine just to build an operations UI.
