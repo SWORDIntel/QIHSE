@@ -14,6 +14,9 @@ path = "src/lib.rs"
 name = "qihse-mesh-discovery"
 path = "src/main.rs"
 
+[features]
+native-federation = []
+
 [dependencies]
 openssl = "0.10"
 libc = "0.2"
