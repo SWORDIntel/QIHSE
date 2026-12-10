@@ -1,4 +1,6 @@
 using System.Net;
+using System.Reflection;
+using Qihse.Studio.Server.Services;
 using Microsoft.AspNetCore.Http;
 using Microsoft.Extensions.Configuration;
 using Microsoft.Extensions.Logging.Abstractions;
@@ -102,5 +104,22 @@ Environment.SetEnvironmentVariable("QIHSE_STUDIO_API_TOKEN", "short");
 try { _ = new StudioAuthMiddleware(_ => Task.CompletedTask); }
 catch (InvalidOperationException) { missingSecretFails = true; }
 Check(missingSecretFails, "invalid bootstrap token fails closed");
+
+// The C# RESP client is not a QKP/mTLS transport. Never send a bearer or
+// cluster password to an arbitrary private-LAN host, and never downgrade
+// to unauthenticated RESP just because an endpoint accepts PING.
+var allowedMethod = typeof(QihseRespClient).GetMethod(
+    "IsAllowedClusterNetwork", BindingFlags.NonPublic | BindingFlags.Static);
+Check(allowedMethod is not null, "legacy RESP policy exists");
+bool Allowed(string address) => (bool)allowedMethod!.Invoke(
+    null, new object[] { IPAddress.Parse(address) })!;
+Check(Allowed("127.0.0.1") && Allowed("::1"), "legacy RESP allows only true loopback");
+Check(!Allowed("192.168.1.55") && !Allowed("10.0.0.2") &&
+      !Allowed("172.16.0.2") && !Allowed("8.8.8.8"),
+      "legacy RESP refuses every remote plaintext credential destination");
+using (var noAuthClient = new QihseRespClient("127.0.0.1", 7100))
+{
+    Check(!await noAuthClient.ConnectAsync(), "no anonymous RESP connection on missing credential");
+}
 
 Console.WriteLine($"Studio auth regression passed: {assertions} assertions");
