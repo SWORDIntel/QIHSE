@@ -413,16 +413,31 @@ bool qihse_index_bulk_load(qihse_index_t* idx,
                            const void* const* keys,
                            const size_t* key_lens,
                            size_t nrows) {
-    if (!idx || !row_ids || !keys || !key_lens) return false;
-    if (idx->type != QIHSE_INDEX_BTREE) {
-        /* For non-BTREE, fall back to per-row insert. */
+    if (!idx) return false;
+
+    /* Wrapped indexes do not accept pre-serialized BTREE/HASH keys. Refuse
+     * rather than dispatching through a NULL native handle. */
+    if (idx->type != QIHSE_INDEX_BTREE && idx->type != QIHSE_INDEX_HASH)
+        return false;
+    if (nrows == 0u) return true;
+    if (!row_ids || !keys || !key_lens) return false;
+
+    /* HASH bulk load is an ordinary series of hash inserts. The old code
+     * called qihse_btree_insert(idx->btree) here even for HASH, where btree
+     * is NULL. Preserve the caller-provided key encoding (raw 8-byte INT64
+     * for single-column hash; serialized bytes for other hash keys). */
+    if (idx->type == QIHSE_INDEX_HASH) {
+        if (!idx->hash) return false;
         for (size_t i = 0; i < nrows; i++) {
-            if (!qihse_btree_insert(idx->btree, keys[i], key_lens[i], row_ids[i]))
+            if (!keys[i] || !qihse_hash_index_insert(
+                    idx->hash, keys[i], key_lens[i], row_ids[i]))
                 return false;
         }
         return true;
     }
 
+    if (!idx->btree || nrows > SIZE_MAX / sizeof(bulk_entry_t))
+        return false;
     /* Sort entries by key, then insert in order. */
     bulk_entry_t* entries = (bulk_entry_t*)malloc(nrows * sizeof(bulk_entry_t));
     if (!entries) return false;
