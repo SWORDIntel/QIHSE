@@ -155,7 +155,7 @@ pub fn authenticate_candidate<B: FederationConnector>(
     let current = transport.recheck()?;
     if current.node != proved.node { return Err(PeerError::WrongNode); }
     if !current.trust.federation_read() { return Err(PeerError::Revoked); }
-    Ok(AdmittedPeer { identity: proved.node, transport })
+    Ok(AdmittedPeer { identity: proved.node, endpoint:hint.endpoint, transport })
 }
 
 #[cfg(test)]
