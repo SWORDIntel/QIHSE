@@ -89,10 +89,14 @@ impl std::error::Error for PeerError {}
 /// separately bind a current principal and namespace policy before acting.
 pub struct AdmittedPeer<L: VerifiedLink> {
     identity: NodeId,
+    endpoint: SocketAddr,
     transport: L,
 }
 impl<L: VerifiedLink> AdmittedPeer<L> {
     pub fn identity(&self) -> NodeId { self.identity }
+    /// The actual destination whose TLS peer identity was verified.
+    /// Never treat an address supplied by third-party gossip as this binding.
+    pub fn endpoint(&self) -> SocketAddr { self.endpoint }
     pub fn current_trust(&mut self) -> Result<RuntimeTrust, PeerError> {
         let current = self.transport.recheck()?;
         if current.node != self.identity { return Err(PeerError::WrongNode); }
@@ -151,7 +155,7 @@ pub fn authenticate_candidate<B: FederationConnector>(
     let current = transport.recheck()?;
     if current.node != proved.node { return Err(PeerError::WrongNode); }
     if !current.trust.federation_read() { return Err(PeerError::Revoked); }
-    Ok(AdmittedPeer { identity: proved.node, transport })
+    Ok(AdmittedPeer { identity: proved.node, endpoint:hint.endpoint, transport })
 }
 
 #[cfg(test)]
