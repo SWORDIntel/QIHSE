@@ -4,6 +4,8 @@
 
 ## 1. Decision and outcome
 
+> **Rust API migration rule (2026-12-10):** New discovery/control-plane APIs, RPC envelopes, SDK entry points, public request/response types and protocol handlers are implemented in **Rust**, not Python. Existing C database and durable-trust primitives are reused through a narrow, reviewed boundary as needed; do not introduce a parallel Python API. The first code slice lives in `rust/qihse-mesh/` (QDISC1 encrypted hint-only multicast with tests). It is not yet a joined cluster or automatic synchronization: subsequent phases will bind candidate hints to the existing authenticated federation TLS and policy mechanisms. Do not mark P2–P7 complete until independently verified.
+
 Turn QIHSE into a **self-discovering, automatically reconnecting, locally sovereign federation**. An already enrolled node starts on a LAN or approved overlay, locates peers without an operator supplying every address, proves its identity automatically, converges permitted membership and namespace state, and rejoins after outages. If no peer is available it remains a valid local database. A brand-new node without a trust grant can be discovered, but **cannot acquire federation authority merely by appearing on the network**.
 
 This is NOT a rewrite of authentication, a new consensus engine, a new database, or a distributed superuser. Implement it as a small lifecycle/orchestration layer around QIHSE's existing cluster bus, overlay discovery, federation identity, TLS/QKP1, replication, rejoin, scoped consensus and CT ownership transfer.
