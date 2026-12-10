@@ -61,7 +61,7 @@ public sealed class StudioAuthMiddleware
         }
         else if (HttpMethods.IsGet(context.Request.Method) &&
                  context.WebSockets.IsWebSocketRequest &&
-                 path.Equals("/hub/telemetry", StringComparison.OrdinalIgnoreCase) &&
+                 string.Equals(path.Value, "/hub/telemetry", StringComparison.OrdinalIgnoreCase) &&
                  context.Request.Query.TryGetValue("access_token", out var query))
         {
             // Browser WebSocket clients cannot set arbitrary authorization
