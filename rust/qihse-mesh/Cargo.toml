@@ -17,6 +17,10 @@ path = "src/main.rs"
 [features]
 native-federation = []
 
+[[bin]]
+name = "qihse-mesh-preflight"
+path = "src/bin/qihse-mesh-preflight.rs"
+
 [dependencies]
 openssl = "0.10"
 libc = "0.2"
