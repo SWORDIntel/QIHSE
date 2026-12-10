@@ -18,9 +18,8 @@ public class ClusterMeshService : BackgroundService
     private readonly Dictionary<string, (string Status, double Ping, DateTime LastChecked)> _remoteProbeCache = new();
     private TelemetryFrame _latestFrame;
     private readonly object _stateLock = new();
-    private long _totalOperations = 0;
     private string _clusterPassword = string.Empty;
-    private string _seedHost = "192.168.1.91";
+    private string _seedHost = "127.0.0.1";
     private int _seedPort = 7100;
     private static readonly Dictionary<string, string> _ipHostCache = new();
 
@@ -232,83 +231,66 @@ public class ClusterMeshService : BackgroundService
 
     private static List<QihseNodeConfig> DiscoverRemoteNodes()
     {
-        var list = new List<QihseNodeConfig>();
-        string[] candidatePaths = new[]
+        // Only inventory-provided, RFC1918 overlay candidates. Never create
+        // fallback machines, voting roles, hard-coded IPs, or hardware claims.
+        // An inventory entry is *not* proof of QIHSE membership or health.
+        string[] paths = { "/etc/qihse/inventory.json", "/etc/qihse/cluster.json" };
+        foreach (var path in paths)
         {
-            "/home/john/i2p-telegram/.private/genesis-20261014/inventory.json",
-            "/etc/qihse/inventory.json",
-            "/etc/qihse/cluster.json"
-        };
-
-        foreach (var path in candidatePaths)
-        {
-            if (File.Exists(path))
+            if (!File.Exists(path)) continue;
+            try
             {
-                try
+                using var doc = JsonDocument.Parse(File.ReadAllText(path));
+                if (!doc.RootElement.TryGetProperty("nodes", out var nodes) ||
+                    nodes.ValueKind != JsonValueKind.Array)
+                    continue;
+
+                int rootPort = 0;
+                if (doc.RootElement.TryGetProperty("resp_port", out var rp) &&
+                    rp.ValueKind == JsonValueKind.Number)
+                    rp.TryGetInt32(out rootPort);
+                var candidates = new List<QihseNodeConfig>();
+                foreach (var n in nodes.EnumerateArray())
                 {
-                    var json = File.ReadAllText(path);
-                    using var doc = JsonDocument.Parse(json);
-                    if (doc.RootElement.TryGetProperty("nodes", out var nodesEl))
-                    {
-                        int defaultPort = doc.RootElement.TryGetProperty("resp_port", out var rp) ? rp.GetInt32() : 7101;
-                        foreach (var n in nodesEl.EnumerateArray())
-                        {
-                            string role = n.GetProperty("role").GetString() ?? "remote";
-                            string rawWgIp = n.GetProperty("wireguard_ip").GetString() ?? "";
+                    if (n.ValueKind != JsonValueKind.Object ||
+                        !n.TryGetProperty("wireguard_ip", out var address) ||
+                        address.ValueKind != JsonValueKind.String)
+                        continue;
 
-                            // Management WireGuard interface routes over 10.249.73.0/24 (hc-mgmt)
-                            string mgmtIp = rawWgIp.StartsWith("10.247.73.")
-                                ? rawWgIp.Replace("10.247.73.", "10.249.73.")
-                                : (role switch
-                                {
-                                    "main" => "10.249.73.1",
-                                    "secondary" => "10.249.73.3",
-                                    "tertiary" => "10.249.73.5",
-                                    _ => rawWgIp
-                                });
+                    var host = address.GetString();
+                    if (string.IsNullOrWhiteSpace(host) ||
+                        !IPAddress.TryParse(host, out var ip) ||
+                        ip.AddressFamily != AddressFamily.InterNetwork)
+                        continue;
+                    byte[] octets = ip.GetAddressBytes();
+                    bool privateAddress = octets[0] == 10 ||
+                        (octets[0] == 172 && octets[1] >= 16 && octets[1] <= 31) ||
+                        (octets[0] == 192 && octets[1] == 168);
+                    if (!privateAddress) continue;
 
-                            string id = $"node-remote-{role}";
-                            string name = role; // "main", "secondary", "tertiary"
-                            string publicIp = role switch
-                            {
-                                "main" => "147.45.48.27",
-                                "secondary" => "45.143.203.73",
-                                "tertiary" => "62.60.187.164",
-                                _ => ""
-                            };
-                            string displayHost = string.IsNullOrEmpty(publicIp) ? mgmtIp : $"{mgmtIp} ({publicIp})";
-                            string roleDesc = role == "main" ? "leader" : (role == "secondary" ? "follower" : "fallback");
-                            string arch = role switch
-                            {
-                                "main" => "Russian Primary Cloud VPS (WireGuard Hub)",
-                                "secondary" => "Russian Secondary Cloud VPS (Voter 1)",
-                                "tertiary" => "Russian Tertiary Cloud VPS (3rd Fallback Node)",
-                                _ => "Remote Sovereign Cloud VPS"
-                            };
-                            var caps = new List<string> { "PQC ML-DSA-87", "ML-KEM-1024", "WireGuard Mux" };
-                            if (role == "main") caps.Add("Consensus Leader");
-                            else if (role == "secondary") caps.Add("Consensus Follower");
-                            else caps.AddRange(new[] { "Fallback Voter", "Tier 2 Priority" });
+                    int port = rootPort;
+                    if (n.TryGetProperty("resp_port", out var entryPort) &&
+                        entryPort.ValueKind == JsonValueKind.Number)
+                        entryPort.TryGetInt32(out port);
+                    if (port < 1 || port > 65535) continue;
 
-                            string partition = role == "tertiary" ? "Asymmetric Fallback Partition" : "Sovereign Consensus Partition";
-                            string tier = $"WireGuard Mgmt Mesh ({mgmtIp}:{defaultPort})";
-
-                            list.Add(new QihseNodeConfig(
-                                id, name, "Remote Sovereign Mesh", "remote", mgmtIp, displayHost, defaultPort, roleDesc, arch, caps, partition, tier
-                            ));
-                        }
-                        if (list.Count > 0) return list;
-                    }
+                    string role = n.TryGetProperty("role", out var r) &&
+                        r.ValueKind == JsonValueKind.String
+                            ? r.GetString() ?? "unknown" : "unknown";
+                    string name = n.TryGetProperty("name", out var display) &&
+                        display.ValueKind == JsonValueKind.String
+                            ? display.GetString() ?? host : host;
+                    candidates.Add(new QihseNodeConfig(
+                        $"configured-{host}", name, "Remote Inventory", "remote",
+                        host, host, port, $"reported:{role}", "Not attested",
+                        new List<string>(), "unassigned",
+                        $"Configured overlay endpoint ({host}:{port}); unverified"));
                 }
-                catch { }
+                if (candidates.Count > 0) return candidates;
             }
+            catch { /* Malformed inventory is absent evidence, not a fallback role. */ }
         }
-
-        // Robust fallback if inventory file is inaccessible
-        list.Add(new QihseNodeConfig("node-remote-main", "main", "Remote Sovereign Mesh", "remote", "10.249.73.1", "10.249.73.1 (147.45.48.27)", 7101, "leader", "Russian Primary Cloud VPS (WireGuard Hub)", new List<string> { "PQC ML-DSA-87", "ML-KEM-1024", "WireGuard Mux", "Consensus Leader" }, "Sovereign Consensus Partition", "WireGuard Mgmt Mesh (10.249.73.1:7101)"));
-        list.Add(new QihseNodeConfig("node-remote-secondary", "secondary", "Remote Sovereign Mesh", "remote", "10.249.73.3", "10.249.73.3 (45.143.203.73)", 7101, "follower", "Russian Secondary Cloud VPS (Voter 1)", new List<string> { "PQC ML-DSA-87", "ML-KEM-1024", "WireGuard Mux", "Consensus Follower" }, "Sovereign Consensus Partition", "WireGuard Mgmt Mesh (10.249.73.3:7101)"));
-        list.Add(new QihseNodeConfig("node-remote-tertiary", "tertiary", "Remote Sovereign Mesh", "remote", "10.249.73.5", "10.249.73.5 (62.60.187.164)", 7101, "fallback", "Russian Tertiary Cloud VPS (3rd Fallback Node)", new List<string> { "PQC ML-DSA-87", "ML-KEM-1024", "WireGuard Mux", "Fallback Voter", "Tier 2 Priority" }, "Asymmetric Fallback Partition", "WireGuard Mgmt Mesh (10.249.73.5:7101)"));
-        return list;
+        return new List<QihseNodeConfig>();
     }
 
     private static async Task<(string Status, double Ping)> ProbeRemoteNodeAsync(QihseNodeConfig cfg, CancellationToken ct)
@@ -355,8 +337,9 @@ public class ClusterMeshService : BackgroundService
 
         _configuredNodes = new List<QihseNodeConfig>
         {
-            new("node-0", localName, "Local LAN Mesh", "lan", _seedHost, _seedHost, _seedPort, "master",
-                $"{localArch} (Primary Sovereign Node)", localCaps, "0-4549 10923-16383", $"Direct Gigabit LAN ({_seedHost}:{_seedPort})")
+            new("node-0", localName, "Local LAN Mesh", "lan", _seedHost, _seedHost, _seedPort, "unverified",
+                $"{localArch} (Local hardware detected; QIHSE authority unverified)",
+                localCaps, "unassigned", $"Configured local endpoint ({_seedHost}:{_seedPort})")
         };
 
         // Add remote nodes dynamically discovered from inventory
@@ -430,30 +413,19 @@ public class ClusterMeshService : BackgroundService
 
                 string arch;
                 List<string> caps;
-
                 if (isMyself)
                 {
-                    var (detectedArch, detectedCaps) = DetectLocalHardware();
-                    arch = $"{detectedArch} (Primary Sovereign Node)";
-                    caps = detectedCaps;
-                }
-                else if (machineName == "730xd" || host == "192.168.1.90")
-                {
-                    arch = "Broadwell-EP (Dual Xeon E5-2690 v4 - 56T)";
-                    caps = new List<string> { "AVX2", "FMA3", "BMI1", "BMI2", "MOVBE", "TSX (RTM)", "RDSEED", "ADX", "PCLMUL (6.0 GiB/s)", "LZCNT" };
-                }
-                else if (machineName == "t320" || host == "192.168.1.250")
-                {
-                    arch = "Zen 2 (AMD EPYC 7662 64C/128T)";
-                    caps = new List<string> { "AVX2", "SHA-NI", "CLZERO", "CLWB", "RDPID", "ADX", "RDSEED", "64 Cores" };
+                    var (localArch, localCaps) = DetectLocalHardware();
+                    arch = $"{localArch} (observed on this process host)";
+                    caps = localCaps;
                 }
                 else
                 {
-                    arch = $"x86_64 Sovereign Cluster Node ({machineName})";
-                    caps = new List<string> { "AVX", "AES-NI", "PCLMUL (Hardware CRC16)", "POPCNT" };
+                    // Name/IP are mutable hints and cannot attest remote CPU ISA.
+                    arch = "Unverified remote hardware";
+                    caps = new List<string>();
                 }
-
-                string tier = $"Direct Gigabit LAN ({displayHost}:{port})";
+                string tier = $"Reported RESP endpoint ({displayHost}:{port}); not an authenticated CT receipt";
 
                 discoveredLanNodes.Add(new QihseNodeConfig(
                     nodeId, machineName, "Local LAN Mesh", "lan", connectHost, displayHost, port, role, arch, caps, slots, tier
@@ -464,7 +436,7 @@ public class ClusterMeshService : BackgroundService
             {
                 // Put local node first
                 var sortedLan = discoveredLanNodes
-                    .OrderByDescending(n => n.DisplayHost == "192.168.1.91" || n.ConnectHost == "127.0.0.1")
+                    .OrderByDescending(n => n.ConnectHost == "127.0.0.1" || n.ConnectHost == "::1")
                     .ToList();
 
                 var remoteNodes = DiscoverRemoteNodes();
