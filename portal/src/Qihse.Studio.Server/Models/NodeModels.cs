@@ -14,22 +14,22 @@ public record QihseNode(
     [property: JsonPropertyName("architecture")] string Architecture,
     [property: JsonPropertyName("isaCapabilities")] List<string> IsaCapabilities,
     [property: JsonPropertyName("shardSlots")] string ShardSlots,
-    [property: JsonPropertyName("pingMs")] double PingMs,
-    [property: JsonPropertyName("memoryBytes")] long MemoryBytes,
-    [property: JsonPropertyName("qps")] double Qps,
+    [property: JsonPropertyName("pingMs")] double? PingMs,
+    [property: JsonPropertyName("memoryBytes")] long? MemoryBytes,
+    [property: JsonPropertyName("qps")] double? Qps,
     [property: JsonPropertyName("networkTier")] string NetworkTier
 );
 
 public record TelemetryFrame(
     [property: JsonPropertyName("timestamp")] long Timestamp,
-    [property: JsonPropertyName("qps")] double Qps,
-    [property: JsonPropertyName("latencyP50Us")] double LatencyP50Us,
-    [property: JsonPropertyName("latencyP95Us")] double LatencyP95Us,
-    [property: JsonPropertyName("latencyP99Us")] double LatencyP99Us,
-    [property: JsonPropertyName("activeVectors")] long ActiveVectors,
-    [property: JsonPropertyName("totalOperations")] long TotalOperations,
+    [property: JsonPropertyName("qps")] double? Qps,
+    [property: JsonPropertyName("latencyP50Us")] double? LatencyP50Us,
+    [property: JsonPropertyName("latencyP95Us")] double? LatencyP95Us,
+    [property: JsonPropertyName("latencyP99Us")] double? LatencyP99Us,
+    [property: JsonPropertyName("activeVectors")] long? ActiveVectors,
+    [property: JsonPropertyName("totalOperations")] long? TotalOperations,
     [property: JsonPropertyName("nodes")] List<QihseNode> Nodes,
-    [property: JsonPropertyName("activeSlots")] int ActiveSlots,
+    [property: JsonPropertyName("activeSlots")] int? ActiveSlots,
     [property: JsonPropertyName("clusterState")] string ClusterState
 );
 
