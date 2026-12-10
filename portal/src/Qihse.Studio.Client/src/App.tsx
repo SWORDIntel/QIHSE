@@ -25,7 +25,7 @@ export default function App() {
 
       <main className="flex-1 max-w-7xl w-full mx-auto p-6">
         {activeTab === 'telemetry' && <TelemetryView telemetry={telemetry} />}
-        {activeTab === 'cluster' && <ClusterMeshView telemetry={telemetry} apiToken={apiToken} />}
+        {activeTab === 'cluster' && <ClusterMeshView telemetry={telemetry} />}
         {activeTab === 'vectors' && <VectorHnswView apiToken={apiToken} />}
       </main>
 
