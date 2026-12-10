@@ -114,8 +114,7 @@ impl Default for CandidateDialBudget { fn default() -> Self { Self::new() } }
 impl CandidateDialBudget {
     pub fn new() -> Self { Self { attempts: HashMap::new() } }
     pub fn ready(&mut self, endpoint: SocketAddr, now: Instant) -> bool {
-        self.attempts.retain(|_, (_, until)| *until > now);
-        !self.attempts.contains_key(&endpoint)
+        self.attempts.get(&endpoint).map(|(_,until)| now >= *until).unwrap_or(true)
     }
     pub fn failed(&mut self, endpoint: SocketAddr, now: Instant) -> Result<(), PeerError> {
         if !self.attempts.contains_key(&endpoint) && self.attempts.len() >= MAX_PENDING_ENDPOINTS {
