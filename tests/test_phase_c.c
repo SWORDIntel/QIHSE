@@ -200,28 +200,37 @@ static void test_tracing(void) {
     assert(qihse_tracer_span_count(tracer) == 2);
     assert(qihse_span_duration_ns(root) < 60000000000ULL);
 
-    /*
-     * KNOWN DEFECT (reported, not asserted): qihse_span_start() always mints a
-     * fresh trace_id and never inherits the parent's, so spans of one logical
-     * trace are exported as separate traces even though the parent link is
-     * recorded.  Printed rather than asserted so a fix cannot break this test.
-     */
-    printf("NOTE tracing: child span trace_id %s the parent's trace_id "
-           "(OpenTelemetry requires them to match) -- see "
-           "docs/architecture/operational_protocols.md\n",
-           (strcmp(child->trace_id, root->trace_id) == 0) ? "matches" : "differs from");
+    /* Children MUST inherit their parent's trace ID. The old implementation
+     * minted one per span; a merely printed NOTE concealed that failure. */
+    assert(strcmp(child->trace_id, root->trace_id) == 0);
+    assert(qihse_span_start(tracer, "orphan", "unknown-parent") == NULL);
+
+    /* Long/malicious tag data previously broke snprintf buffer accounting
+     * and could write out of bounds. The exporter now grows before writing,
+     * quotes JSON correctly, and refuses allocation overflow. */
+    assert(qihse_span_set_tag(root, "quoted\\\"key", "line1\nline2\\backslash") == 0);
+    char* long_value = (char*)malloc(20001);
+    assert(long_value);
+    memset(long_value, 'x', 20000);
+    long_value[20000] = '\0';
+    assert(qihse_span_set_tag(root, "long", long_value) == 0);
+    free(long_value);
 
     char* json = qihse_tracer_export_json(tracer);
     assert(json);
     assert(strstr(json, "query_execute") != NULL);
     assert(strstr(json, "parse") != NULL);
     assert(strstr(json, "db.system") != NULL);
+    assert(strstr(json, "quoted\\\\\\\"key") != NULL);
+    assert(strstr(json, "\\\\u000a") != NULL);
+    assert(strlen(json) > 20000u);
+    assert(strstr(json + strlen(json) - 2u, "]}") != NULL);
     free(json);
 
     /* A disabled tracer records nothing new. */
     qihse_tracer_set_enabled(tracer, 0);
     qihse_span_t* dropped = qihse_span_start(tracer, "should_not_record", NULL);
-    if (dropped) qihse_span_finish(tracer, dropped);
+    assert(dropped == NULL);
     assert(qihse_tracer_span_count(tracer) == 2);
 
     qihse_tracer_destroy(tracer);
