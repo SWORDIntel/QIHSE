@@ -349,6 +349,21 @@ mod tests {
         assert!(open(&key,7,[1;16],&frame[..FRAME_LEN-1],b.sent_ms).is_err());
     }
     #[test]
+    fn deterministic_aes_gcm_interop_vector() {
+        // Independently generated with AESGCM(key).encrypt(nonce, payload, header)
+        // using the 24-byte QDISC1 header as AAD and 64-byte exact payload.
+        // Locks down network byte order, offset and 16-byte tag placement.
+        let (beacon, key, nonce) = sample(1_700_000_000_000);
+        let frame = seal(&key, 7, nonce, &beacon).unwrap();
+        let hex = frame.iter().map(|b| format!("{b:02x}")).collect::<String>();
+        assert_eq!(hex, concat!(
+            "514453310101000000070001020304050607000000010040",
+            "d3ab61e51c691d6a244ae7f8462c72427dbe9627e6e19b15d41f29cdebd5992f",
+            "63270cc0d8f738e2776f4c728ca7fd2ba98a101068f5d7f6331269c0deeb2cc0",
+            "fc5f0fe63db53925e942c3e03736dc2c"
+        ));
+    }
+    #[test]
     fn observe_only_replay_deny_self_and_lan_filter() {
         let (b, key, nonce) = sample(1_700_000_000_000);
         let frame = seal(&key, 7, nonce, &b).unwrap();
