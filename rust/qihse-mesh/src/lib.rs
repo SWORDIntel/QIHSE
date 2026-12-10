@@ -83,14 +83,16 @@ pub fn load_discovery_key(path: &Path) -> Result<[u8; KEY_LEN]> {
 pub fn create_discovery_key(path: &Path) -> Result<()> {
     let mut key = [0u8; KEY_LEN];
     rand_bytes(&mut key)?;
-    let result = (|| -> Result<()> {
-        let mut file = OpenOptions::new().write(true).create_new(true).mode(0o600).open(path)?;
-        file.write_all(&key)?;
-        file.sync_all()?;
-        Ok(())
-    })();
+    let mut file = OpenOptions::new().write(true).create_new(true).mode(0o600).open(path)?;
+    let result = file.write_all(&key).and_then(|_| file.sync_all());
     key.fill(0);
-    result
+    if let Err(e) = result {
+        // Do not leave a truncated secret that could later be misprovisioned.
+        drop(file);
+        let _ = std::fs::remove_file(path);
+        return Err(Error::Io(e));
+    }
+    Ok(())
 }
 
 pub fn system_time_ms() -> Result<u64> {
@@ -247,7 +249,8 @@ pub fn open(key: &[u8; KEY_LEN], expected_epoch: u32, expected_cluster: [u8; 16]
         return Err(Error::Invalid("nonce/counter mismatch"));
     }
     if b.sent_ms > now_ms.saturating_add(MAX_CLOCK_FUTURE_MS)
-        || now_ms.saturating_sub(b.sent_ms) > MAX_CLOCK_AGE_MS {
+        || now_ms.saturating_sub(b.sent_ms) > MAX_CLOCK_AGE_MS
+        || now_ms.saturating_sub(b.sent_ms) > u64::from(b.ttl_seconds) * 1000 {
         return Err(Error::Invalid("stale or future beacon"));
     }
     Ok(Opened { beacon: b, nonce, epoch })
@@ -341,6 +344,7 @@ mod tests {
         assert!(open(&key,8,[1;16],&frame,b.sent_ms).is_err());
         assert!(open(&key,7,[4;16],&frame,b.sent_ms).is_err());
         assert!(open(&key,7,[1;16],&frame,b.sent_ms + MAX_CLOCK_AGE_MS + 1).is_err());
+        assert!(open(&key,7,[1;16],&frame,b.sent_ms + 30_001).is_err());
         assert!(open(&key,7,[1;16],&frame,b.sent_ms - MAX_CLOCK_FUTURE_MS - 1).is_err());
         assert!(open(&key,7,[1;16],&frame[..FRAME_LEN-1],b.sent_ms).is_err());
     }
