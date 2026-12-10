@@ -42,7 +42,7 @@ export const VectorHnswView: React.FC<{ apiToken: string }> = ({ apiToken }) => 
             </h2>
           </div>
           <div className="text-xs text-slate-400">
-            Broad Oak Engine · 100,000 Vectors (128 Dimensions)
+            Native vector-search API is not yet connected (HTTP 501)
           </div>
         </div>
 
@@ -93,18 +93,18 @@ export const VectorHnswView: React.FC<{ apiToken: string }> = ({ apiToken }) => 
           <div>
             <button
               onClick={handleSearch}
-              disabled={loading}
+              disabled
               className="w-full py-2 px-4 rounded bg-purple-600 hover:bg-purple-500 text-white font-bold text-xs flex items-center justify-center gap-2 transition-colors disabled:opacity-50"
             >
               <Search size={14} />
-              {loading ? 'Searching SIMD...' : 'Run Query Benchmark'}
+              {loading ? 'Searching SIMD...' : 'Query unavailable (501)'}
             </button>
           </div>
         </div>
       </div>
 
       {error && <p role="alert" className="text-red-400 text-sm">{error}</p>}
-      {/* Latency Comparison Across Precision Modes */}
+      {/* Historic kernel experiments (not live cluster measurements) */}
       <div className="grid grid-cols-1 md:grid-cols-3 gap-4">
         <div className="p-4 rounded-lg bg-[#12151d] border border-slate-800">
           <div className="text-xs text-slate-400 flex items-center justify-between">
@@ -115,7 +115,7 @@ export const VectorHnswView: React.FC<{ apiToken: string }> = ({ apiToken }) => 
             3.89 ms <span className="text-xs text-emerald-400 font-normal">p50 @ 100K vecs</span>
           </div>
           <p className="text-[11px] text-slate-400 mt-1">
-            64 MACs/cycle via <code className="text-purple-300">vpdpbusd</code> on Zen 4 & Broadwell 4-way unroll.
+            Historic ISA-specific kernel result; not live telemetry or evidence of AVX-512 on Broadwell.
           </p>
         </div>
 
@@ -128,7 +128,7 @@ export const VectorHnswView: React.FC<{ apiToken: string }> = ({ apiToken }) => 
             176 µs <span className="text-xs text-emerald-400 font-normal">p50 @ 10K vecs (5.96x)</span>
           </div>
           <p className="text-[11px] text-slate-400 mt-1">
-            50% reduced bus bandwidth promoting top-M candidates for exact FP32 re-ranking.
+            Historical experiment; requires a measured workload and exact FP32 reference before comparison.
           </p>
         </div>
 
@@ -141,7 +141,7 @@ export const VectorHnswView: React.FC<{ apiToken: string }> = ({ apiToken }) => 
             512 dims/cycle <span className="text-xs text-amber-400 font-normal">8x speedup</span>
           </div>
           <p className="text-[11px] text-slate-400 mt-1">
-            Hardware 512-bit vector popcount (<code className="text-amber-300">_mm512_popcnt_epi64</code>).
+            ISA-dependent kernel capability; runtime support is not established by this display.
           </p>
         </div>
       </div>
