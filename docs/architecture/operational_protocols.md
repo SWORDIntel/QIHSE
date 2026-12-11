@@ -21,12 +21,9 @@
 >   not covered by any test.** `tests/test_phase_c.c` exercises the health/ping
 >   handlers, route registration and the dispatcher only.
 >
-> Remaining SQL defect reported by the test: `qihse_sql_parse_sample()`
-> drops `SAMPLE ... OFFSET`. The tracing parent-ID defect and unsafe JSON
-> exporter have a source fix on the separate tracing bugfix branch; the tracing
-> tests now assert inheritance and long escaped exports, with a standalone
-> ASan/UBSan smoke passing. Full `make test-phase-c` still requires the normal
-> project build host; do not count this source change as deployed.
+> The SQL `SAMPLE ... OFFSET` parser and tracing parent-ID/JSON exporter
+> have source fixes, with `tests/test_phase_c.c` asserting both regressions.
+> These merges are not a deployment; the full suite remains pending.
 
 ## Overview
 
@@ -238,9 +235,13 @@ MATCH, the six MergeTree engine names, materialized views (including
 IF NOT EXISTS), dictionaries, ARRAY JOIN, FINAL, PREWHERE, SAMPLE, SETTINGS and
 the ClickHouse function detector. Two limits:
 
-- `qihse_sql_parse_sample()` drops `SAMPLE ... OFFSET`: the keyword list it
-  clamps the expression to includes `OFFSET`, so the OFFSET branch is
-  unreachable and `offset_expr` is never set. Printed as a `NOTE` by the test.
+- `qihse_sql_parse_sample()` previously dropped `SAMPLE ... OFFSET`
+  because `OFFSET` was incorrectly included in the list of terminating
+  clauses. The fixed parser now preserves SAMPLE and OFFSET as separate
+  expressions and refuses empty values; the test asserts both valid and
+  malformed cases. The source change is not a full SQL grammar implementation,
+  and production acceptance still requires the normal `make test-phase-c`
+  and aggregate suite on the target build host.
 - The `MATCH` highlight flag is parsed with `atoi()`, so the literal `true`
   yields 0; pass a number.
 

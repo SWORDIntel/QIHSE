@@ -751,8 +751,10 @@ int qihse_sql_parse_sample(const char* sql, qihse_ch_sample_spec_t* out) {
     const char* start = p;
     const char* end = start + strlen(start);
 
-    /* SAMPLE is followed by OFFSET, WHERE, PREWHERE, GROUP BY, etc. */
-    const char* next_kws[] = {"OFFSET", "WHERE", "PREWHERE", "GROUP BY", "ORDER BY",
+    /* OFFSET belongs to SAMPLE rather than terminating it. A preceding
+     * implementation included OFFSET in this terminator list, so the
+     * off_p < end check below could never succeed. */
+    const char* next_kws[] = {"WHERE", "PREWHERE", "GROUP BY", "ORDER BY",
                                "LIMIT", "HAVING", "SETTINGS", "ARRAY JOIN",
                                "LEFT ARRAY JOIN", "UNION", "INTERSECT", "EXCEPT", "FINAL"};
     for (size_t i = 0; i < sizeof(next_kws)/sizeof(next_kws[0]); i++) {
@@ -761,21 +763,42 @@ int qihse_sql_parse_sample(const char* sql, qihse_ch_sample_spec_t* out) {
     }
     while (end > start && isspace((unsigned char)end[-1])) end--;
 
-    /* Check for OFFSET */
-    const char* off_p = strcasestr(start, "OFFSET");
-    if (off_p && off_p < end) {
-        out->sample_expr = strndup(start, (size_t)(off_p - start));
-        /* Trim whitespace */
-        char* e = out->sample_expr + strlen(out->sample_expr) - 1;
-        while (e > out->sample_expr && isspace((unsigned char)*e)) { *e = '\0'; e--; }
-        const char* off_start = off_p + 6;
-        off_start = ch_skip_ws(off_start);
-        out->is_offset = 1;
-        out->offset_expr = strndup(off_start, (size_t)(end - off_start));
-    } else {
-        out->sample_expr = strndup(start, (size_t)(end - start));
+    /* Recognize OFFSET as its own keyword. Do not treat "offset_field" or
+     * substring matches as a clause boundary. */
+    const char* off_p = start;
+    while ((off_p = strcasestr(off_p, "OFFSET")) != NULL) {
+        if (off_p >= end) { off_p = NULL; break; }
+        if (off_p > start && isspace((unsigned char)off_p[-1]) &&
+            (off_p + 6 == end || isspace((unsigned char)off_p[6])))
+            break;
+        off_p += 6;
     }
-
+    const char* sample_end = off_p ? off_p : end;
+    while (sample_end > start && isspace((unsigned char)sample_end[-1]))
+        sample_end--;
+    if (sample_end == start) return -1;
+    out->sample_expr = strndup(start, (size_t)(sample_end - start));
+    if (!out->sample_expr) return -1;
+    if (off_p) {
+        const char* offset_start = ch_skip_ws(off_p + 6);
+        const char* offset_end = end;
+        while (offset_end > offset_start &&
+               isspace((unsigned char)offset_end[-1]))
+            offset_end--;
+        if (offset_start >= offset_end) {
+            free(out->sample_expr);
+            out->sample_expr = NULL;
+            return -1;
+        }
+        out->offset_expr = strndup(offset_start,
+                                   (size_t)(offset_end - offset_start));
+        if (!out->offset_expr) {
+            free(out->sample_expr);
+            out->sample_expr = NULL;
+            return -1;
+        }
+        out->is_offset = 1;
+    }
     return 0;
 }
 

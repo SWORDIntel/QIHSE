@@ -730,18 +730,33 @@ static void test_sql_extensions(void) {
     assert(sample.is_offset == 0);
     qihse_ch_sample_spec_free(&sample);
 
-    /* KNOWN DEFECT (reported, not asserted): SAMPLE ... OFFSET drops the
-     * OFFSET.  qihse_sql_parse_sample() clamps the expression end to the first
-     * of a keyword list that itself contains "OFFSET", so the OFFSET branch
-     * (`off_p < end`) can never be taken. */
+    /* OFFSET belongs to SAMPLE and must not be discarded by terminating
+     * keyword selection. The previous version only printed a NOTE. */
     memset(&sample, 0, sizeof(sample));
     assert(qihse_sql_parse_sample("SELECT * FROM t SAMPLE 0.1 OFFSET 0.5",
                                   &sample) == 0);
-    printf("NOTE sql extensions: SAMPLE 0.1 OFFSET 0.5 parsed with is_offset=%d, "
-           "offset_expr=%s (the OFFSET is dropped) -- see "
-           "docs/architecture/operational_protocols.md\n",
-           sample.is_offset, sample.offset_expr ? sample.offset_expr : "absent");
+    assert(sample.sample_expr && strcmp(sample.sample_expr, "0.1") == 0);
+    assert(sample.is_offset == 1);
+    assert(sample.offset_expr && strcmp(sample.offset_expr, "0.5") == 0);
     qihse_ch_sample_spec_free(&sample);
+
+    /* Next clauses must not spill into SAMPLE/OFFSET. */
+    memset(&sample, 0, sizeof(sample));
+    assert(qihse_sql_parse_sample(
+        "SELECT * FROM t SAMPLE 1/10 OFFSET 1/5 WHERE id > 100", &sample) == 0);
+    assert(sample.sample_expr && strcmp(sample.sample_expr, "1/10") == 0);
+    assert(sample.is_offset == 1);
+    assert(sample.offset_expr && strcmp(sample.offset_expr, "1/5") == 0);
+    qihse_ch_sample_spec_free(&sample);
+
+    /* Malformed or empty pieces must fail rather than returning a
+     * syntactically successful but semantically incomplete sample clause. */
+    memset(&sample, 0, sizeof(sample));
+    assert(qihse_sql_parse_sample("SELECT * FROM t SAMPLE 0.1 OFFSET", &sample) != 0);
+    assert(qihse_sql_parse_sample("SELECT * FROM t SAMPLE OFFSET 0.5", &sample) != 0);
+    assert(qihse_sql_parse_sample("SELECT * FROM t SAMPLE 0.1 OFFSET WHERE x=1",
+                                  &sample) != 0);
+    assert(qihse_sql_parse_sample("SELECT * FROM t SAMPLE", &sample) != 0);
 
     qihse_ch_query_settings_t settings;
     memset(&settings, 0, sizeof(settings));
