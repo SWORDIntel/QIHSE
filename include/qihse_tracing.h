@@ -35,6 +35,10 @@ qihse_tracer_t* qihse_tracer_create(void);
 void qihse_tracer_destroy(qihse_tracer_t* tracer);
 void qihse_tracer_set_enabled(qihse_tracer_t* tracer, int enabled);
 
+/* A registered span is owned by its tracer until tracer_destroy().
+ * Do not call qihse_span_destroy() on it independently or concurrently with
+ * tracer_destroy(): that invalidates borrowed pointers. Known local parents
+ * inherit their trace_id; unknown parent_span_id fails closed. */
 qihse_span_t* qihse_span_start(qihse_tracer_t* tracer, const char* operation_name, const char* parent_span_id);
 int qihse_span_finish(qihse_tracer_t* tracer, qihse_span_t* span);
 int qihse_span_set_tag(qihse_span_t* span, const char* key, const char* value);
