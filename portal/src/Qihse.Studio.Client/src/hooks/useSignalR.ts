@@ -32,14 +32,26 @@ export function useSignalR(apiToken: string) {
     connection.on('ReceiveTelemetry', (frame: TelemetryFrame) => {
       if (!stopped) setTelemetry(frame);
     });
-    connection.onreconnecting(() => { if (!stopped) setIsConnected(false); });
+    connection.onreconnecting(() => {
+      if (!stopped) {
+        setIsConnected(false);
+        // A disconnected or revoked stream is not proof that the last
+        // snapshot is still authorized/current. Do not keep it visible.
+        setTelemetry(null);
+      }
+    });
     connection.onreconnected(() => {
       if (!stopped) {
         setIsConnected(true);
         setConnectionError(null);
       }
     });
-    connection.onclose(() => { if (!stopped) setIsConnected(false); });
+    connection.onclose(() => {
+      if (!stopped) {
+        setIsConnected(false);
+        setTelemetry(null);
+      }
+    });
 
     connection.start()
       .then(() => {
