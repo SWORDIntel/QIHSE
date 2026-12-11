@@ -213,3 +213,8 @@ rust/*/target/
 /ct1-*/
 /brain-ct*/
 /aimem/
+
+# Local analysis outputs and generated bundles
+/artifacts/
+/dashboard/dist-v1/
+/codegraph-chunked-tests-*/
