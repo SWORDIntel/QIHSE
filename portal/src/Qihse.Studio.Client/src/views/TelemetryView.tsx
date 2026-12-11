@@ -9,7 +9,7 @@ export const TelemetryView: React.FC<TelemetryViewProps> = ({ telemetry }) => {
   if (!telemetry) {
     return (
       <div className="py-20 text-center text-slate-500 animate-pulse">
-        Connecting to ASP.NET Core SignalR hub...
+        Awaiting authenticated QIHSE telemetry…
       </div>
     );
   }
@@ -49,10 +49,10 @@ export const TelemetryView: React.FC<TelemetryViewProps> = ({ telemetry }) => {
 
           <div className="text-right shrink-0">
             <div className="text-xs font-mono text-cyan-400 font-bold">
-              {Math.round(node.qps).toLocaleString()} ops/s
+              {node.qps === null ? '— (unmeasured)' : `${Math.round(node.qps).toLocaleString()} ops/s`}
             </div>
             <div className="text-[10px] text-slate-400">
-              RTT: {node.pingMs > 0 ? `${node.pingMs.toFixed(1)} ms` : '—'}
+              RTT: {node.pingMs !== null && node.pingMs > 0 ? `${node.pingMs.toFixed(1)} ms` : '—'}
             </div>
           </div>
         </div>
@@ -76,7 +76,7 @@ export const TelemetryView: React.FC<TelemetryViewProps> = ({ telemetry }) => {
         {/* Shard Slots & Memory */}
         <div className="flex items-center justify-between text-[11px] text-slate-400 mt-3 pt-2 border-t border-slate-800/60 font-mono">
           <span>Partition: {node.shardSlots}</span>
-          <span>RAM: {(node.memoryBytes / (1024 * 1024 * 1024)).toFixed(1)} GB</span>
+          <span>RAM: {node.memoryBytes === null ? '—' : `${(node.memoryBytes / (1024 * 1024 * 1024)).toFixed(1)} GB`}</span>
         </div>
 
         {/* Active ISA Capability Badges */}
@@ -116,11 +116,11 @@ export const TelemetryView: React.FC<TelemetryViewProps> = ({ telemetry }) => {
             <Zap size={14} className="text-cyan-400" />
           </div>
           <div className="text-2xl font-bold text-slate-100">
-            {Math.round(telemetry.qps).toLocaleString()}{' '}
+            {telemetry.qps === null ? '—' : Math.round(telemetry.qps).toLocaleString()}{' '}
             <span className="text-xs font-normal text-cyan-400">ops/s</span>
           </div>
           <div className="text-[11px] text-emerald-400 mt-2 flex items-center gap-1">
-            <span>↑ High-throughput RESP pipeline active</span>
+            <span>Only source-measured QPS is reported; otherwise unavailable.</span>
           </div>
         </div>
 
@@ -132,12 +132,12 @@ export const TelemetryView: React.FC<TelemetryViewProps> = ({ telemetry }) => {
             <Clock size={14} className="text-emerald-400" />
           </div>
           <div className="text-2xl font-bold text-slate-100">
-            {telemetry.latencyP50Us.toFixed(1)}{' '}
+            {telemetry.latencyP50Us === null ? '—' : telemetry.latencyP50Us.toFixed(1)}{' '}
             <span className="text-xs font-normal text-emerald-400">µs</span>
           </div>
           <div className="text-[11px] text-slate-400 mt-2">
-            P95: <span className="text-slate-200">{telemetry.latencyP95Us.toFixed(1)} µs</span> · P99:{' '}
-            <span className="text-slate-200">{telemetry.latencyP99Us.toFixed(1)} µs</span>
+            P95: <span className="text-slate-200">{telemetry.latencyP95Us === null ? '—' : telemetry.latencyP95Us.toFixed(1)} µs</span> · P99:{' '}
+            <span className="text-slate-200">{telemetry.latencyP99Us === null ? '—' : telemetry.latencyP99Us.toFixed(1)} µs</span>
           </div>
         </div>
 
@@ -149,9 +149,9 @@ export const TelemetryView: React.FC<TelemetryViewProps> = ({ telemetry }) => {
             <BarChart3 size={14} className="text-purple-400" />
           </div>
           <div className="text-2xl font-bold text-slate-100">
-            {telemetry.totalOperations.toLocaleString()}
+            {telemetry.totalOperations === null ? '— (unmeasured)' : telemetry.totalOperations.toLocaleString()}
           </div>
-          <div className="text-[11px] text-slate-400 mt-2">Continuous hardware telemetry counter</div>
+          <div className="text-[11px] text-slate-400 mt-2">No counter source until native QIHSE metrics integration</div>
         </div>
 
         {/* Active Vectors */}
@@ -162,10 +162,10 @@ export const TelemetryView: React.FC<TelemetryViewProps> = ({ telemetry }) => {
             <HardDrive size={14} className="text-amber-400" />
           </div>
           <div className="text-2xl font-bold text-slate-100">
-            {telemetry.activeVectors.toLocaleString()}{' '}
+            {telemetry.activeVectors === null ? '—' : telemetry.activeVectors.toLocaleString()}{' '}
             <span className="text-xs font-normal text-amber-400">vecs</span>
           </div>
-          <div className="text-[11px] text-slate-400 mt-2">128-D FP32 / FP16 / INT8 tiered in RAM</div>
+          <div className="text-[11px] text-slate-400 mt-2">Vector residency unmeasured by this legacy Studio backend</div>
         </div>
       </div>
 
@@ -179,7 +179,7 @@ export const TelemetryView: React.FC<TelemetryViewProps> = ({ telemetry }) => {
             </h2>
           </div>
           <div className="text-xs text-slate-400">
-            Dynamic C99 / System Detection (<code className="text-cyan-400">qihse_cpu_detect()</code>)
+            Local ISA detection; remote capabilities require attestation (<code className="text-cyan-400">qihse_cpu_detect()</code>)
           </div>
         </div>
 
@@ -198,7 +198,7 @@ export const TelemetryView: React.FC<TelemetryViewProps> = ({ telemetry }) => {
             </h2>
           </div>
           <div className="text-xs text-purple-400 font-mono">
-            ML-DSA-87 / ML-KEM-1024 Post-Quantum Consensus
+            Remote membership and PQC negotiation not verified by this display
           </div>
         </div>
 

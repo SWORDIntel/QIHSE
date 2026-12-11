@@ -3,7 +3,9 @@ using Qihse.Studio.Server.Middleware;
 using Qihse.Studio.Server.Services;
 
 var builder = WebApplication.CreateBuilder(args);
-builder.WebHost.UseUrls(Environment.GetEnvironmentVariable("ASPNETCORE_URLS") ?? "http://0.0.0.0:5100");
+// Remote exposure requires an explicit operator decision and TLS-terminating proxy.
+// The standard installer already pins this service to loopback.
+builder.WebHost.UseUrls(Environment.GetEnvironmentVariable("ASPNETCORE_URLS") ?? "http://127.0.0.1:5100");
 
 builder.Services.AddControllers();
 builder.Services.AddSignalR();
@@ -16,11 +18,13 @@ builder.Services.AddCors(options => options.AddPolicy("AllowViteDev", policy =>
 var app = builder.Build();
 // Neither private source addresses nor CORS are authentication.
 app.UseMiddleware<LanOnlyMiddleware>();
-app.UseMiddleware<StudioAuthMiddleware>();
+app.UseRouting();
+// Preflight responses contain no classified data. Authorize every actual
+// API/SignalR request after CORS while retaining LAN transport constraints.
 app.UseCors("AllowViteDev");
+app.UseMiddleware<StudioAuthMiddleware>();
 app.UseDefaultFiles();
 app.UseStaticFiles();
-app.UseRouting();
 app.UseAuthorization();
 app.MapControllers();
 app.MapHub<TelemetryHub>("/hub/telemetry");

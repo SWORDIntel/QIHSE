@@ -78,7 +78,7 @@ export const Header: React.FC<HeaderProps> = ({
               className={isConnected ? 'text-emerald-400 animate-pulse' : 'text-rose-400'}
             />
             <span className={isConnected ? 'text-emerald-400 font-semibold' : 'text-slate-400'}>
-              {isConnected ? 'SignalR 10Hz' : 'Polling REST'}
+              {isConnected ? 'Authenticated stream' : 'Stream unavailable'}
             </span>
           </div>
 
@@ -86,7 +86,7 @@ export const Header: React.FC<HeaderProps> = ({
             <ShieldCheck size={13} className="text-cyan-400" />
             <span className="text-slate-300">State:</span>
             <span className="text-cyan-300 font-bold">
-              {telemetry?.clusterState || 'HEALTHY_OK'}
+              {telemetry?.clusterState || 'UNAVAILABLE'}
             </span>
           </div>
         </div>

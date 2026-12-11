@@ -1,44 +1,25 @@
-import { useEffect, useRef, useState } from 'react';
-import { Server, ArrowLeftRight, Layers, ShieldCheck, CheckCircle2 } from 'lucide-react';
-import type { TelemetryFrame, SlotRange } from '../types';
+import { useEffect, useMemo, useRef } from 'react';
+import { Server, ArrowLeftRight, Layers, ShieldCheck } from 'lucide-react';
+import type { TelemetryFrame } from '../types';
+import { inspectSlotMap, ringAngles } from '../lib/slotMap';
 
 interface ClusterMeshViewProps {
   telemetry: TelemetryFrame | null;
-  apiToken: string;
 }
 
-export const ClusterMeshView: React.FC<ClusterMeshViewProps> = ({ telemetry, apiToken }) => {
+export const ClusterMeshView: React.FC<ClusterMeshViewProps> = ({ telemetry }) => {
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
-  const [migrationStatus, setMigrationStatus] = useState<string | null>(null);
 
   const lanNodes = telemetry?.nodes.filter((n) => n.clusterType === 'lan') || [];
   const remoteNodes = telemetry?.nodes.filter((n) => n.clusterType === 'remote') || [];
 
-  // Dynamically derive 16,384 Shard Slot allocation from live LAN cluster nodes
-  const dynamicSlotRanges: SlotRange[] = [];
-  lanNodes.forEach((node) => {
-    if (!node.shardSlots || node.shardSlots.includes('unassigned') || node.shardSlots.includes('Offline')) return;
-    const ranges = node.shardSlots.split(' ');
-    ranges.forEach((r) => {
-      const parts = r.split('-');
-      if (parts.length === 2) {
-        const start = parseInt(parts[0], 10);
-        const end = parseInt(parts[1], 10);
-        if (!isNaN(start) && !isNaN(end)) {
-          dynamicSlotRanges.push({
-            start,
-            end,
-            masterNodeId: `${node.name} (${node.id})`,
-          });
-        }
-      }
-    });
-  });
-  dynamicSlotRanges.sort((a, b) => a.start - b.start);
-
-  const slotRanges: SlotRange[] = dynamicSlotRanges.length > 0 ? dynamicSlotRanges : [
-    { start: 0, end: 16383, masterNodeId: 'Discovered / All Slots' }
-  ];
+  // Observed telemetry is not a durable CT owner certificate.
+  // Missing/overlapping/invalid ranges are reported, never filled in.
+  const slotMap = useMemo(
+    () => inspectSlotMap(telemetry?.nodes ?? []),
+    [telemetry?.nodes],
+  );
+  const slotRanges = slotMap.ranges;
 
   const colors = ['#00f0ff', '#39ff14', '#a855f7', '#ffb700', '#f43f5e', '#ec4899'];
 
@@ -59,10 +40,8 @@ export const ClusterMeshView: React.FC<ClusterMeshViewProps> = ({ telemetry, api
     ctx.clearRect(0, 0, width, height);
 
     // Draw Shard Segments across 16,384 slots
-    const totalSlots = 16384;
     slotRanges.forEach((range, idx) => {
-      const startAngle = (range.start / totalSlots) * 2 * Math.PI - Math.PI / 2;
-      const endAngle = (range.end / totalSlots) * 2 * Math.PI - Math.PI / 2;
+      const [startAngle, endAngle] = ringAngles(range);
 
       ctx.beginPath();
       ctx.arc(centerX, centerY, radius, startAngle, endAngle);
@@ -87,26 +66,7 @@ export const ClusterMeshView: React.FC<ClusterMeshViewProps> = ({ telemetry, api
     ctx.fillStyle = '#38bdf8';
     ctx.font = '10px monospace';
     ctx.fillText('LAN CLUSTER RING', centerX, centerY + 12);
-  }, [telemetry, slotRanges]);
-
-  const targetLanNode = lanNodes.find((n) => n.name !== 't420') || lanNodes[0];
-
-  const handleSimulateMove = async () => {
-    const targetName = targetLanNode ? `${targetLanNode.name} (${targetLanNode.id})` : 'Target Node';
-    setMigrationStatus(`Migrating slots 1000-1100 to ${targetName}...`);
-    try {
-      const res = await fetch('/api/cluster/moveslots', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${apiToken}` },
-        body: JSON.stringify({ start: 1000, end: 1100, masterNodeId: targetLanNode?.id || 'target' }),
-      });
-      const data = await res.json();
-      if (!res.ok) throw new Error(data.error || `HTTP ${res.status}`);
-      setMigrationStatus(data.message || 'Migration request accepted.');
-    } catch (err) {
-      setMigrationStatus(`Migration unavailable: ${String(err)}`);
-    }
-  };
+  }, [slotRanges]);
 
   const lanTitle = lanNodes.length > 0 ? lanNodes.map((n) => n.name).join(' · ') : 'Local Sovereign Mesh';
   const remoteTitle = remoteNodes.length > 0 ? remoteNodes.map((n) => n.name).join(' · ') : 'Remote Sovereign Mesh';
@@ -124,7 +84,7 @@ export const ClusterMeshView: React.FC<ClusterMeshViewProps> = ({ telemetry, api
                 LAN Cluster Shard Allocation Ring
               </h3>
             </div>
-            <span className="text-[10px] text-emerald-400 font-mono">16,384 SLOTS</span>
+            <span className="text-[10px] text-emerald-400 font-mono">{slotMap.assignedSlots.toLocaleString()} / 16,384 OBSERVED</span>
           </div>
 
           <canvas
@@ -134,6 +94,14 @@ export const ClusterMeshView: React.FC<ClusterMeshViewProps> = ({ telemetry, api
             className="my-2 cursor-pointer hover:scale-[1.02] transition-transform"
           />
 
+          {!slotMap.complete && (
+            <p role="status" className="w-full text-[11px] text-amber-300 mt-2">
+              Unverified slot map: {slotMap.missingSlots.toLocaleString()} missing,
+              {' '}{slotMap.overlappingSlots.toLocaleString()} overlapping,
+              {' '}{slotMap.rejectedTokens} invalid range token(s).
+              No slot ownership is inferred.
+            </p>
+          )}
           <div className="grid grid-cols-1 gap-1.5 w-full mt-2 text-[11px] font-mono">
             {slotRanges.map((range, idx) => (
               <div
@@ -167,20 +135,15 @@ export const ClusterMeshView: React.FC<ClusterMeshViewProps> = ({ telemetry, api
                 </h3>
               </div>
               <button
-                onClick={handleSimulateMove}
-                className="px-2.5 py-1 rounded text-xs bg-cyan-600/20 text-cyan-300 border border-cyan-500/40 hover:bg-cyan-600/30 flex items-center gap-1.5 transition-colors"
+                type="button"
+                disabled
+                title="The authenticated CT2 migration backend is not connected (server returns 501)."
+                className="px-2.5 py-1 rounded text-xs bg-slate-800/40 text-slate-400 border border-slate-700 flex items-center gap-1.5 cursor-not-allowed"
               >
                 <ArrowLeftRight size={12} />
-                Test CLUSTER MOVESLOTS
+                MOVESLOTS unavailable
               </button>
             </div>
-
-            {migrationStatus && (
-              <div className="mb-4 p-2.5 rounded bg-cyan-950/50 border border-cyan-800 text-xs text-cyan-300 flex items-center gap-2">
-                <CheckCircle2 size={14} className="text-cyan-400 shrink-0" />
-                <span>{migrationStatus}</span>
-              </div>
-            )}
 
             <div className="space-y-2.5">
               {lanNodes.map((node, idx) => (
@@ -214,7 +177,7 @@ export const ClusterMeshView: React.FC<ClusterMeshViewProps> = ({ telemetry, api
                     </div>
                     <div>
                       <div className="text-slate-400 text-[10px]">WIRE RTT</div>
-                      <div className="text-emerald-400 font-bold">{node.pingMs > 0 ? `${node.pingMs.toFixed(2)} ms` : '—'}</div>
+                      <div className="text-emerald-400 font-bold">{node.pingMs !== null && node.pingMs > 0 ? `${node.pingMs.toFixed(2)} ms` : '—'}</div>
                     </div>
                     <div>
                       <div className="text-slate-400 text-[10px]">STATUS</div>
@@ -274,7 +237,7 @@ export const ClusterMeshView: React.FC<ClusterMeshViewProps> = ({ telemetry, api
                     </div>
                     <div>
                       <div className="text-slate-400 text-[10px]">WIRE RTT</div>
-                      <div className="text-purple-400 font-bold">{node.pingMs > 0 ? `${node.pingMs.toFixed(2)} ms` : '—'}</div>
+                      <div className="text-purple-400 font-bold">{node.pingMs !== null && node.pingMs > 0 ? `${node.pingMs.toFixed(2)} ms` : '—'}</div>
                     </div>
                     <div>
                       <div className="text-slate-400 text-[10px]">STATUS</div>
@@ -292,9 +255,9 @@ export const ClusterMeshView: React.FC<ClusterMeshViewProps> = ({ telemetry, api
           <div className="p-4 rounded-lg bg-[#12151d] border border-slate-800 flex items-center justify-between text-xs text-slate-400">
             <div className="flex items-center gap-2">
               <ShieldCheck size={16} className="text-cyan-400" />
-              <span>Broadwell R730xd Line Rate: <strong className="text-slate-200">943 Mbps Wire Speed</strong> (&lt;0.1ms RTT)</span>
+              <span>Historic R730xd benchmark (not live): <strong className="text-slate-200">943 Mbps</strong> (&lt;0.1ms RTT)</span>
             </div>
-            <span className="font-mono text-cyan-400">PCLMUL CRC32: 6.018 GiB/s</span>
+            <span className="font-mono text-cyan-400">Historic PCLMUL CRC32: 6.018 GiB/s</span>
           </div>
         </div>
       </div>

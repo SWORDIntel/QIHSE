@@ -41,19 +41,23 @@ public class QihseRespClient : IDisposable
 
 private static bool IsAllowedClusterNetwork(IPAddress ip)
 {
-    if (IPAddress.IsLoopback(ip)) return true;
-    if (ip.AddressFamily != AddressFamily.InterNetwork) return false;
-    byte[] bytes = ip.GetAddressBytes();
-    if (bytes[0] == 10) return true; // WireGuard overlay (10.x.x.x)
-    if (bytes[0] == 172 && bytes[1] >= 16 && bytes[1] <= 31) return true; // Private
-    if (bytes[0] == 192 && bytes[1] == 168) return true; // LAN (192.168.x.x)
-    return false;
+    // This legacy C# transport is ordinary TCP RESP, not QKP or mTLS.
+    // It sends an AUTH password over the connection. Never disclose that
+    // credential to an unauthenticated LAN endpoint simply because it has a
+    // private address. The Rust v2 bridge will use enrolled QKP/mTLS peers.
+    if (ip.IsIPv4MappedToIPv6) ip = ip.MapToIPv4();
+    return IPAddress.IsLoopback(ip);
 }
 
 private async Task<bool> ConnectInternalAsync(CancellationToken ct)
 {
     if (IsConnected) return true;
 
+    // Do not perform anonymous RESP probes against insecure/local god-mode
+    // endpoints. A missing cluster credential is a configuration failure,
+    // not permission to downgrade authentication.
+    if (string.IsNullOrWhiteSpace(_password) || _password.Length < 12)
+        return false;
     if (!IPAddress.TryParse(_host, out var remote) || !IsAllowedClusterNetwork(remote))
         return false;
 
@@ -67,16 +71,13 @@ private async Task<bool> ConnectInternalAsync(CancellationToken ct)
             await _tcpClient.ConnectAsync(_host, _port, ct);
             _stream = _tcpClient.GetStream();
 
-            if (!string.IsNullOrEmpty(_password))
+            var authResp = await SendCommandInternalAsync(new[] { "AUTH", _password }, ct);
+            if (authResp != "OK")
             {
-                var authResp = await SendCommandInternalAsync(new[] { "AUTH", _password }, ct);
-                if (authResp != "OK")
-                {
-                    _tcpClient?.Dispose();
-                    _tcpClient = null;
-                    _stream = null;
-                    return false;
-                }
+                _tcpClient?.Dispose();
+                _tcpClient = null;
+                _stream = null;
+                return false;
             }
 
             return true;

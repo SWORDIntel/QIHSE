@@ -1,5 +1,7 @@
 # QIHSE Studio: Next-Gen Real-Time Display & Control Architecture
 
+> **Architecture direction update (2026-12-10):** The ASP.NET Core/SignalR material below documents the existing Studio prototype and its original design. The proposed replacement is a **Rust-native Studio v2 backend**, retaining the React client and QIHSE's existing C security/storage authority. The code-linked enhancement and migration programme is [QIHSE_STUDIO_RUST_V2_PROJECTWIDE_ENHANCEMENTS.md](QIHSE_STUDIO_RUST_V2_PROJECTWIDE_ENHANCEMENTS.md). No Rust Studio service is claimed as implemented by this note; current deployed authentication remains a separate urgent security concern.
+
 > **Roadmap authority:** [ROADMAP.md](../../ROADMAP.md) is the sole authority for delivery status, remaining work, sequencing and acceptance. This file retains supporting design, acceptance criteria and dated evidence; historical status labels below are not an independent current checklist. Consolidated 2026-11-07.
 
 > **Status:** supporting architecture; implemented scope is tracked under master W6, broader coverage under W11.5. Architecture specification for the next-generation QIHSE operations, telemetry, and vector exploration studio.

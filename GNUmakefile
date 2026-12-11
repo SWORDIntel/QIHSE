@@ -49,3 +49,21 @@ test-mesh-discovery:
 
 # The repository's normal full test target must include this security adapter.
 test: test-mesh-discovery
+
+# Legacy Studio security hotfix regression: tests the actual ASP.NET middleware,
+# including unauthenticated LAN/high-data reads and SignalR negotiations.
+# Requires the same .NET 8 toolchain as the existing Studio backend. Deliberately
+# fail rather than report a security test as passing when dotnet is unavailable.
+.PHONY: test-studio-auth
+test-studio-auth:
+	dotnet run --project portal/tests/StudioSecurityRegression/StudioSecurityRegression.csproj --configuration Release
+
+test: test-studio-auth
+
+# Node.js built-in test runner exercises the exact TypeScript slot geometry
+# (including negative cases) without a browser or new npm test dependencies.
+.PHONY: test-studio-slotmap
+test-studio-slotmap:
+	node --experimental-strip-types --test portal/tests/slot-map-regression.mjs
+
+test: test-studio-slotmap
