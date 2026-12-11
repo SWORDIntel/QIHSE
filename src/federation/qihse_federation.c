@@ -1677,8 +1677,9 @@ uint64_t qihse_federation_epoch_current(void* store_void, void* user_void,
     return epoch;
 }
 
-uint64_t qihse_federation_epoch_next(void* store_void, void* user_void,
-                                      const qihse_uuid_t* node_id) {
+uint64_t qihse_federation_epoch_next_bounded(void* store_void, void* user_void,
+                                              const qihse_uuid_t* node_id,
+                                              uint64_t max_epoch) {
     if (!store_void || !user_void || !node_id) return 0;
     pthread_mutex_lock(&g_federation_cas_lock);
     char key[128];
@@ -1686,12 +1687,22 @@ uint64_t qihse_federation_epoch_next(void* store_void, void* user_void,
     char* val = qihse_kv_get_user((qihse_kv_store_t*)store_void, key, (qihse_user_t*)user_void);
     uint64_t current = val ? strtoull(val, NULL, 10) : 0;
     free(val);
-    uint64_t next = current + 1;
+    if (current >= max_epoch) {
+        pthread_mutex_unlock(&g_federation_cas_lock);
+        return 0;
+    }
+    uint64_t next = current + 1u;
     char buf[32];
     snprintf(buf, sizeof(buf), "%llu", (unsigned long long)next);
-    qihse_kv_set_user((qihse_kv_store_t*)store_void, key, buf, 0, 0, (qihse_user_t*)user_void);
+    bool ok = qihse_kv_set_user((qihse_kv_store_t*)store_void, key, buf, 0, 0,
+                                (qihse_user_t*)user_void);
     pthread_mutex_unlock(&g_federation_cas_lock);
-    return next;
+    return ok ? next : 0;
+}
+
+uint64_t qihse_federation_epoch_next(void* store_void, void* user_void,
+                                      const qihse_uuid_t* node_id) {
+    return qihse_federation_epoch_next_bounded(store_void, user_void, node_id, UINT64_MAX);
 }
 
 /* ── F4: Lease primitive (plan §14) ────────────────────────────────────── */
@@ -1822,7 +1833,8 @@ static void lease_reap(void* store, qihse_user_t* user,
 bool qihse_federation_lease_acquire(void* store_void, void* user_void,
                                    const qihse_federation_lease_t* request,
                                    qihse_federation_lease_t* out) {
-    if (!store_void || !user_void || !request || !out) return false;
+    if (!store_void || !user_void || !request || !out ||
+        request->generation == UINT64_MAX) return false;
     memset(out, 0, sizeof(*out));
     /* Compatibility liveness source for the pre-Phase-B signature (the
      * primary checked-renew path takes the caller's clock instead). */
@@ -1855,6 +1867,13 @@ bool qihse_federation_lease_acquire(void* store_void, void* user_void,
                 bool decoded = lease_decode(pblob, out);
                 free(pblob);
                 if (decoded) {
+                    if (!qihse_uuid_equal(&out->lease_id, &prior) ||
+                        !qihse_uuid_equal(&out->request_id, &request->request_id) ||
+                        !out->has_holder ||
+                        out->holder_user_id != qihse_user_get_id((qihse_user_t*)user_void)) {
+                        pthread_mutex_unlock(&g_federation_cas_lock);
+                        return false;
+                    }
                     lease_reap(store_void, (qihse_user_t*)user_void, pkey, out, now_ms);
                     pthread_mutex_unlock(&g_federation_cas_lock);
                     return true;
@@ -1881,10 +1900,9 @@ bool qihse_federation_lease_acquire(void* store_void, void* user_void,
                 pthread_mutex_unlock(&g_federation_cas_lock);
                 return false; /* stale fencing epoch — refuse */
             }
-            /* Phase-B liveness: the record carries the current holder lease
-             * id.  If that lease is time-dead, reap it before issuing the
-             * successor — a dead lease never stays on the books as granted,
-             * and the new lease supersedes it on the resource record below. */
+            /* Only the recorded holder may persist the old lease's expiry.
+             * Other principals can acquire a successor at a higher epoch;
+             * reads still derive EXPIRED without mutating the old record. */
             if (holder_str[0] != '\0') {
                 qihse_uuid_t holder_lease;
                 if (qihse_uuid_parse(holder_str, &holder_lease)) {
@@ -1894,7 +1912,10 @@ bool qihse_federation_lease_acquire(void* store_void, void* user_void,
                                                     (qihse_user_t*)user_void);
                     if (hblob) {
                         qihse_federation_lease_t holder_rec;
-                        if (lease_decode(hblob, &holder_rec)) {
+                        if (lease_decode(hblob, &holder_rec) &&
+                            qihse_uuid_equal(&holder_rec.lease_id, &holder_lease) &&
+                            holder_rec.has_holder &&
+                            holder_rec.holder_user_id == qihse_user_get_id((qihse_user_t*)user_void)) {
                             lease_reap(store_void, (qihse_user_t*)user_void, hkey,
                                        &holder_rec, now_ms);
                         }
@@ -1941,10 +1962,7 @@ bool qihse_federation_lease_acquire(void* store_void, void* user_void,
     return true;
 }
 
-/* Shared Phase-B renewal engine.  Enforcement order is deliberate:
- * liveness first (a dead lease is dead regardless of who asks), then
- * state, then holder, then generation — a non-holder probing with a
- * stale generation learns nothing but "not yours". */
+/* Check the holder before liveness: expiry reaping is itself a mutation. */
 static qihse_federation_lease_renew_status_t lease_renew_internal(
     void* store_void, void* user_void,
     const qihse_uuid_t* lease_id,
@@ -1964,6 +1982,23 @@ static qihse_federation_lease_renew_status_t lease_renew_internal(
     if (!lease_decode(blob, out)) { free(blob); pthread_mutex_unlock(&g_federation_cas_lock); return QIHSE_LEASE_RENEW_ERR_NOT_FOUND; }
     free(blob);
 
+    /* Legacy records without a holder must be re-acquired. */
+    if (!qihse_uuid_equal(&out->lease_id, lease_id) ||
+        !out->has_holder || out->holder_user_id != qihse_user_get_id(user)) {
+        pthread_mutex_unlock(&g_federation_cas_lock);
+        return QIHSE_LEASE_RENEW_ERR_HOLDER_MISMATCH;
+    }
+    if (out->generation == 0u || out->generation == UINT64_MAX ||
+        expected_generation == UINT64_MAX) {
+        pthread_mutex_unlock(&g_federation_cas_lock);
+        return QIHSE_LEASE_RENEW_ERR_INVALID;
+    }
+    /* Validate the observed generation before expiry reaping can mutate. */
+    if (expected_generation != QIHSE_FEDERATION_LEASE_GENERATION_UNCHECKED &&
+        expected_generation != out->generation) {
+        pthread_mutex_unlock(&g_federation_cas_lock);
+        return QIHSE_LEASE_RENEW_ERR_GENERATION_MISMATCH;
+    }
     /* Server-side expiry: a past-expiry GRANTED lease is DEAD.  Reap it
      * (persist EXPIRED) and refuse — an expired lease is never renewable,
      * by its holder or by anyone else.  The resource is re-acquirable at a
@@ -1976,21 +2011,6 @@ static qihse_federation_lease_renew_status_t lease_renew_internal(
     if (out->state != QIHSE_LEASE_GRANTED) {
         pthread_mutex_unlock(&g_federation_cas_lock);
         return QIHSE_LEASE_RENEW_ERR_NOT_GRANTED;
-    }
-    /* Holder check: only the recorded holder principal may renew.  A legacy
-     * record with no recorded holder fails closed (see header contract) —
-     * it must be re-acquired. */
-    if (!out->has_holder || out->holder_user_id != qihse_user_get_id(user)) {
-        pthread_mutex_unlock(&g_federation_cas_lock);
-        return QIHSE_LEASE_RENEW_ERR_HOLDER_MISMATCH;
-    }
-    /* Stale-renewal rejection.  Skippable only via the explicit
-     * GENERATION_UNCHECKED sentinel — a deliberate caller decision, never
-     * a default. */
-    if (expected_generation != QIHSE_FEDERATION_LEASE_GENERATION_UNCHECKED &&
-        expected_generation != out->generation) {
-        pthread_mutex_unlock(&g_federation_cas_lock);
-        return QIHSE_LEASE_RENEW_ERR_GENERATION_MISMATCH;
     }
     out->expires_hlc_physical = new_expires_hlc_physical;
     out->generation = out->generation + 1u; /* a renewal is a mutation */
@@ -2038,6 +2058,11 @@ bool qihse_federation_lease_release(void* store_void, void* user_void,
     qihse_federation_lease_t l;
     if (!lease_decode(blob, &l)) { free(blob); pthread_mutex_unlock(&g_federation_cas_lock); return false; }
     free(blob);
+    if (!qihse_uuid_equal(&l.lease_id, lease_id) ||
+        !l.has_holder || l.holder_user_id != qihse_user_get_id((qihse_user_t*)user_void)) {
+        pthread_mutex_unlock(&g_federation_cas_lock);
+        return false;
+    }
     if (l.state == QIHSE_LEASE_RELEASED) {
         pthread_mutex_unlock(&g_federation_cas_lock);
         return true; /* idempotent */

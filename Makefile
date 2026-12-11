@@ -225,6 +225,7 @@ SRCS_VFS = persistence/qihse_sqlite_vfs.c \
 
 SRCS_BASE += $(SRCS_VFS)
 SRCS_BASE += src/black_hole/qihse_analysis_artifact.c
+SRCS_BASE += src/black_hole/qihse_wal_checkpoint_journal.c
 SRCS_BASE += src/tractable/qihse_sql_fts.c src/tractable/qihse_sql_row_index.c
 SRCS_BASE += src/federation/qihse_consensus_blob.c
 SRCS_BASE += src/federation/qihse_consensus_wire.c
@@ -809,6 +810,7 @@ test-ct-group-failover-tick: lib
 	LD_LIBRARY_PATH=. ./tests/test_ct_group_failover_tick
 
 test-ct-multigroup-promotion: cluster-daemon keygen
+	python3 tests/ct_fixture_ports_test.py
 	LD_LIBRARY_PATH=. python3 tests/ct_multigroup_promotion_drill.py
 
 test-serial: test-ct-lane-promotion-recovery test-ct-group-failover-tick test-ct-multigroup-promotion
@@ -1246,6 +1248,35 @@ test-browser-unit:
 test-browser: lib
 	$(CC) $(CFLAGS) -o tests/qihse_browser_fixture tests/qihse_browser_fixture.c -L. -lqihse $(LDFLAGS)
 	LD_LIBRARY_PATH=. ./tests/qihse_browser_fixture
+
+# Python→Rust browser port (rust/qihse-rs, feature python-port): hermetic unit
+# lanes — scripted fleets, a loopback RESP mock, synthetic ES256 ceremonies; no
+# engine, keys or data dirs, loopback ephemeral ports only.
+.PHONY: test-rust-browser-unit
+# `--lib` is filtered to python_browser:: because the crate's pre-existing
+# native in-module tests (tests::test_kv_store) abort without audit init.
+test-rust-browser-unit:
+	LD_LIBRARY_PATH="$(CURDIR)$${LD_LIBRARY_PATH:+:$${LD_LIBRARY_PATH}}" cargo test --locked --offline --manifest-path rust/qihse-rs/Cargo.toml --features python-port --lib --jobs 30 -- python_browser::
+	LD_LIBRARY_PATH="$(CURDIR)$${LD_LIBRARY_PATH:+:$${LD_LIBRARY_PATH}}" cargo test --locked --offline --manifest-path rust/qihse-rs/Cargo.toml --features python-port --test python_browser --test python_browser_webauthn --test python_browser_bridge --jobs 30
+
+# Invariant-3 gate for the Rust browser bridge: the same C fixture
+# (low-clearance ANALYST, tenant principal, classified sentinels) drives the
+# in-process Rust bridge through QIHSE_BROWSER_TEST_RUNNER, plus a
+# touch-confirmed dispatch control against the real engine. Serial: it runs the
+# fixture engine and hammers the operator account server-side.
+.PHONY: test-rust-browser
+test-rust-browser: lib
+	cargo build --locked --offline --manifest-path rust/qihse-rs/Cargo.toml --features python-port --bin qihse_browser_negative --jobs 30
+	$(CC) $(CFLAGS) -o tests/qihse_browser_fixture tests/qihse_browser_fixture.c -L. -lqihse $(LDFLAGS)
+	QIHSE_BROWSER_TEST_RUNNER="$(CURDIR)/rust/qihse-rs/target/debug/qihse_browser_negative" LD_LIBRARY_PATH=. ./tests/qihse_browser_fixture 0
+
+# V1 operations/display HTTP adapter: the real-engine fixture supplies low
+# clearance + SCI sentinels and the runner checks v1 denial independently.
+.PHONY: test-rust-api
+test-rust-api: lib
+	cargo build --locked --offline --manifest-path rust/qihse-rs/Cargo.toml --features python-port --bin qihse_browser_negative --jobs 30
+	$(CC) $(CFLAGS) -o tests/qihse_browser_fixture tests/qihse_browser_fixture.c -L. -lqihse $(LDFLAGS)
+	QIHSE_BROWSER_TEST_RUNNER="$(CURDIR)/rust/qihse-rs/target/debug/qihse_browser_negative --v1" LD_LIBRARY_PATH=. ./tests/qihse_browser_fixture 0
 
 # W2.4: NODE_CAP payloads as durable federation/node/<uuid> records.
 test-node-cap-records: lib
@@ -1710,7 +1741,7 @@ test-trinary-trie-foreach:
 	$(CC) $(CFLAGS) -UNDEBUG -Wl,--wrap=malloc -o tests/test_trinary_trie_foreach tests/test_trinary_trie_foreach.c algorithms/qihse_trinary_trie.c
 	./tests/test_trinary_trie_foreach
 
-test-serial: test-public-api-install test-sql-cpp-headers test-python-pg-tls test-rust-pg-tls test-rust-sdk test-rust-qkp-preview test-machine-token-refresh
+test-serial: test-public-api-install test-sql-cpp-headers test-python-pg-tls test-rust-pg-tls test-rust-sdk test-rust-qkp-preview test-machine-token-refresh test-rust-browser-unit test-rust-browser test-rust-api
 test-parallel: lib admin-cli redis-server cluster-daemon tests/gold/gold_runner $(GOLD_WORKLOAD_BINS)
 	GOLD_PACK='$(GOLD_PACK)' python3 tests/run_parallel_suite.py $(if $(TEST_JOBS),--jobs $(TEST_JOBS))
 
@@ -2744,7 +2775,7 @@ PUBLIC_API_HEADERS := qihse.h qihse_math_types.h qihse_auth.h qihse_auth_mainten
     qihse_resp_engine.h qihse_resp_wire.h qihse_resp_fts_namespace.h qihse_qkp.h qihse_resp_cluster.h \
     qihse_cluster_bus.h qihse_cluster_maintenance.h qihse_cluster_failover.h qihse_cluster_scatter.h \
     qihse_ct_codec.h qihse_ct_group_config.h qihse_cluster_ownership.h qihse_cluster_ownership_journal.h qihse_cluster_transfer.h qihse_ct_target.h \
-    qihse_ct1_recovery_manifest.h qihse_ct1_disposition.h \
+    qihse_ct1_recovery_manifest.h qihse_ct1_disposition.h qihse_wal_checkpoint_journal.h \
     qihse_system_guard.h qihse_quota.h qihse_blob.h qihse_bundle.h \
     qihse_consensus.h qihse_consensus_blob.h qihse_consensus_blob_channel.h \
     qihse_consensus_channel.h qihse_consensus_mesh.h qihse_consensus_wire.h \
@@ -3063,6 +3094,13 @@ test-serial: test-ct1-authority-service
 test-ct1-disposition:
 	$(MAKE) -C tests/ct1_authority test-disposition
 test-serial: test-ct1-disposition
+
+.PHONY: test-wal-checkpoint-journal
+test-wal-checkpoint-journal: lib
+	$(CC) $(CFLAGS) -o tests/test_wal_checkpoint_journal tests/test_wal_checkpoint_journal.c -L. -lqihse $(LDFLAGS)
+	LD_LIBRARY_PATH=. ./tests/test_wal_checkpoint_journal
+
+test-serial: test-wal-checkpoint-journal
 
 # Source custody probe/lease is fixture-only; not linked into production.
 .PHONY: test-ct1-source-authority

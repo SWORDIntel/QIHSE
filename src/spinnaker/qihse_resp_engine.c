@@ -1,5 +1,7 @@
 #include "qihse_resp_wire.h"
+#include "qihse_wal_checkpoint_journal.h"
 #include "qihse_backup.h"
+#include "../broad_oak/qihse_quantum_defense.h"
 #include "qihse_resp_engine.h"
 #include "../../include/qihse_resp_engine.h"
 #include "qihse_resp_cluster.h"
@@ -372,6 +374,7 @@ struct qihse_resp_server {
     size_t max_clients;
     size_t max_request_bytes;
     bool auth_required;
+    qihse_wal_authority_t* wal_checkpoint;
     qihse_cluster_maintenance_t* maintenance_gate; /* borrowed */
     uint32_t aimem_service_user_id;
     qihse_user_t* unauthenticated_user;
@@ -2248,7 +2251,12 @@ static bool qihse_resp_handle_get(qihse_resp_session_t* session, const qihse_res
     if (key != keybuf) free(key);
     if (under_attack) {
         free(value);
-        return qihse_resp_error(session, "ERR request rejected by QIHSE defense policy");
+        /* Honeypot tier: an attacker polling GET receives poisoned data, not
+         * a clean refusal — LLM scrapers ingest garbage instead of learning
+         * the block shape. Real values never leave the store under attack. */
+        char poison[512];
+        qihse_qdd_generate_honeypot_response(poison, sizeof(poison));
+        return qihse_resp_bulk_text(session, poison);
     }
     if (!value && read_error == EAGAIN)
         return qihse_resp_error(session,
@@ -16452,7 +16460,12 @@ static bool qihse_resp_handle_save(qihse_resp_session_t* session, const qihse_re
 }
 
 static bool qihse_resp_handle_bgsave(qihse_resp_session_t* session, const qihse_resp_request_t* request) {
-    (void)request;
+    if (request->argc != 1) return qihse_resp_wrong_arity(session, "bgsave");
+    if (qihse_user_get_tenant_id(session->user) != QIHSE_TENANT_SYSTEM ||
+        qihse_keystone_feed_identity_is_indexer(session->user) ||
+        !qihse_infra_scope_check(session->user, QIHSE_SCOPE_SECURITY_ADMIN)) {
+        return qihse_resp_error(session, "NOPERM BGSAVE requires system SECURITY_ADMIN");
+    }
     if (!session->server->store) return qihse_resp_error(session, "ERR key-value store is not configured");
     pthread_mutex_lock(&session->server->save_lock);
     if (session->server->bgsave_in_progress) {
@@ -17955,10 +17968,25 @@ static bool qihse_resp_handle_introspection(qihse_resp_session_t* session,
     return qihse_resp_error(session, "ERR unknown INTROSPECTION subcommand");
 }
 
+/* Full-width unsigned decimal; the generic RESP integer parser is signed. */
+static bool qihse_resp_federation_u64(const qihse_resp_arg_t* arg, uint64_t* out) {
+    if (!arg || !out || !arg->len || arg->len > 20u) return false;
+    uint64_t value = 0;
+    for (size_t i = 0; i < arg->len; i++) {
+        uint8_t c = arg->data[i];
+        if (c < '0' || c > '9' || value > (UINT64_MAX - (c - '0')) / 10u) return false;
+        value = value * 10u + (c - '0');
+    }
+    *out = value;
+    return true;
+}
+
+static bool qihse_directeye_json_utf8_valid(const uint8_t* data, size_t length);
+
 static bool qihse_resp_handle_federation(qihse_resp_session_t* session,
                                         const qihse_resp_request_t* request) {
     if (request->argc < 2) return qihse_resp_error(session, "ERR usage: FEDERATION.STATUS|STATE|NS.REGISTER|NS.UNREGISTER|NS.LIST|NS.WRITABLE ...");
-    if (qihse_user_get_tenant_id(session->user) != QIHSE_TENANT_SYSTEM) {
+    if (!session->user || qihse_user_get_tenant_id(session->user) != QIHSE_TENANT_SYSTEM) {
         return qihse_resp_error(session, "NOPERM FEDERATION.* is restricted to the system domain");
     }
     /* W2.5, defense in depth: the federation control plane is operator work,
@@ -17970,6 +17998,47 @@ static bool qihse_resp_handle_federation(qihse_resp_session_t* session,
             "NOPERM FEDERATION.* is not available to the KEYSTONE index identity; use KEYSTONE.FEED.*");
     }
     const qihse_resp_arg_t* sub = &request->argv[1];
+    /* Authorize before parsing can allocate an epoch or mutate engine state.
+     * Lease renew/release additionally require the recorded holder in the core. */
+    if (((qihse_resp_arg_equal(sub, "STATE") ||
+          qihse_resp_arg_equal(sub, "NS.REGISTER") ||
+          qihse_resp_arg_equal(sub, "NS.UNREGISTER")) &&
+         !qihse_infra_scope_check(session->user, QIHSE_SCOPE_FEDERATION_WRITE)) ||
+        (qihse_resp_arg_equal(sub, "NODE.APPROVE") &&
+         !qihse_infra_scope_check(session->user, QIHSE_SCOPE_NODE_ENROLL)) ||
+        (qihse_resp_arg_equal(sub, "NODE.REVOKE") &&
+         !qihse_infra_scope_check(session->user, QIHSE_SCOPE_NODE_REVOKE)) ||
+        (qihse_resp_arg_equal(sub, "TRUST.SET") &&
+         !qihse_infra_scope_check(session->user, QIHSE_SCOPE_SECURITY_ADMIN)) ||
+        (qihse_resp_arg_equal(sub, "LEASE.ACQUIRE") &&
+         !qihse_infra_scope_check(session->user, QIHSE_SCOPE_LEASE_WRITE))) {
+        return qihse_resp_error(session, "NOPERM action scope required");
+    }
+    if (request->argc >= 3 && (qihse_resp_arg_equal(sub, "TRUST.SET") ||
+        qihse_resp_arg_equal(sub, "NODE.APPROVE") || qihse_resp_arg_equal(sub, "NODE.REVOKE") ||
+        qihse_resp_arg_equal(sub, "LEASE.RENEW") || qihse_resp_arg_equal(sub, "LEASE.RELEASE"))) {
+        const qihse_resp_arg_t* id = &request->argv[2];
+        if (id->len != QIHSE_UUID_STR_LEN) return qihse_resp_error(session, "ERR invalid UUID36");
+        for (size_t i = 0; i < id->len; i++) {
+            uint8_t c = id->data[i];
+            bool dash = i == 8u || i == 13u || i == 18u || i == 23u;
+            if (dash ? c != '-' : !((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f')))
+                return qihse_resp_error(session, "ERR invalid UUID36");
+        }
+    }
+    if (request->argc >= 3 && (qihse_resp_arg_equal(sub, "NS.REGISTER") ||
+                               qihse_resp_arg_equal(sub, "NS.UNREGISTER"))) {
+        const qihse_resp_arg_t* name = &request->argv[2];
+        if (!name->len || name->len > QIHSE_FEDERATION_NS_NAME_MAX ||
+            !qihse_directeye_json_utf8_valid(name->data, name->len))
+            return qihse_resp_error(session, "ERR invalid namespace name");
+        for (size_t i = 0; i < name->len; i++) {
+            uint8_t c = name->data[i];
+            if (c < 0x20u || c == 0x7fu ||
+                (c == 0xc2u && i + 1u < name->len && name->data[i + 1u] <= 0x9fu))
+                return qihse_resp_error(session, "ERR invalid namespace name");
+        }
+    }
 
     if (qihse_resp_arg_equal(sub, "STATUS")) {
         if (request->argc != 2) return qihse_resp_wrong_arity(session, "federation.status");
@@ -17988,7 +18057,10 @@ static bool qihse_resp_handle_federation(qihse_resp_session_t* session,
         if (nl == 0 || nl >= sizeof(name)) return qihse_resp_error(session, "ERR invalid state name");
         memcpy(name, request->argv[2].data, nl); name[nl] = '\0';
         qihse_federation_state_t s;
-        if (!qihse_federation_state_parse(name, &s)) return qihse_resp_error(session, "ERR unknown federation state");
+        if (!qihse_federation_state_parse(name, &s) ||
+            strlen(qihse_federation_state_name(s)) != nl ||
+            memcmp(name, qihse_federation_state_name(s), nl) != 0)
+            return qihse_resp_error(session, "ERR unknown federation state");
         pthread_mutex_lock(&session->server->federation_lock);
         session->server->federation_status.federation_state = s;
         qihse_federation_status_recompute(&session->server->federation_status);
@@ -18007,7 +18079,8 @@ static bool qihse_resp_handle_federation(qihse_resp_session_t* session,
         if (cl == 0 || cl >= sizeof(class_name)) return qihse_resp_error(session, "ERR invalid consistency class");
         memcpy(class_name, request->argv[3].data, cl); class_name[cl] = '\0';
         qihse_consistency_class_t cc;
-        if (!qihse_consistency_class_parse(class_name, &cc)) return qihse_resp_error(session, "ERR unknown consistency class");
+        if (memchr(class_name, '\0', cl) || !qihse_consistency_class_parse(class_name, &cc))
+            return qihse_resp_error(session, "ERR unknown consistency class");
         qihse_uuid_t authority;
         if (request->argc == 5) {
             char auth_str[QIHSE_UUID_STR_LEN + 1u];
@@ -18018,7 +18091,7 @@ static bool qihse_resp_handle_federation(qihse_resp_session_t* session,
         } else {
             authority = session->server->federation_node_id;
         }
-        if (!qihse_federation_namespace_register(session->server->store, qihse_auth_get_user(0),
+        if (!qihse_federation_namespace_register(session->server->store, session->user,
                                                   name, cc, &authority,
                                                   &session->server->federation_node_id)) {
             return qihse_resp_error(session, "ERR cannot register namespace");
@@ -18032,7 +18105,7 @@ static bool qihse_resp_handle_federation(qihse_resp_session_t* session,
         size_t nl = request->argv[2].len;
         if (nl == 0 || nl > QIHSE_FEDERATION_NS_NAME_MAX) return qihse_resp_error(session, "ERR invalid namespace name");
         memcpy(name, request->argv[2].data, nl); name[nl] = '\0';
-        if (!qihse_federation_namespace_unregister(session->server->store, qihse_auth_get_user(0), name)) {
+        if (!qihse_federation_namespace_unregister(session->server->store, session->user, name)) {
             return qihse_resp_error(session, "ERR namespace not found");
         }
         return qihse_resp_simple(session, "OK");
@@ -18043,10 +18116,10 @@ static bool qihse_resp_handle_federation(qihse_resp_session_t* session,
         if (!session->server->store) return qihse_resp_error(session, "ERR no store");
         /* Count first, then emit. */
         size_t count = 0;
-        qihse_federation_namespace_foreach(session->server->store, qihse_auth_get_user(0),
+        qihse_federation_namespace_foreach(session->server->store, session->user,
                                            qihse_fed_ns_count_cb, &count);
         if (!qihse_resp_array(session, count * 4u)) return false;
-        qihse_federation_namespace_foreach(session->server->store, qihse_auth_get_user(0),
+        qihse_federation_namespace_foreach(session->server->store, session->user,
                                            qihse_fed_ns_list_cb, session);
         return true;
     }
@@ -18058,7 +18131,7 @@ static bool qihse_resp_handle_federation(qihse_resp_session_t* session,
         if (nl == 0 || nl > QIHSE_FEDERATION_NS_NAME_MAX) return qihse_resp_error(session, "ERR invalid namespace name");
         memcpy(name, request->argv[2].data, nl); name[nl] = '\0';
         qihse_federation_namespace_t ns;
-        if (!qihse_federation_namespace_lookup(session->server->store, qihse_auth_get_user(0), name, &ns)) {
+        if (!qihse_federation_namespace_lookup(session->server->store, session->user, name, &ns)) {
             return qihse_resp_error(session, "ERR namespace not found");
         }
         pthread_mutex_lock(&session->server->federation_lock);
@@ -18488,31 +18561,29 @@ static bool qihse_resp_handle_federation(qihse_resp_session_t* session,
         size_t rl = request->argv[3].len;
         if (rl == 0 || rl >= sizeof(req.resource_id)) return qihse_resp_error(session, "ERR invalid resource id");
         memcpy(req.resource_id, request->argv[3].data, rl); req.resource_id[rl] = '\0';
-        char epoch_str[32];
-        size_t el = request->argv[4].len;
-        if (el == 0 || el >= sizeof(epoch_str)) return qihse_resp_error(session, "ERR invalid fencing epoch");
-        memcpy(epoch_str, request->argv[4].data, el); epoch_str[el] = '\0';
-        req.fencing_epoch = (uint64_t)strtoull(epoch_str, NULL, 10);
+        if (!qihse_resp_federation_u64(&request->argv[4], &req.fencing_epoch))
+            return qihse_resp_error(session, "ERR invalid fencing epoch");
         /* Wire contract: the argument is a TTL in ms from server now (an
          * omitted TTL uses the default).  The absolute expiry is computed
          * here — the core API and the stored record stay absolute. */
         {
             uint64_t ttl_ms = QIHSE_FEDERATION_LEASE_DEFAULT_TTL_MS;
-            if (request->argc == 6) {
-                char exp_str[32];
-                size_t xl = request->argv[5].len;
-                if (xl == 0 || xl >= sizeof(exp_str)) return qihse_resp_error(session, "ERR invalid ttl");
-                memcpy(exp_str, request->argv[5].data, xl); exp_str[xl] = '\0';
-                ttl_ms = (uint64_t)strtoull(exp_str, NULL, 10);
-            }
-            req.expires_hlc_physical = (uint64_t)time(NULL) * 1000ULL + ttl_ms;
+            if (request->argc == 6 &&
+                !qihse_resp_federation_u64(&request->argv[5], &ttl_ms))
+                return qihse_resp_error(session, "ERR invalid ttl");
+            if (ttl_ms == 0u || ttl_ms > 86400000u)
+                return qihse_resp_error(session, "ERR invalid ttl");
+            time_t now = time(NULL);
+            if (now < 0 || (uint64_t)now > (UINT64_MAX - ttl_ms) / 1000u)
+                return qihse_resp_error(session, "ERR expiry overflow");
+            req.issued_hlc_physical = (uint64_t)now * 1000u;
+            req.expires_hlc_physical = req.issued_hlc_physical + ttl_ms;
         }
         req.owner_node = session->server->federation_node_id;
         req.issuer = session->server->federation_node_id;
         if (!qihse_uuid_generate(&req.lease_id) || !qihse_uuid_generate(&req.request_id)) {
             return qihse_resp_error(session, "ERR could not generate lease identity");
         }
-        req.issued_hlc_physical = (uint64_t)time(NULL) * 1000ULL;
         qihse_federation_lease_t out;
         if (!qihse_federation_lease_acquire(session->server->store, session->user, &req, &out)) {
             return qihse_resp_error(session, "ERR lease acquire failed");
@@ -18544,39 +18615,26 @@ static bool qihse_resp_handle_federation(qihse_resp_session_t* session,
     }
 
     if (qihse_resp_arg_equal(sub, "LEASE.RENEW")) {
-        /* Phase-B (R7 fixes): fully-checked renewal.  The session principal
-         * is the holder candidate; an optional 5th argument carries the
-         * caller's expected generation (stale-renewal rejection).  Without
-         * it the caller explicitly declines ONLY the generation dimension
-         * (QIHSE_FEDERATION_LEASE_GENERATION_UNCHECKED) — server-side
-         * expiry and the holder check are always enforced core-side.
-         * The expiry argument is a TTL in ms from server now (stored
-         * absolute, matching LEASE.ACQUIRE's wire contract).
-         * Usage: FEDERATION LEASE.RENEW <lease_id> <ttl_ms> [expected_generation] */
-        if (request->argc != 4 && request->argc != 5) return qihse_resp_wrong_arity(session, "federation.lease.renew");
+        /* Wire renewals always bind the holder's observed generation. */
+        if (request->argc != 5) return qihse_resp_wrong_arity(session, "federation.lease.renew");
         char lid_str[QIHSE_UUID_STR_LEN + 1u];
         size_t ll = request->argv[2].len;
         if (ll == 0 || ll >= sizeof(lid_str)) return qihse_resp_error(session, "ERR invalid lease id");
         memcpy(lid_str, request->argv[2].data, ll); lid_str[ll] = '\0';
         qihse_uuid_t lid;
         if (!qihse_uuid_parse(lid_str, &lid)) return qihse_resp_error(session, "ERR invalid lease id");
-        char exp_str[32];
-        size_t xl = request->argv[3].len;
-        if (xl == 0 || xl >= sizeof(exp_str)) return qihse_resp_error(session, "ERR invalid expiry");
-        memcpy(exp_str, request->argv[3].data, xl); exp_str[xl] = '\0';
-        /* Wall-clock liveness (plan §42 partition risk documented in
-         * include/qihse_federation.h): the RESP layer has no HLC plumbed
-         * to the session yet, so physical ms comes from time(NULL). */
-        uint64_t now_ms = (uint64_t)time(NULL) * 1000ULL;
-        uint64_t expires = now_ms + (uint64_t)strtoull(exp_str, NULL, 10);
-        uint64_t expected_generation = QIHSE_FEDERATION_LEASE_GENERATION_UNCHECKED;
-        if (request->argc == 5) {
-            char gen_str[32];
-            size_t gl = request->argv[4].len;
-            if (gl == 0 || gl >= sizeof(gen_str)) return qihse_resp_error(session, "ERR invalid expected generation");
-            memcpy(gen_str, request->argv[4].data, gl); gen_str[gl] = '\0';
-            expected_generation = (uint64_t)strtoull(gen_str, NULL, 10);
-        }
+        uint64_t ttl_ms, expected_generation;
+        if (!qihse_resp_federation_u64(&request->argv[3], &ttl_ms) ||
+            ttl_ms == 0u || ttl_ms > 86400000u) return qihse_resp_error(session, "ERR invalid ttl");
+        if (!qihse_resp_federation_u64(&request->argv[4], &expected_generation) ||
+            expected_generation == QIHSE_FEDERATION_LEASE_GENERATION_UNCHECKED ||
+            expected_generation == UINT64_MAX) return qihse_resp_error(session, "ERR invalid expected generation");
+        /* Wall-clock liveness remains the documented plan §42 limitation. */
+        time_t now = time(NULL);
+        if (now < 0 || (uint64_t)now > (UINT64_MAX - ttl_ms) / 1000u)
+            return qihse_resp_error(session, "ERR expiry overflow");
+        uint64_t now_ms = (uint64_t)now * 1000u;
+        uint64_t expires = now_ms + ttl_ms;
         qihse_federation_lease_t out;
         qihse_federation_lease_renew_status_t st =
             qihse_federation_lease_renew_checked(session->server->store, session->user,
@@ -18758,14 +18816,14 @@ static bool qihse_resp_handle_federation(qihse_resp_session_t* session,
         memcpy(nid_str, request->argv[2].data, nl); nid_str[nl] = '\0';
         qihse_uuid_t nid;
         if (!qihse_uuid_parse(nid_str, &nid)) return qihse_resp_error(session, "ERR invalid node id");
-        uint64_t epoch = qihse_federation_epoch_next(session->server->store, session->user,
-                                                     &session->server->federation_node_id);
+        uint64_t epoch;
         if (request->argc == 4) {
-            char ep_str[32];
-            size_t el = request->argv[3].len;
-            if (el == 0 || el >= sizeof(ep_str)) return qihse_resp_error(session, "ERR invalid epoch");
-            memcpy(ep_str, request->argv[3].data, el); ep_str[el] = '\0';
-            epoch = (uint64_t)strtoull(ep_str, NULL, 10);
+            if (!qihse_resp_federation_u64(&request->argv[3], &epoch) ||
+                epoch == 0u || epoch > INT64_MAX) return qihse_resp_error(session, "ERR invalid epoch");
+        } else {
+            epoch = qihse_federation_epoch_next_bounded(session->server->store, session->user,
+                        &session->server->federation_node_id, INT64_MAX);
+            if (!epoch) return qihse_resp_error(session, "ERR epoch allocation failed or exhausted");
         }
         if (!qihse_federation_node_enroll_approve(session->server->store, session->user, &nid, epoch)) {
             return qihse_resp_error(session, "ERR node approve failed");
@@ -19368,11 +19426,21 @@ static bool qihse_resp_handle_federation(qihse_resp_session_t* session,
             rl == 0 || rl >= sizeof(result)) return qihse_resp_error(session, "ERR invalid arguments");
         memcpy(nid_str, request->argv[2].data, nl); nid_str[nl] = '\0';
         memcpy(state_name, request->argv[3].data, sl); state_name[sl] = '\0';
+        for (size_t i = 0; i < rl; i++) {
+            uint8_t c = request->argv[4].data[i];
+            if (!((c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') ||
+                  (c >= '0' && c <= '9') || c == ' ' || c == '.' || c == ',' ||
+                  c == '_' || c == ':' || c == '-')) {
+                return qihse_resp_error(session, "ERR invalid trust result");
+            }
+        }
         memcpy(result, request->argv[4].data, rl); result[rl] = '\0';
         qihse_uuid_t nid;
         if (!qihse_uuid_parse(nid_str, &nid)) return qihse_resp_error(session, "ERR invalid node id");
         qihse_runtime_trust_t trust;
-        if (!qihse_runtime_trust_parse(state_name, &trust)) {
+        if (!qihse_runtime_trust_parse(state_name, &trust) ||
+            strlen(qihse_runtime_trust_name(trust)) != sl ||
+            memcmp(state_name, qihse_runtime_trust_name(trust), sl) != 0) {
             return qihse_resp_error(session, "ERR unknown trust state");
         }
         qihse_trust_verification_t v;
@@ -21375,6 +21443,170 @@ static bool qihse_directeye_json_utf8_valid(const uint8_t* data, size_t length) 
     return true;
 }
 
+/* WALCKPT is a dedicated journal command, never a generic KV operation. */
+static bool qihse_resp_wal_hex(const qihse_resp_arg_t* arg, uint8_t* out,
+                               size_t cap, size_t* n) {
+    if (!arg || !arg->data || !arg->len || (arg->len & 1u) ||
+        arg->len > cap * 2u) return false;
+    *n = arg->len / 2u;
+    for (size_t i = 0; i < *n; i++) {
+        uint8_t a = arg->data[2u*i], b = arg->data[2u*i+1u];
+        int hi = a >= '0' && a <= '9' ? a-'0' : a >= 'a' && a <= 'f' ? a-'a'+10 : -1;
+        int lo = b >= '0' && b <= '9' ? b-'0' : b >= 'a' && b <= 'f' ? b-'a'+10 : -1;
+        if (hi < 0 || lo < 0) return false;
+        out[i] = (uint8_t)((hi << 4) | lo);
+    }
+    return true;
+}
+
+static void qihse_resp_wal_encode(const uint8_t* bytes, size_t len, char* out) {
+    static const char hex[] = "0123456789abcdef";
+    for (size_t i = 0; i < len; i++) {
+        out[2u*i] = hex[bytes[i] >> 4];
+        out[2u*i+1u] = hex[bytes[i] & 15u];
+    }
+    out[2u*len] = '\0';
+}
+
+static bool qihse_resp_wal_error(qihse_resp_session_t* s, qihse_wal_result_t r) {
+    switch (r) {
+        case QIHSE_WAL_DENIED: return qihse_resp_error(s, "NOPERM WALCKPT principal denied");
+        case QIHSE_WAL_INVALID: return qihse_resp_error(s, "ERR WALCKPT_INVALID");
+        case QIHSE_WAL_CONFLICT: return qihse_resp_error(s, "ERR WALCKPT_CONFLICT");
+        case QIHSE_WAL_REUSED: return qihse_resp_error(s, "ERR WALCKPT_REUSED");
+        case QIHSE_WAL_FENCED: return qihse_resp_error(s, "ERR WALCKPT_FENCED");
+        case QIHSE_WAL_CORRUPT: return qihse_resp_error(s, "ERR WALCKPT_CORRUPT");
+        case QIHSE_WAL_IO: return qihse_resp_error(s, "ERR WALCKPT_IO");
+        case QIHSE_WAL_UNKNOWN: return qihse_resp_error(s, "ERR WALCKPT_UNKNOWN");
+        default: return qihse_resp_error(s, "ERR WALCKPT_UNAVAILABLE");
+    }
+}
+
+static bool qihse_resp_wal_head_identity(const uint8_t* id, size_t id_len,
+                                          const uint8_t* head, size_t len) {
+    return len >= 11u + id_len + 25u &&
+        memcmp(head, "SHRCP01\0\1\2\1", 11u) == 0 &&
+        memcmp(head + 11u, id, id_len) == 0;
+}
+
+static bool qihse_resp_wal_identity(const qihse_resp_arg_t* scope,
+                                    const qihse_resp_arg_t* machine,
+                                    const qihse_resp_arg_t* wal,
+                                    uint8_t id[274], size_t* id_len) {
+    size_t n = 0;
+    if (!scope->data || !machine->data || !scope->len || scope->len > 128u ||
+        !machine->len || machine->len > 128u ||
+        !qihse_resp_wal_hex(wal, id + 2u + scope->len + machine->len, 16u, &n) || n != 16u)
+        return false;
+    id[0] = (uint8_t)scope->len;
+    memcpy(id + 1u, scope->data, scope->len);
+    id[1u+scope->len] = (uint8_t)machine->len;
+    memcpy(id + 2u+scope->len, machine->data, machine->len);
+    *id_len = 2u+scope->len+machine->len+16u;
+    return true;
+}
+
+static bool qihse_resp_handle_walckpt(qihse_resp_session_t* s,
+                                       const qihse_resp_request_t* req) {
+    qihse_resp_server_t* server = s->server;
+    if (!server->auth_required || !s->user) return qihse_resp_error(s, "NOAUTH Authentication required.");
+    /* A TLS-terminating proxy may connect only to this loopback-bound RESP
+     * listener. AUTH still identifies and authorizes the live principal. */
+    if ((s->fd >= 0 && !s->qkp && !qihse_resp_is_loopback(server->bind_address)) ||
+        (s->auth_kind != QIHSE_RESP_AUTH_LOCAL_PRINCIPAL &&
+         s->auth_kind != QIHSE_RESP_AUTH_QKP_ADMIN) ||
+        qihse_auth_get_user(qihse_user_get_id(s->user)) != s->user ||
+        !qihse_resp_session_is_system_operator(s) ||
+        !qihse_auth_can_access(s->user, UINT16_MAX, UINT16_MAX) ||
+        !qihse_infra_scope_check(s->user, QIHSE_SCOPE_SECURITY_ADMIN))
+        return qihse_resp_error(s, "NOPERM WALCKPT requires an authenticated system Operator");
+    if (!server->wal_checkpoint) return qihse_resp_error(s, "ERR WALCKPT_UNAVAILABLE");
+    if (req->argc < 2u) return qihse_resp_error(s, "ERR WALCKPT_INVALID");
+    if (qihse_resp_arg_equal(&req->argv[1], "ADMIN")) {
+        if (req->argc != 4u && req->argc != 7u)
+            return qihse_resp_error(s, "ERR WALCKPT_INVALID");
+        if (req->argc == 4u && qihse_resp_arg_equal(&req->argv[2], "ENROLL")) {
+            uint8_t head[QIHSE_WAL_HEAD_MAX]; size_t n = 0;
+            if (!qihse_resp_wal_hex(&req->argv[3], head, sizeof(head), &n))
+                return qihse_resp_error(s, "ERR WALCKPT_INVALID");
+            qihse_wal_result_t r = qihse_wal_authority_enroll(server->wal_checkpoint, s->user, head, n);
+            return r == QIHSE_WAL_OK ? qihse_resp_simple(s, "ENROLLED") : qihse_resp_wal_error(s, r);
+        }
+        if (req->argc == 7u && qihse_resp_arg_equal(&req->argv[2], "FENCE")) {
+            uint8_t id[274]; size_t id_len = 0;
+            if (!qihse_resp_wal_identity(&req->argv[3], &req->argv[4],
+                                         &req->argv[5], id, &id_len))
+                return qihse_resp_error(s, "ERR WALCKPT_INVALID");
+            const qihse_resp_arg_t* arg = &req->argv[6];
+            if (!arg->data || !arg->len || arg->len > 20u ||
+                (arg->len > 1u && arg->data[0] == '0'))
+                return qihse_resp_error(s, "ERR WALCKPT_INVALID");
+            uint64_t epoch = 0;
+            for (size_t i = 0; i < arg->len; ++i) {
+                uint8_t c = arg->data[i];
+                if (c < '0' || c > '9' || epoch > (UINT64_MAX - (c-'0')) / 10u)
+                    return qihse_resp_error(s, "ERR WALCKPT_INVALID");
+                epoch = epoch * 10u + (c-'0');
+            }
+            if (!epoch) return qihse_resp_error(s, "ERR WALCKPT_INVALID");
+            qihse_wal_result_t r = qihse_wal_authority_fence(server->wal_checkpoint, s->user,
+                id, id_len, epoch);
+            return r == QIHSE_WAL_OK ? qihse_resp_simple(s, "FENCED") : qihse_resp_wal_error(s, r);
+        }
+        return qihse_resp_error(s, "ERR WALCKPT_INVALID");
+    }
+    if (req->argc != 5u && req->argc != 9u)
+        return qihse_resp_error(s, "ERR WALCKPT_INVALID");
+    const qihse_resp_arg_t* scope = &req->argv[2];
+    const qihse_resp_arg_t* machine = &req->argv[3];
+    uint8_t id[274]; size_t id_len = 0;
+    if (!qihse_resp_wal_identity(scope, machine, &req->argv[4], id, &id_len))
+        return qihse_resp_error(s, "ERR WALCKPT_INVALID");
+    if (req->argc == 5u && qihse_resp_arg_equal(&req->argv[1], "HEAD")) {
+        uint8_t head[QIHSE_WAL_HEAD_MAX]; size_t hn = 0; uint64_t epoch = 0;
+        qihse_wal_result_t r = qihse_wal_authority_load(server->wal_checkpoint, s->user,
+            id, id_len, head, &hn, &epoch);
+        if (r == QIHSE_WAL_UNKNOWN)
+            return qihse_resp_array(s, 3u) && qihse_resp_bulk_text(s, "UNKNOWN") &&
+                   qihse_resp_null(s) && qihse_resp_null(s);
+        if (r != QIHSE_WAL_OK) return qihse_resp_wal_error(s, r);
+        if (!qihse_resp_wal_head_identity(id, id_len, head, hn))
+            return qihse_resp_wal_error(s, QIHSE_WAL_CORRUPT);
+        char head_hex[QIHSE_WAL_HEAD_MAX*2u+1u], op_hex[33];
+        qihse_resp_wal_encode(head, hn, head_hex);
+        qihse_resp_wal_encode(head + hn - 25u, 16u, op_hex);
+        uint8_t generation = 0;
+        for (size_t i = 11u+id_len;
+             i < 19u+id_len; ++i) generation |= head[i];
+        return qihse_resp_array(s, 3u) &&
+            qihse_resp_bulk_text(s, generation ? "ACCEPTED" : "ENROLLED_EMPTY") &&
+            qihse_resp_bulk_text(s, head_hex) && qihse_resp_bulk_text(s, op_hex);
+    }
+    if (req->argc == 9u && qihse_resp_arg_equal(&req->argv[1], "ADVANCE")) {
+        uint8_t expected[QIHSE_WAL_HEAD_MAX], next[QIHSE_WAL_HEAD_MAX], op[16];
+        size_t en = 0, nn = 0, on = 0;
+        const qihse_resp_arg_t* desc = &req->argv[8];
+        if (!qihse_resp_wal_hex(&req->argv[5], expected, sizeof(expected), &en) ||
+            !qihse_resp_wal_hex(&req->argv[6], next, sizeof(next), &nn) ||
+            !qihse_resp_wal_hex(&req->argv[7], op, sizeof(op), &on) || on != 16u ||
+            !qihse_resp_wal_head_identity(id, id_len, expected, en) ||
+            !qihse_resp_wal_head_identity(id, id_len, next, nn) ||
+            memcmp(op, next+nn-25u, 16u) || !desc->data || !desc->len ||
+            desc->len % QIHSE_WAL_DESCRIPTOR_LEN ||
+            desc->len > QIHSE_WAL_ENTRIES_MAX * QIHSE_WAL_DESCRIPTOR_LEN)
+            return qihse_resp_error(s, "ERR WALCKPT_INVALID");
+        qihse_wal_result_t r = qihse_wal_authority_advance(server->wal_checkpoint, s->user,
+            expected, en, next, nn, desc->data, desc->len / QIHSE_WAL_DESCRIPTOR_LEN);
+        if (r != QIHSE_WAL_OK && r != QIHSE_WAL_REPLAY) return qihse_resp_wal_error(s, r);
+        char head_hex[QIHSE_WAL_HEAD_MAX*2u+1u];
+        qihse_resp_wal_encode(next, nn, head_hex);
+        return qihse_resp_array(s, 2u) &&
+            qihse_resp_bulk_text(s, r == QIHSE_WAL_REPLAY ? "REPLAY" : "ADVANCED") &&
+            qihse_resp_bulk_text(s, head_hex);
+    }
+    return qihse_resp_error(s, "ERR WALCKPT_INVALID");
+}
+
 static bool qihse_directeye_json_object(const uint8_t* data, size_t length) {
     if (!data || !length || length > QIHSE_KV_DIRECTEYE_MAX_EVENT ||
         memchr(data, 0, length) || !qihse_directeye_json_utf8_valid(data, length)) return false;
@@ -21694,6 +21926,12 @@ static bool qihse_resp_dispatch_inner(qihse_resp_session_t* session, const qihse
             break;
         case QIHSE_SWAR4('P', 'I', 'N', 'G'):
             if (cmd_len == 4u) {
+                if (qihse_kv_store_is_under_attack(session->server->store)) {
+                    /* Psyops PING doctrine: stale, regressing, oversized PONG. */
+                    char poison_pong[8448];
+                    qihse_qdd_generate_pong_response(poison_pong, sizeof(poison_pong));
+                    return qihse_resp_write(session, poison_pong, strlen(poison_pong));
+                }
                 if (request->argc == 1) return qihse_resp_simple(session, "PONG");
                 if (request->argc == 2) return qihse_resp_bulk(session, request->argv[1].data, request->argv[1].len);
                 return qihse_resp_wrong_arity(session, "ping");
@@ -21814,6 +22052,15 @@ static bool qihse_resp_dispatch_inner(qihse_resp_session_t* session, const qihse
                            "ERR Can't execute '%.*s': only (P|S)SUBSCRIBE / (P|S)UNSUBSCRIBE / PING / QUIT / RESET are allowed in this context",
                            (int)name_len, (const char*)request->argv[0].data);
         return len > 0 ? qihse_resp_error(session, buffer) : qihse_resp_error(session, "ERR command not allowed in subscribed mode");
+    }
+    /* Never queue a checkpoint operation in MULTI: the journal ACK is durable
+     * independently of the RESP transaction and must not be replayed by EXEC. */
+    if (qihse_resp_command_is(request, "WALCKPT")) {
+        if (session->in_multi) {
+            session->multi_dirty = true;
+            return qihse_resp_error(session, "ERR WALCKPT is not allowed in MULTI");
+        }
+        return qihse_resp_handle_walckpt(session, request);
     }
     /* U2 per-tenant quota enforcement (ann queries, ingest, kv writes) */
     if (!qihse_resp_tenant_quota(session, request, session_tenant)) return true;
@@ -22733,6 +22980,17 @@ qihse_resp_server_t* qihse_resp_server_create(const qihse_resp_server_config_t* 
     }
     const char* bind_address = supplied->bind_address ? supplied->bind_address : "127.0.0.1";
     const char* advertise_address = supplied->advertise_address ? supplied->advertise_address : bind_address;
+    if (supplied->wal_checkpoint_root &&
+        (!qihse_resp_is_loopback(bind_address) ||
+         !*supplied->wal_checkpoint_root || !supplied->auth_required)) {
+        errno = EACCES;
+        return NULL;
+    }
+    if (supplied->wal_checkpoint_scope || supplied->wal_checkpoint_machine ||
+        supplied->wal_checkpoint_id_hex) {
+        errno = EINVAL;
+        return NULL;
+    }
     if (!supplied->auth_required && !qihse_resp_is_loopback(bind_address)) {
         errno = EACCES;
         return NULL;
@@ -23526,6 +23784,14 @@ qihse_resp_server_t* qihse_resp_server_create(const qihse_resp_server_config_t* 
                    sizeof(server->ct_baseline_digest));
         }
     }
+    if (supplied->wal_checkpoint_root) {
+        server->wal_checkpoint = qihse_wal_authority_open(supplied->wal_checkpoint_root);
+        if (!server->wal_checkpoint) {
+            errno = EACCES;
+            qihse_resp_server_destroy(server);
+            return NULL;
+        }
+    }
     return server;
 }
 
@@ -23822,6 +24088,7 @@ void qihse_resp_server_aimem_read_unlock(qihse_resp_server_t* server) {
 void qihse_resp_server_destroy(qihse_resp_server_t* server) {
     if (!server) return;
     qihse_resp_server_stop(server);
+    qihse_wal_authority_close(server->wal_checkpoint);
     qihse_resp_aimem_query_cursors_clear_server(server);
     qihse_ai_memory_projection_shutdown(server);
     if (server->owns_task_scheduler && server->task_scheduler) qihse_task_scheduler_destroy(server->task_scheduler);

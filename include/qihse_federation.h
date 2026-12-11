@@ -561,6 +561,11 @@ bool qihse_federation_object_get(void* store_void, void* user_void,
  * counter and returns the new value.  The counter never goes backwards. */
 uint64_t qihse_federation_epoch_next(void* store_void, void* user_void,
                                       const qihse_uuid_t* node_id);
+/* Atomically advance only within max_epoch; return 0 on exhaustion or write
+ * failure. Use INT64_MAX for epochs returned through RESP signed integers. */
+uint64_t qihse_federation_epoch_next_bounded(void* store_void, void* user_void,
+                                              const qihse_uuid_t* node_id,
+                                              uint64_t max_epoch);
 uint64_t qihse_federation_epoch_current(void* store_void, void* user_void,
                                         const qihse_uuid_t* node_id);
 
@@ -688,7 +693,9 @@ const char* qihse_federation_lease_renew_status_name(
 /* Wire-layer lease TTL contract: FEDERATION LEASE.ACQUIRE / LEASE.RENEW take
  * a TTL in milliseconds counted from the server's now; the server stores the
  * absolute HLC-physical expiry.  An omitted TTL on acquire uses this
- * default.  (Core APIs remain absolute-expires_hlc_physical.) */
+ * default. LEASE.RENEW requires TTL 1..86400000 and an explicit expected
+ * generation 1..UINT64_MAX-1; wire callers cannot opt out of generation checks.
+ * (Core APIs remain absolute-expires_hlc_physical.) */
 #define QIHSE_FEDERATION_LEASE_DEFAULT_TTL_MS 60000ULL
 
 /* Fully-checked renewal (Phase-B primary path): refuses a time-dead lease
@@ -698,8 +705,10 @@ const char* qihse_federation_lease_renew_status_name(
  * non-holder, and — unless expected_generation is
  * QIHSE_FEDERATION_LEASE_GENERATION_UNCHECKED — a renewal computed from a
  * stale generation.  On QIHSE_LEASE_RENEW_OK the lease is re-written with
- * the new expiry and generation advanced by one; on EXPIRED the record is
- * reaped to QIHSE_LEASE_EXPIRED.  *out receives the resulting record on
+ * the new expiry and generation advanced by one; UINT64_MAX refuses without
+ * a write. Holder authorization precedes expiry reaping, including legacy
+ * no-holder denial. On EXPIRED the holder's record is reaped to
+ * QIHSE_LEASE_EXPIRED. *out receives the resulting record on
  * OK and EXPIRED. */
 qihse_federation_lease_renew_status_t qihse_federation_lease_renew_checked(
     void* store_void, void* user_void,

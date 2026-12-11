@@ -273,6 +273,12 @@ typedef struct {
     size_t max_clients;
     size_t max_request_bytes;
     bool auth_required;
+    /* Optional WALCKPT authority. Root must already be an owner-private 0700
+     * directory; only explicit ADMIN ENROLL creates an identity child. */
+    const char* wal_checkpoint_root;
+    const char* wal_checkpoint_scope; /* retired: must be NULL */
+    const char* wal_checkpoint_machine; /* retired: must be NULL */
+    const char* wal_checkpoint_id_hex; /* retired: must be NULL */
     /* Optional least-privilege AIMEM service identity.  UINT32_MAX disables
      * the restriction.  Once this principal authenticates, the RESP
      * dispatcher admits AIMEM commands only (plus the pre-auth/control

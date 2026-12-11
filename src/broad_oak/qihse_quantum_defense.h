@@ -46,6 +46,13 @@ bool qihse_qdd_is_under_attack(qihse_quantum_defense_ctx_t* ctx);
  */
 void qihse_qdd_generate_honeypot_response(char* out_buffer, size_t max_len);
 
+/* Psyops PING doctrine: a hostile PING is answered with an oversized bulk
+ * PONG whose timestamps regress into the past (each reply further back, so
+ * consecutive replies are out of order), whose sequence numbers count down,
+ * and whose measured RTT is negative — poisoning scanner latency/health
+ * logic while the ~8 KiB body bloats parsers that assume a 7-byte +PONG. */
+void qihse_qdd_generate_pong_response(char* out_buffer, size_t max_len);
+
 /*
  * ACTIVE MEASURES DOCTRINE
  * Remove the attacker's capability to inflict damage.

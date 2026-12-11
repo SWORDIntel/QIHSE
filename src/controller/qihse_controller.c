@@ -409,11 +409,15 @@ qihse_ctrl_reply_t* qihse_ctrl_lease_read(qihse_controller_t* c, const char* lea
 }
 
 qihse_ctrl_reply_t* qihse_ctrl_lease_renew(qihse_controller_t* c,
-                                          const char* lease_id, uint64_t expires_ms) {
-    char xp[24];
-    u64_str(expires_ms, xp);
-    const char* a[] = { lease_id, xp };
-    return fed_call(c, "LEASE.RENEW", 2, a, NULL);
+                                          const char* lease_id, uint64_t ttl_ms,
+                                          uint64_t expected_generation) {
+    if (!c || !lease_id || ttl_ms == 0u || ttl_ms > 86400000u ||
+        expected_generation == 0u || expected_generation == UINT64_MAX) return NULL;
+    char ttl[24], generation[24];
+    u64_str(ttl_ms, ttl);
+    u64_str(expected_generation, generation);
+    const char* a[] = { lease_id, ttl, generation };
+    return fed_call(c, "LEASE.RENEW", 3, a, NULL);
 }
 
 qihse_ctrl_reply_t* qihse_ctrl_lease_release(qihse_controller_t* c, const char* lease_id) {

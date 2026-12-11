@@ -18,4 +18,5 @@ void qihse_qdd_free(void) {}
 void qihse_qdd_report_access(const char* id, bool success) { (void)id; (void)success; }
 bool qihse_qdd_is_under_attack(void) { return false; }
 void qihse_qdd_generate_honeypot_response(char* out) { if(out) out[0] = 0; }
+void qihse_qdd_generate_pong_response(char* out, size_t max_len) { if(out && max_len) out[0] = 0; }
 

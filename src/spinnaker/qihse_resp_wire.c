@@ -277,8 +277,16 @@ void qihse_resp_handle_client(int client_fd, qihse_kv_store_t* store, qihse_vect
             }
 
             if (strcasecmp(args[0], "PING") == 0) {
-                const char* reply = "+PONG\r\n";
-                resp_write_all(client_fd, reply, strlen(reply));
+                if (qihse_kv_store_is_under_attack(store)) {
+                    /* Psyops PING doctrine: reply in the past, out of order,
+                     * and oversized instead of a clean 7-byte +PONG. */
+                    char poison_pong[8448];
+                    qihse_qdd_generate_pong_response(poison_pong, sizeof(poison_pong));
+                    resp_write_all(client_fd, poison_pong, strlen(poison_pong));
+                } else {
+                    const char* reply = "+PONG\r\n";
+                    resp_write_all(client_fd, reply, strlen(reply));
+                }
             } else if (strcasecmp(args[0], "AUTH") == 0 && argc >= 3) {
                 current_user = qihse_auth_authenticate(args[1], args[2]);
                 if (current_user) {
