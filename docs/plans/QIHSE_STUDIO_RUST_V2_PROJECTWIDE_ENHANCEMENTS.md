@@ -37,6 +37,18 @@ These are separate reviewable PRs to keep native changes out of the Studio migra
 
 **Verification outstanding:** `dotnet run --project portal/tests/StudioSecurityRegression/StudioSecurityRegression.csproj --configuration Release`, `npm run build` and `make test TEST_JOBS=32` must pass before merging/deployment. The already completed 7/7 slot-map tests do not establish C# or React integration correctness. Preserve the old reviewed production binaries and units for rollback.
 
+### Third sweep — test isolation and cross-engine follow-up (2026-12-11)
+
+- The interim React SignalR hook now clears its previously displayed snapshot on disconnect/reconnect. A stale view is not authoritative state after transport loss or revocation. This remains a temporary bearer-token implementation, not a substitute for Rust per-principal streaming authorization.
+- The Studio cold-start regression harness's duplicate using directive (with warnings-as-errors) was corrected. `Studio:InventoryDirectory` now permits an explicitly configured inventory root, and the test injects a non-existent temporary root and dummy local credentials rather than reading a real host's `/etc/qihse` inventory/credential files. This is test-harness isolation, not an implementation of new user authority.
+- [PR #33](https://github.com/SWORDIntel/QIHSE/pull/33) now also preflights index metadata and row arity to prevent malformed inputs from partially mutating multiple indexes; it synchronizes `index_manager_count`. The index `find` borrowed-pointer lifetime under concurrent drop remains an open API limitation.
+- [PR #34](https://github.com/SWORDIntel/QIHSE/pull/34) adds a mutex to serialize tracing tag/status changes with JSON export, without changing the public span struct. A concurrent stress fixture was authored. The updated synchronization changes need fresh ThreadSanitizer/ASan and full integration tests; earlier smoke results do not validate the new lock.
+- [PR #35](https://github.com/SWORDIntel/QIHSE/pull/35) repairs the native SQL extension parser that discarded `SAMPLE ... OFFSET`, with checks for empty/malformed syntax and new hard assertions. This is a separate draft engine PR, not a completed SQL language implementation.
+
+**Current evidence:** source and file revisions are committed and verified through the connected GitHub repository. No .NET/native full-suite runtime or production-cluster validation has occurred in this pass; in particular the newly authored regression tests must run on the project's actual build hosts before merging. No new Python API code was introduced.
+
+---
+
 ## Decision: rewrite Studio (B), not the legacy browser (A)
 
 Target `portal/src/Qihse.Studio.Server` (ASP.NET Core 8 / SignalR) for a Rust-native API; retain the React/Vite TypeScript client at `portal/src/Qihse.Studio.Client`. Keep `python/qihse/browser` + `dashboard/` available as a security/behaviour reference and fallback until the Rust Studio passes *equivalent* negative-auth tests and the frontend has been migrated. Do not rewrite the existing C QIHSE engine just to build an operations UI.
