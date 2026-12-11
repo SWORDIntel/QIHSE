@@ -148,10 +148,15 @@ bool qihse_index_manager_delete_row(qihse_index_manager_t* mgr,
 /* ---- Bulk load (sort-then-build) ---- */
 
 /**
- * @brief Bulk-loads a B+ tree index from a sorted array of (row_id, key) pairs.
- *        Keys must already be in sort order. This is faster than per-row insert
- *        for initial index creation.
- * @return true on success.
+ * @brief Bulk-loads a B+ tree or hash index from (row_id, key) pairs.
+ *        BTREE input is sorted internally before insertion. HASH uses
+ *        per-key native hash insertion and requires its normal key encoding
+ *        (raw 8-byte int64 for a single-int64 hash, otherwise the configured
+ *        hash key format). HNSW and FTS wrappers refuse this API.
+ *        A zero-row load on a supported native index succeeds even with NULL
+ *        arrays. Like other index insertion APIs, errors after an earlier
+ *        successful insertion do not roll back the completed prefix.
+ * @return true on success, false on invalid input or insertion failure.
  */
 bool qihse_index_bulk_load(qihse_index_t* idx,
                            const uint64_t* row_ids,

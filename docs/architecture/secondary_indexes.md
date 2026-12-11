@@ -20,9 +20,11 @@
 > 2. **`qihse_index_manager_insert_row()` feeds every index on the manager and
 >    requires the caller's column count to match every one of them.** A manager
 >    holding indexes of different arity can therefore never be fed through it.
-> 3. **`qihse_index_bulk_load()` on a non-BTREE handle dereferences
->    `idx->btree`, which is NULL for a hash index.** Only the BTREE path is
->    tested; the hash path is a latent crash.
+> 3. **HASH bulk-load NULL dereference repaired in the linked bugfix PR**
+>    (source fix, pending full runtime validation). Formerly the non-BTREE path
+>    dereferenced `idx->btree`; HASH now dispatches to its native insert API,
+>    while wrapped HNSW/FTS indexes refuse bulk-load explicitly. Regression
+>    coverage is in `tests/test_indexes.c`; live deployment remains unchanged.
 > 4. **Nodes are 4 KB in size but not page-aligned.** `qihse_btree.c` allocates
 >    leaves with `calloc(1, QIHSE_BTREE_PAGE_SIZE)`, which gives malloc's default
 >    alignment, not an OS page boundary; the TLB claim below was never true of
