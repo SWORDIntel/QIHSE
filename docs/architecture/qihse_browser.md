@@ -1,6 +1,6 @@
 # QIHSE Operator Browser (web bridge + dashboard views)
 
-> **Status: implemented** — tests: `make test-browser-unit` (`python/tests/test_browser_unit.py`, 41 checks incl. the extra-actions allowlist suite), `make test-browser` (`tests/qihse_browser_fixture.c` + `python/tests/test_browser_negative_auth.py`, 36 checks: the AGENTS.md invariant-3 negative-authorization gate across operator / system-analyst / tenant tiers, plus the INTROSPECTION surfaces); both wired into `make test` and the gold pack (`browser-negative-auth` in security-regressions). Frontend build verified (`dashboard/ npm ci && npm run build`, served by the bridge at `/`; SWORD house theme, self-hosted DejaVu fonts, sword logo).
+> **Status: implemented; Rust port complete (`rust/qihse-rs`, binary `qihse-browser`)** — tests: `make test-browser-unit` (`python/tests/test_browser_unit.py`, 41 checks incl. the extra-actions allowlist suite), `make test-browser` (`tests/qihse_browser_fixture.c` + `python/tests/test_browser_negative_auth.py`, 36 checks: the AGENTS.md invariant-3 negative-authorization gate across operator / system-analyst / tenant tiers, plus the INTROSPECTION surfaces); both wired into `make test` and the gold pack (`browser-negative-auth` in security-regressions). Frontend build verified (`dashboard/ npm ci && npm run build`, served by the bridge at `/`; SWORD house theme, self-hosted DejaVu fonts, sword logo).
 
 One tool to see the whole fleet: per-node cluster state, the federation
 plane, and keyspaces — web views over an authenticated Python bridge, with
@@ -14,6 +14,7 @@ findings are folded into the implementation and called out below.
 | Piece | Path |
 |---|---|
 | Bridge package | `python/qihse/browser/` (`fleet.py`, `bridge.py`, `slots.py`, `keyspace.py`, `webauthn.py`, `actions.py`, `dump.py`) |
+| Rust port | `rust/qihse-rs/src/python_browser/` (`fleet.rs`, `keyspace.rs`, `actions.rs`, `webauthn.rs`, `http.rs`, `bridge.rs`), binary `src/bin/qihse_browser.rs`; gates `test-rust-browser-unit` / `test-rust-browser` (the same C fixture, via `QIHSE_BROWSER_TEST_RUNNER`) |
 | Frontend | `dashboard/src/views/*.jsx` + rewritten `App.jsx` shell (no new npm deps; `/api` proxied to :8090 in dev) |
 | Entry | `./qihse browse` (serves bridge + built UI), `./qihse browse --dump overview\|cluster\|federation\|keys` (headless) |
 | Tests | `python/tests/test_browser_unit.py`, `tests/qihse_browser_fixture.c` + `python/tests/test_browser_negative_auth.py`, Makefile targets `test-browser-unit` / `test-browser` (wired into `test:`) |
@@ -175,6 +176,69 @@ the low-clearance session; `FEDERATION.*` renders NOPERM for the tenant
 principal; single-factor actions→403; command-proxy→403; CSRF enforced;
 fail-closed no-credential login; login rate limiting; positive controls
 (the operator sees the classified keys — proving the gates are real).
+
+`make test-rust-browser-unit` — the Rust port's hermetic lane: scripted
+authenticated fleets, a loopback RESP mock whose replies depend on the
+authenticated principal, and real ES256 assertions from a synthetic
+authenticator (47 tests: in-module slot/HTTP/permit/idle-sweep units, scripted
+fleets, the RESP-mock bridge suite, and the relying-party suite).
+
+`make test-rust-browser` — the same invariant-3 fixture execs the Rust
+bridge's runner (`qihse_browser_negative`, through
+`QIHSE_BROWSER_TEST_RUNNER`) instead of the Python one: identical
+principals, identical classified data, 42 checks. It adds one control the
+Python gate lacks — a command-bound touch really dispatches to the engine as
+the operator and comes back typed (never a gate error).
+
+## Rust port (`qihse-browser`)
+
+`rust/qihse-rs/src/python_browser/` ports the bridge package module for
+module; `cargo build --manifest-path rust/qihse-rs/Cargo.toml --features
+python-port --bin qihse-browser` produces `qihse-browser` with the same flags
+and exit codes as `python -m qihse.browser`. The security model above is
+preserved: loopback-only bind, no ambient credentials in login mode, one KDF
+per login attempt, bounded threads and bodies, CSRF on POST, allowlist +
+command-bound WebAuthn for mutations, typed server refusals relayed verbatim.
+The credential file layout is shared with the Python bridge, so both can be
+run against the same enrolled keys. Deliberate differences (and the Python
+bugs they correct — `CLUSTER NODES` column indices, `MOVED` retarget parsing,
+enum-value case, cross-user enrollment) are listed in
+`rust/qihse-rs/README.md`; the not-ported surfaces answer explicitly rather
+than silently (`/api/thermal` → `501 UNSUPPORTED`; QKP transport flags are
+refused at startup).
+
+## D9 opt-in operations/display delivery
+
+The `/api/v1` adapter is a partial, separately gated surface, not legacy browser
+or Studio parity. Preserve the Python browser, unversioned Rust routes, .NET
+backend and their legacy static bundles (`dashboard/dist` and
+`portal/src/Qihse.Studio.Server/wwwroot`). Both .NET defaults are
+`http://127.0.0.1:5100`; the explicit `ASPNETCORE_URLS` override remains honored.
+Neither loopback nor LAN filtering authenticates a principal.
+
+V1 builds use separate roots: Dashboard `dashboard/dist-v1`, then Studio
+`dashboard/dist-v1/studio` with base `/studio/` and cleanup disabled. A legacy
+Dashboard rebuild uses the pinned legacy source and separate
+`artifacts/qihse-api-redo/legacy-dashboard-build` output, not the migrated sources.
+The [D9 migration recipe](../OPERATIONS_DISPLAY_API_MIGRATION.md) carries exact
+build and later launch commands; do not run them during the active shared suite.
+
+The later Rust launch selects `--api-v1 --bind 127.0.0.1 --port 8090
+--dashboard-dist dashboard/dist-v1` from the checkout root, with explicit engine
+seeds and a pre-enrolled credential store. Open `http://localhost:8090` for RP ID
+`localhost`. Dashboard `/`, Studio `/studio/` and API `/api/v1` share that origin;
+a Vite proxy or the .NET backend is not a replacement. Studio document fallback
+must stay within Studio; missing assets and an absent Studio index must return
+`404`, not Dashboard HTML. These are delivery requirements, not passed gates.
+
+Authenticated unsupported routes return typed non-success
+`{error_class,message}` with `501 UNSUPPORTED`, never empty success. Key reads,
+census, unproven overview/topology reads, global log, thermal, vector search,
+slot moves and SignalR/SSE/WebSocket streaming remain unavailable in v1. See the
+[API contract](operations_display_api.md) for the enabled route set. Preserve
+legacy access rather than claiming unavailable capabilities or routing v1 back
+to an ambient operator session. D9 authorizes no deployment, listener start,
+cutover or legacy retirement; stored data needs no migration or reindex.
 
 ## Known boundaries (documented, not hidden)
 

@@ -68,7 +68,7 @@ above):
 
 | Header | Declared | Exported |
 |---|---|---|
-| `include/qihse_federation.h` | 124 | 124 |
+| `include/qihse_federation.h` | 125 | 125 |
 | `include/qihse_federation_mtls.h` | 11 | 11 |
 | `include/qihse_federation_repl.h` | 13 | 13 |
 | `include/qihse_federation_transport.h` | 16 | 16 |
@@ -2295,6 +2295,12 @@ dispatch that did not happen. Both gaps are recorded in
 `fabric:job:<job-id>` and are what `FABRIC.RESULT` returns. Verified by
 `tests/test_fabric_jobs.c` (`make test-fabric-jobs`) and the `fabric-job-model`
 gold workload.
+
+### WALCKPT checkpoint journal (opt-in, not deployed)
+
+`qihse_resp_server_config_t` in `include/qihse_resp_wire.h` enables the opt-in authority using `wal_checkpoint_root` (existing owner-private `0700` directory); unset root disables the endpoint. The retired scope/machine/id fields must be NULL. Each explicitly enrolled canonical identity has a SHA-384-named private `0700` child with its existing `0600` journal format; HEAD, ADVANCE and FENCE never create children. Configuration without authentication is rejected; network commands require QKP protection plus a live authenticated system Operator with full classification/SCI and `SECURITY_ADMIN` scope. The authenticated in-process RESP dispatcher has the same principal gate.
+
+`WALCKPT HEAD <scope> <machine> <wal_id_hex>` returns `[UNKNOWN,null,null]` without enrolling, or `[ENROLLED_EMPTY|ACCEPTED,canonical_head_hex,last_operation_hex]`. `WALCKPT ADVANCE <scope> <machine> <wal_id_hex> <expected_head_hex> <next_head_hex> <operation_id_hex> <descriptor_bytes>` returns `[ADVANCED|REPLAY,next_head_hex]` only on journal-confirmed durability; expected/next are canonical SHRINK SHA-384 head bodies (not digest strings), and descriptor bytes contain 1–64 ordered 81-byte entries. `WALCKPT ADMIN ENROLL <genesis_head_hex>` and `WALCKPT ADMIN FENCE <scope> <machine> <wal_id_hex> <higher_epoch_decimal>` are explicit privileged mutations; no read or advance self-enrolls. Denials and journal errors disclose no protected head. See `docs/WAL_CHECKPOINT_JOURNAL_MIGRATION.md` for required client rebuild and export pairing; no daemon deployment or production SHRINK routing is included.
 
 ### 10.3 RESP cluster mutation authorization and FTS scopes
 

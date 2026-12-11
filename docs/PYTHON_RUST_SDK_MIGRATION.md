@@ -13,9 +13,10 @@ that any gate has passed.
   `Client::execute` returns the affected-row count. Prepared `Statement::params`
   and `columns` expose metadata. `Client::cursor() -> PgCursor<'_>` adds buffered
   query results, `execute_dml`, `executemany`, fetch methods, rowcount and column
-  descriptions on the same authenticated connection. Cursor descriptions require
-  at least one returned row; this is not streaming, synchronous Python DB-API,
-  COPY, row-factory or autocommit parity. Keep driving the connection future.
+  descriptions on the same authenticated connection. Prepared-statement column
+  descriptions remain available when a successful SELECT returns zero rows; denied
+  queries clear them. This is not streaming, synchronous Python DB-API, COPY,
+  row-factory or autocommit parity. Keep driving the connection future.
   `Config::connect` now requires a real `MakeTlsConnect<Socket>` connector;
   arbitrary marker arguments no longer compile. TLS is required by default,
   certificate/hostname verification belongs to the connector, and TLS errors
@@ -111,6 +112,53 @@ pinned post-switch checks. Do not require three connected owners while the other
 are off or start them to satisfy that check. The
 [owner-only runbook](manual/usage/owner-only-rolling-upgrade.md) preserves the deferred
 multi-host procedure; the [Rust README](../sdks/rust/README.md) retains API details.
+
+## Operator browser (rust/qihse-rs)
+
+The operator browser is ported in parallel under `rust/qihse-rs` (feature
+`python-port`, binary `qihse-browser`). Python stays active and both bridges
+read the same credential file. Required gates, as commands to run:
+`make test-rust-browser-unit` (hermetic) and `make test-rust-browser`
+(invariant 3: `tests/qihse_browser_fixture.c` execs the Rust runner through
+`QIHSE_BROWSER_TEST_RUNNER`). Deliberate differences from the Python bridge are
+listed in `rust/qihse-rs/README.md`. Stored data needs no migration or reindex.
+
+### D9 operations/display clients (opt-in, not parity)
+
+D9 does not deploy, start a listener, cut over or retire a backend. Preserve the
+Python browser, unversioned Rust routes and .NET Studio backend, including the
+legacy `dashboard/dist` and tracked `portal/src/Qihse.Studio.Server/wwwroot`
+static bundles. Both direct .NET defaults are `http://127.0.0.1:5100`;
+`ASPNETCORE_URLS` still explicitly overrides the Program.cs default. Loopback
+and LAN filtering are not authentication.
+
+Build v1 Dashboard into `dashboard/dist-v1`, then v1 Studio into
+`dashboard/dist-v1/studio` (base `/studio/`, cleanup disabled), never over the
+legacy roots. Rebuilding migrated sources does not reproduce the legacy client;
+use the pinned legacy source and separate
+`artifacts/qihse-api-redo/legacy-dashboard-build` output in the
+[D9 migration recipe](OPERATIONS_DISPLAY_API_MIGRATION.md).
+
+For later local validation, from the checkout root use:
+
+```sh
+rust/qihse-rs/target/debug/qihse-browser --api-v1 --bind 127.0.0.1 --port 8090 --node HOST:PORT --credentials browser-credentials.json --dashboard-dist dashboard/dist-v1
+```
+
+Build instructions and prerequisites are in that recipe: an explicit seed engine
+and pre-enrolled WebAuthn credentials are required. Open `http://localhost:8090`
+for RP ID `localhost`; Dashboard `/`, Studio `/studio/` and `/api/v1` must share
+this Rust origin, not a Vite proxy or .NET API proxy. This is a launch recipe,
+not authorization to run it or evidence that static-route gates have passed.
+
+Unavailable capabilities return typed non-success `{error_class,message}`
+replies (`501 UNSUPPORTED` for authenticated unsupported routes), not empty
+success or fabricated telemetry. Key enumeration/detail/census, unproven
+overview/topology reads, global log, thermal, vector search, slot moves and
+SignalR/SSE/WebSocket streaming have no v1 parity. Use the
+[operations/display API contract](architecture/operations_display_api.md) for
+enabled routes and pending delivery gates. Stored data needs no migration or
+reindex. Do not run builds or tests concurrently with the active shared suite.
 
 ## Disposable three-node Docker validation
 
