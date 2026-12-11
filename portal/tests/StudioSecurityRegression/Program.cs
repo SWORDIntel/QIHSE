@@ -84,7 +84,11 @@ Check(anonymousStatic.Status == 200 && anonymousStatic.NextCalls == 1,
 
 int lanForwarded = 0;
 var config = new ConfigurationBuilder()
-    .AddInMemoryCollection(new Dictionary<string, string?> { ["Studio:LanOnly"] = "true" })
+    .AddInMemoryCollection(new Dictionary<string, string?> {
+        ["Studio:LanOnly"] = "true",
+        ["Studio:InventoryDirectory"] = Path.Combine(Path.GetTempPath(),
+            "qihse-studio-empty-" + Guid.NewGuid().ToString("N")),
+    })
     .Build();
 var lanOnly = new LanOnlyMiddleware(ctx =>
 {
@@ -124,9 +128,16 @@ using (var noAuthClient = new QihseRespClient("127.0.0.1", 7100))
 
 // Model/service cold-start telemetry must not synthesize values from hostnames
 // or from a merely configured (possibly offline) cluster endpoint.
-using (var mesh = new ClusterMeshService(
-    null!, NullLogger<ClusterMeshService>.Instance, config))
+// Supply a private, nonexistent inventory root and dummy credentials so this
+// fixture never reads the actual host's /etc/qihse/codex-export.env or fleet.
+var oldClusterPassword = Environment.GetEnvironmentVariable("QIHSE_CLUSTER_PASSWORD");
+var oldClusterHost = Environment.GetEnvironmentVariable("QIHSE_CLUSTER_HOST");
+try
 {
+    Environment.SetEnvironmentVariable("QIHSE_CLUSTER_PASSWORD", "test-fixture-only-not-a-real-credential");
+    Environment.SetEnvironmentVariable("QIHSE_CLUSTER_HOST", "127.0.0.1");
+    using var mesh = new ClusterMeshService(
+        null!, NullLogger<ClusterMeshService>.Instance, config);
     var snapshot = mesh.LatestFrame;
     Check(snapshot.Qps is null && snapshot.LatencyP50Us is null &&
           snapshot.LatencyP95Us is null && snapshot.LatencyP99Us is null &&
@@ -136,6 +147,11 @@ using (var mesh = new ClusterMeshService(
           snapshot.Nodes.All(n => n.MemoryBytes is null && n.Qps is null &&
                                   n.PingMs is null),
           "configured inventory never claims live QIHSE metrics");
+}
+finally
+{
+    Environment.SetEnvironmentVariable("QIHSE_CLUSTER_PASSWORD", oldClusterPassword);
+    Environment.SetEnvironmentVariable("QIHSE_CLUSTER_HOST", oldClusterHost);
 }
 
 Console.WriteLine($"Studio auth regression passed: {assertions} assertions");
