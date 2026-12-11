@@ -785,7 +785,7 @@ int qihse_sql_parse_sample(const char* sql, qihse_ch_sample_spec_t* out) {
         while (offset_end > offset_start &&
                isspace((unsigned char)offset_end[-1]))
             offset_end--;
-        if (offset_end == offset_start) {
+        if (offset_start >= offset_end) {
             free(out->sample_expr);
             out->sample_expr = NULL;
             return -1;
