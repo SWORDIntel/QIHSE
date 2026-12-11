@@ -768,7 +768,7 @@ int qihse_sql_parse_sample(const char* sql, qihse_ch_sample_spec_t* out) {
     const char* off_p = start;
     while ((off_p = strcasestr(off_p, "OFFSET")) != NULL) {
         if (off_p >= end) { off_p = NULL; break; }
-        if (off_p > start && isspace((unsigned char)off_p[-1]) &&
+        if ((off_p == start || isspace((unsigned char)off_p[-1])) &&
             (off_p + 6 == end || isspace((unsigned char)off_p[6])))
             break;
         off_p += 6;
