@@ -21,10 +21,10 @@
 >   not covered by any test.** `tests/test_phase_c.c` exercises the health/ping
 >   handlers, route registration and the dispatcher only.
 >
-> Defects reproduced by that test as `NOTE` lines rather than asserted:
-> `qihse_span_start()` does not inherit the parent's trace id (every span starts
-> a new trace); `qihse_sql_parse_sample()` drops
-> `SAMPLE ... OFFSET`.
+> Existing trace-parent inheritance remains documented as a test NOTE
+> (separately addressed by tracing PR #34). SAMPLE/OFFSET parsing is repaired
+> on this SQL bugfix branch and upgraded to hard assertions in
+> `tests/test_phase_c.c`; the full suite is still pending validation.
 
 ## Overview
 
@@ -228,9 +228,13 @@ MATCH, the six MergeTree engine names, materialized views (including
 IF NOT EXISTS), dictionaries, ARRAY JOIN, FINAL, PREWHERE, SAMPLE, SETTINGS and
 the ClickHouse function detector. Two limits:
 
-- `qihse_sql_parse_sample()` drops `SAMPLE ... OFFSET`: the keyword list it
-  clamps the expression to includes `OFFSET`, so the OFFSET branch is
-  unreachable and `offset_expr` is never set. Printed as a `NOTE` by the test.
+- `qihse_sql_parse_sample()` previously dropped `SAMPLE ... OFFSET`
+  because `OFFSET` was incorrectly included in the list of terminating
+  clauses. The fixed parser now preserves SAMPLE and OFFSET as separate
+  expressions and refuses empty values; the test asserts both valid and
+  malformed cases. The source change is not a full SQL grammar implementation,
+  and production acceptance still requires the normal `make test-phase-c`
+  and aggregate suite on the target build host.
 - The `MATCH` highlight flag is parsed with `atoi()`, so the literal `true`
   yields 0; pass a number.
 
