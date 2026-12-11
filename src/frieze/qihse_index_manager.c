@@ -268,7 +268,11 @@ bool qihse_index_insert(qihse_index_t* idx,
                         const void* const* col_values,
                         const size_t* col_lens,
                         size_t ncol) {
-    if (!idx || !col_values) return false;
+    if (!idx || ncol != idx->ncol || (ncol && (!col_values || !col_lens)))
+        return false;
+    for (size_t i = 0; i < ncol; i++) {
+        if (!col_values[i]) return false;
+    }
     (void)col_types;
 
     switch (idx->type) {
@@ -317,7 +321,11 @@ bool qihse_index_delete(qihse_index_t* idx,
                         const void* const* col_values,
                         const size_t* col_lens,
                         size_t ncol) {
-    if (!idx || !col_values) return false;
+    if (!idx || ncol != idx->ncol || (ncol && (!col_values || !col_lens)))
+        return false;
+    for (size_t i = 0; i < ncol; i++) {
+        if (!col_values[i]) return false;
+    }
 
     (void)col_types;
     switch (idx->type) {
@@ -356,6 +364,23 @@ bool qihse_index_delete(qihse_index_t* idx,
     }
 }
 
+/* The manager feeds one caller row to multiple index schemas. If any
+ * registration disagrees on arity or a column is NULL, refuse BEFORE touching
+ * the first index. Runtime insertion/allocation failures can still leave a
+ * prefix applied; this is a preflight guard, not a transaction manager. */
+static bool manager_row_preflight(const qihse_index_manager_t* mgr,
+                                  const void* const* col_values,
+                                  const size_t* col_lens, size_t ncol) {
+    if (ncol && (!col_values || !col_lens)) return false;
+    for (size_t i = 0; i < ncol; i++) {
+        if (!col_values[i]) return false;
+    }
+    for (const qihse_index_t* cur = mgr->head; cur; cur = cur->next) {
+        if (cur->ncol != ncol) return false;
+    }
+    return true;
+}
+
 bool qihse_index_manager_insert_row(qihse_index_manager_t* mgr,
                                     uint64_t row_id,
                                     const qihse_idx_col_type_t* col_types,
@@ -364,6 +389,10 @@ bool qihse_index_manager_insert_row(qihse_index_manager_t* mgr,
                                     size_t ncol) {
     if (!mgr) return false;
     pthread_rwlock_rdlock(&mgr->lock);
+    if (!manager_row_preflight(mgr, col_values, col_lens, ncol)) {
+        pthread_rwlock_unlock(&mgr->lock);
+        return false;
+    }
     bool ok = true;
     for (qihse_index_t* cur = mgr->head; cur; cur = cur->next) {
         if (!qihse_index_insert(cur, row_id, col_types, col_values, col_lens, ncol))
@@ -381,6 +410,10 @@ bool qihse_index_manager_delete_row(qihse_index_manager_t* mgr,
                                     size_t ncol) {
     if (!mgr) return false;
     pthread_rwlock_rdlock(&mgr->lock);
+    if (!manager_row_preflight(mgr, col_values, col_lens, ncol)) {
+        pthread_rwlock_unlock(&mgr->lock);
+        return false;
+    }
     bool ok = true;
     for (qihse_index_t* cur = mgr->head; cur; cur = cur->next) {
         if (!qihse_index_delete(cur, row_id, col_types, col_values, col_lens, ncol))
