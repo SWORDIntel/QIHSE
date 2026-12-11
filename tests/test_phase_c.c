@@ -177,6 +177,24 @@ static void test_metrics(void) {
 
 /* ── 3. Tracing ─────────────────────────────────────────────────────────── */
 
+typedef struct {
+    qihse_span_t* span;
+    int failed;
+} trace_race_args_t;
+
+static void* trace_tag_writer(void* arg) {
+    trace_race_args_t* ctx = (trace_race_args_t*)arg;
+    for (int i = 0; i < 256; i++) {
+        char value[48];
+        snprintf(value, sizeof(value), "concurrent-tag-%d", i);
+        if (qihse_span_set_tag(ctx->span, "race", value) != 0) {
+            ctx->failed = 1;
+            return NULL;
+        }
+    }
+    return NULL;
+}
+
 static void test_tracing(void) {
     qihse_tracer_t* tracer = qihse_tracer_create();
     assert(tracer);
@@ -226,6 +244,23 @@ static void test_tracing(void) {
     assert(strlen(json) > 20000u);
     assert(strstr(json + strlen(json) - 2u, "]}") != NULL);
     free(json);
+
+    /* Concurrent tag-array reallocations and JSON reads previously raced:
+     * export could read freed arrays while another thread appended a tag.
+     * Run on a disposable in-process fixture (the same thread-safe API).
+     * ASan/TSan should also cover this on the real host. */
+    trace_race_args_t race = { .span = root, .failed = 0 };
+    pthread_t tag_thread;
+    assert(pthread_create(&tag_thread, NULL, trace_tag_writer, &race) == 0);
+    for (int i = 0; i < 48; ++i) {
+        char* snapshot = qihse_tracer_export_json(tracer);
+        assert(snapshot);
+        assert(strstr(snapshot, "\"spans\"") != NULL);
+        free(snapshot);
+    }
+    assert(pthread_join(tag_thread, NULL) == 0);
+    assert(race.failed == 0);
+    assert(root->num_tags >= 259u);
 
     /* A disabled tracer records nothing new. */
     qihse_tracer_set_enabled(tracer, 0);
