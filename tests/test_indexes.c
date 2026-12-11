@@ -521,8 +521,26 @@ static void test_index_manager(void) {
     assert(qihse_index_insert(hidx, 55, htypes, hvals, hlens, 1));
     assert(qihse_hash_index_lookup(qihse_index_hash(hidx), &user_id,
                                    sizeof(user_id), &rid) && rid == 55);
-    /* The arity constraint above, asserted rather than assumed. */
-    assert(!qihse_index_manager_insert_row(mgr, 56, htypes, hvals, hlens, 1));
+    /* Mixed-arity manager calls must fail before mutating ANY index.
+     * Formerly the first (hash) index was modified before the B-tree
+     * rejected an incompatible 1-column row. */
+    int64_t wrong_key = 9000;
+    const void* wrong_vals[1] = {&wrong_key};
+    assert(!qihse_index_manager_insert_row(mgr, 56, htypes, wrong_vals, hlens, 1));
+    assert(!qihse_hash_index_lookup(qihse_index_hash(hidx), &wrong_key,
+                                    sizeof(wrong_key), &rid));
+    /* In the old path this could delete row 55 from HASH and then fail
+     * to delete it from the two-column B-tree. */
+    assert(!qihse_index_manager_delete_row(mgr, 55, htypes, hvals, hlens, 1));
+    assert(qihse_hash_index_lookup(qihse_index_hash(hidx), &user_id,
+                                   sizeof(user_id), &rid) && rid == 55);
+
+    /* The direct int64 hash fast path also requires the exact arity and
+     * non-NULL value/length arrays, not a speculative col_values[0]. */
+    assert(!qihse_index_insert(hidx, 600, htypes, hvals, hlens, 0));
+    assert(!qihse_index_insert(hidx, 600, htypes, hvals, NULL, 1));
+    assert(!qihse_index_delete(hidx, 55, htypes, hvals, NULL, 1));
+    assert(!qihse_index_insert(hidx, 600, htypes, NULL, hlens, 1));
 
     assert(qihse_index_manager_count(mgr) == 2);
     /* Deleting a row removes it from the index it was inserted into. */
