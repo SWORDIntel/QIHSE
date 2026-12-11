@@ -99,6 +99,11 @@ qihse_index_t* qihse_index_manager_add_wrapped(qihse_index_manager_t* mgr,
 
 /* ---- Index lookup ---- */
 
+/* Returns a BORROWED pointer. Another thread calling drop/destroy may
+ * invalidate it immediately after this call releases the registry lock.
+ * Callers must coordinate index-handle lifetime externally until a future
+ * refcounted-handle API is introduced; this API is not a safe concurrent
+ * acquire+use operation. */
 qihse_index_t* qihse_index_manager_find(const qihse_index_manager_t* mgr,
                                         const char* name);
 bool qihse_index_manager_drop(qihse_index_manager_t* mgr, const char* name);
