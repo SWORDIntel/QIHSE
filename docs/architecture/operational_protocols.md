@@ -21,10 +21,12 @@
 >   not covered by any test.** `tests/test_phase_c.c` exercises the health/ping
 >   handlers, route registration and the dispatcher only.
 >
-> Defects reproduced by that test as `NOTE` lines rather than asserted:
-> `qihse_span_start()` does not inherit the parent's trace id (every span starts
-> a new trace); `qihse_sql_parse_sample()` drops
-> `SAMPLE ... OFFSET`.
+> Remaining SQL defect reported by the test: `qihse_sql_parse_sample()`
+> drops `SAMPLE ... OFFSET`. The tracing parent-ID defect and unsafe JSON
+> exporter have a source fix on the separate tracing bugfix branch; the tracing
+> tests now assert inheritance and long escaped exports, with a standalone
+> ASan/UBSan smoke passing. Full `make test-phase-c` still requires the normal
+> project build host; do not count this source change as deployed.
 
 ## Overview
 
@@ -191,11 +193,19 @@ char* prom_text = qihse_metrics_export(reg);  // Prometheus text format
 
 ## OpenTelemetry Tracing (`src/spinnaker/qihse_tracing.c`)
 
-**Status: partial.** Span lifecycle, tags, parent linkage, JSON export and the
-enable/disable switch are covered by `tests/test_phase_c.c`, but
-`qihse_span_start()` mints a fresh `trace_id` for every span instead of
-inheriting the parent's, so spans of one logical trace are exported as separate
-traces. The test prints this as a `NOTE` rather than asserting it.
+**Status: partial (source repair, full-suite evidence outstanding).**
+`qihse_span_start()` now inherits the trace ID of a known in-process parent
+and refuses an unknown parent rather than inventing an unrelated trace.
+The previously unsafe JSON encoder grows with checked bounds before writing,
+escapes control/quote/backslash characters and limits output to 16 MiB.
+The span registry and tag growth paths now handle allocation failure without
+replacing valid pointers with NULL. Span IDs use OpenSSL CSPRNG entropy rather
+than process-global `rand()`. A disabled tracer returns NULL for new spans.
+`tests/test_phase_c.c` asserts inheritance, malformed/orphan refusal, escaped
+large payload export and disabled behaviour. An isolated exact-source
+ASan/UBSan probe passed, but normal `make test-phase-c` and full aggregate
+have **not** run. The exporter is custom JSON and should not be claimed as a
+full OTLP wire protocol implementation without explicit compatibility tests.
 
 ```c
 qihse_tracer_t* tracer = qihse_tracer_create();
