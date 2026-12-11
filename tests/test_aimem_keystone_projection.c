@@ -2,24 +2,17 @@
 #include "qihse_ai_memory.h"
 #include "qihse_aimem_onnx_embedder.h"
 #include "qihse_auth.h"
-#include "qihse_audit.h"
+#include "aimem_fixture_cleanup.h"
 #include "qihse_kv_store.h"
 #include "qihse_resp_wire.h"
 #include <assert.h>
 #include <errno.h>
-#include <ftw.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <sys/stat.h>
 #include <time.h>
 #include <unistd.h>
-
-static int remove_fixture(const char* path, const struct stat* st,
-        int flag, struct FTW* walk) {
-    (void)st; (void)walk;
-    return flag == FTW_D || flag == FTW_DP ? rmdir(path) : unlink(path);
-}
 
 static uint64_t monotonic_us(void) {
     struct timespec ts;
@@ -71,8 +64,8 @@ static bool count_aimem_key(const char* key, void* opaque) {
 }
 
 int main(void) {
-    char dir[] = "./aimem_keystone_test_XXXXXX";
-    assert(mkdtemp(dir) && chmod(dir, 0700) == 0);
+    char dir[] = QIHSE_TEST_FIXTURE("aimem_keystone_test_");
+    assert(qihse_test_fixture_create(dir) && chmod(dir, 0700) == 0);
     assert(setenv("QIHSE_DATA_DIR", dir, 1) == 0);
     assert(qihse_auth_init());
     assert(qihse_auth_bootstrap_operator("KeystoneProjection123!"));
@@ -112,16 +105,14 @@ int main(void) {
             fprintf(stderr, "AIMEM prerequisite missing: scripts/aimem_test_model.py could not generate %s\n",
                 generated_model);
             qihse_resp_server_destroy(server); qihse_kv_store_destroy(kv);
-            qihse_audit_shutdown();
-            assert(nftw(dir, remove_fixture, 16, FTW_DEPTH | FTW_PHYS) == 0);
+            aimem_fixture_cleanup(dir);
             return 77;
         }
         model = generated_model;
     }
     if (!lib || !*lib) {
         qihse_resp_server_destroy(server); qihse_kv_store_destroy(kv);
-        qihse_audit_shutdown();
-        assert(nftw(dir, remove_fixture, 16, FTW_DEPTH | FTW_PHYS) == 0);
+        aimem_fixture_cleanup(dir);
         puts("SKIP: configure QIHSE_AIMEM_KEYSTONE_TEST_LIBRARY");
         return 77;
     }
@@ -238,8 +229,7 @@ int main(void) {
     assert(errno == ESTALE);
     qihse_ai_memory_projection_shutdown(server);
     qihse_resp_server_destroy(server); qihse_kv_store_destroy(kv);
-    qihse_audit_shutdown();
-    assert(nftw(dir, remove_fixture, 16, FTW_DEPTH | FTW_PHYS) == 0);
+    aimem_fixture_cleanup(dir);
     puts("PASS: ranking, negative auth, grant revocation, restore, tombstone, model mismatch");
     return 0;
 }

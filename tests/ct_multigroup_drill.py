@@ -218,7 +218,9 @@ def main():
             cluster.reserve_endpoint(name)
         topology = {name: topology_id_for(*cluster.endpoints[name]) for name in NODES}
         mesh_members = {name: str(uuid.uuid4()) for name in NODES}
-        mesh_ports = {name: _free_udp_port() for name in NODES}
+        mesh_ports = {}
+        for name in NODES:
+            mesh_ports[name] = _free_udp_port((*cluster.bus_ports.values(), *mesh_ports.values()))
         group_ids = {name: secrets.token_hex(32) for name in OWNER}
         generations = {name: new_generation() for name in OWNER}
         planned_first, planned_last = 5692, 8191

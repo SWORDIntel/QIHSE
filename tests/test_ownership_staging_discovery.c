@@ -4,7 +4,7 @@
 #include "qihse_cluster_ownership.h"
 #include "qihse_cluster_range_authority.h"
 #include "qihse_crc16.h"
-#include "qihse_audit.h"
+#include "aimem_fixture_cleanup.h"
 #include <assert.h>
 #include <errno.h>
 #include <fcntl.h>
@@ -238,8 +238,9 @@ int main(int argc, char** argv) {
     bool historical = argc == 2 && !strcmp(argv[1], "--historical-rebind");
     assert(argc == 1 || legacy || historical);
     umask(0077); alarm(120);
-    char dir[] = "./ownership_staging_discovery_XXXXXX"; assert(mkdtemp(dir));
-    fprintf(stderr, "staging discovery fixture: %s (preserved)\n", dir);
+    char dir[] = QIHSE_TEST_FIXTURE("ownership_staging_discovery_");
+    assert(qihse_test_fixture_create(dir));
+    fprintf(stderr, "staging discovery fixture: %s (preserved on failure)\n", dir);
     assert(setenv("QIHSE_DATA_DIR", dir, 1) == 0 && setenv("QIHSE_LOG_DIR", dir, 1) == 0 &&
         setenv("QIHSE_FIPS_MODE", "disabled", 1) == 0);
     assert(qihse_auth_init() && qihse_auth_bootstrap_operator("StagingDiscoveryOp1!"));
@@ -268,7 +269,8 @@ int main(int argc, char** argv) {
     if (historical) {
         historical_rebind(store, topology, op, peer, low);
         qihse_kv_store_destroy(store); qihse_cluster_topology_destroy(topology);
-        qihse_audit_shutdown(); return 0;
+        aimem_fixture_cleanup(dir);
+        return 0;
     }
     char* high_key = key_for(9000u);
     assert(high_key && qihse_kv_set_user(store, high_key, "unrelated classified", 4u, 1u, op));
@@ -452,5 +454,6 @@ int main(int argc, char** argv) {
             assert(waited == child && WIFEXITED(status) && WEXITSTATUS(status) == 0);
         }
     }
+    qihse_test_fixture_remove(dir);
     return 0;
 }

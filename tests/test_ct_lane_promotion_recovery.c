@@ -5,6 +5,7 @@
 #ifdef NDEBUG
 #undef NDEBUG
 #endif
+#include "aimem_fixture_cleanup.h"
 #include "qihse_auth.h"
 #include "qihse_cluster_failover.h"
 #include "qihse_cluster_ownership.h"
@@ -336,8 +337,8 @@ static void setup_committed(const char* directory, qihse_cluster_topology_t* top
 }
 
 int main(void) {
-    char root[] = "./ct_lane_promotion_recovery_XXXXXX";
-    assert(mkdtemp(root));
+    char root[] = QIHSE_TEST_FIXTURE("ct_lane_promotion_recovery_");
+    assert(qihse_test_fixture_create(root));
     assert(setenv("QIHSE_DATA_DIR", root, 1) == 0);
     assert(setenv("QIHSE_FIPS_MODE", "disabled", 1) == 0);
     assert(qihse_auth_init());
@@ -404,5 +405,6 @@ int main(void) {
     assert_journal(4u, 1u);
     puts("PASS CT lane promotion recovery: real journal retries, committed FINAL recovery, stale-health independence and low-principal denial");
     qihse_cluster_topology_destroy(topology);
+    aimem_fixture_cleanup(root);
     return 0;
 }

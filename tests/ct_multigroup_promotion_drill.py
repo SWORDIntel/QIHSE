@@ -107,7 +107,7 @@ class ConsensusGate:
             worker.join(timeout=2)
 
 
-def wait_ownership(admins, owner_id, slots, timeout=90):
+def wait_ownership(cluster, admins, owner_id, slots, receiver, lane, source, timeout=90):
     deadline = time.monotonic() + timeout
     last = {}
     while time.monotonic() < deadline:
@@ -121,8 +121,27 @@ def wait_ownership(admins, owner_id, slots, timeout=90):
     counts = {name: {owner: sum(value == owner for value in mapping.values())
                     for owner in set(mapping.values())} if mapping else mapping
               for name, mapping in last.items()}
-    status = {name: command(session, "QIHSE.CONSENSUS.STATUS") for name, session in admins.items()}
-    raise AssertionError(f"ownership did not converge to {owner_id}: {counts!r}; consensus={status!r}")
+    for name, session in admins.items():
+        try:
+            nodes = command(session, "CLUSTER", "NODES")
+            if isinstance(nodes, bytes):
+                nodes = [line.split()[:8] for line in nodes.decode(errors="replace").splitlines()]
+            print(f"CT ownership timeout {name}: nodes={nodes!r}", file=sys.stderr)
+            status = command(session, "QIHSE.CONSENSUS.STATUS")
+            print(f"CT ownership timeout {name}: consensus={status!r}", file=sys.stderr)
+            bus = command(session, "INTROSPECTION", "BUS")
+            print(f"CT ownership timeout {name}: bus={bus!r}", file=sys.stderr)
+        except Exception as exc:
+            print(f"CT ownership timeout {name}: diagnostic failed: {exc!r}", file=sys.stderr)
+    try:
+        peer = cluster.replication_peer_client(identity_name=source,
+            node_id=NODE_IDS[source], target_name=receiver)
+        status = group_receiver_status(peer, lane)
+        print(f"CT ownership timeout {receiver}: receiver={status!r}", file=sys.stderr)
+    except Exception as exc:
+        print(f"CT ownership timeout {receiver}: receiver diagnostic failed: {exc!r}",
+              file=sys.stderr)
+    raise AssertionError(f"ownership did not converge to {owner_id}: {counts!r}")
 
 
 def wait_lane(cluster, owner, successor, lane, timeout=60):
@@ -270,7 +289,8 @@ def main():
             raise AssertionError("all three physical nodes must initially own a group")
 
         stop(cluster, admins, "lead")
-        wait_ownership(admins, topology["successor"], (0, 8192))
+        wait_ownership(cluster, admins, topology["successor"], (0, 8192),
+                       "successor", lanes["lane-l"], "lead")
         first_status = wait_lane(cluster, "successor", "joiner", lanes["lane-l"])
         if first_status["generation"] == generations["lane-l"]:
             raise AssertionError("first promotion retained the failed generation")
@@ -307,7 +327,11 @@ def main():
                 break
             time.sleep(0.2)
         if not seen_healthy:
-            raise AssertionError("returned A did not become a healthy QKP/bus successor candidate")
+            status = {name: (command(session, "CLUSTER", "NODES"),
+                command(session, "QIHSE.CONSENSUS.STATUS"),
+                command(session, "INTROSPECTION", "BUS"))
+                for name, session in admins.items()}
+            raise AssertionError(f"returned A did not become a healthy QKP/bus successor candidate: {status!r}")
         time.sleep(3)
         isolated = owner_map(admins["joiner"])
         if isolated is None or any(isolated.get(slot) != topology["successor"]
@@ -344,7 +368,8 @@ def main():
             print(f"PASS protected promotion baseline denied by {label}", flush=True)
             stop(cluster, admins, "lead")
             admins["lead"] = start("lead", clearance=5, sci=0) if label == "clearance" else start("lead")
-        wait_ownership(admins, topology["joiner"], (0, 8192))
+        wait_ownership(cluster, admins, topology["joiner"], (0, 8192),
+                       "joiner", lanes["lane-l"], "successor")
         second_status = wait_lane(cluster, "joiner", "lead", lanes["lane-l"])
         if second_status["generation"] in (generations["lane-l"], first_status["generation"]):
             raise AssertionError("second promotion did not advance its independent generation")

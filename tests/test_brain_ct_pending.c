@@ -1,6 +1,7 @@
 /* Durable retry and policy tests. Real pinned-QKP transfer belongs to the
  * daemon integration drill; these tests inject only its typed result. */
 #include "../src/spinnaker/qihse_cluster_brain.c"
+#include "aimem_fixture_cleanup.h"
 #include <assert.h>
 
 static unsigned calls;
@@ -59,7 +60,7 @@ static void dispose(brain_t* b) {
     qihse_cluster_topology_destroy(b->topology);
 }
 static void test_populated_policy(qihse_user_t* op) {
-    char dir[] = "./brain-ct-policy-XXXXXX"; assert(mkdtemp(dir));
+    char dir[] = QIHSE_TEST_FIXTURE("brain-ct-policy-"); assert(qihse_test_fixture_create(dir));
     brain_t* b = calloc(1, sizeof(*b)); assert(b); init(b, dir, op);
     b->act = true; b->rebalance_min_slots = 0; /* --brain-act uses no hidden slot threshold */
     b->journal = qihse_event_stream_create(dir); assert(b->journal);
@@ -133,10 +134,11 @@ static void test_populated_policy(qihse_user_t* op) {
     assert(saw_outcome && saw_policy);
     qihse_event_stream_destroy(b->journal); pthread_mutex_destroy(&b->journal_lock);
     dispose(b); free(b);
+    qihse_test_fixture_remove(dir);
 }
 int main(void) {
-    char dir[] = "./brain-ct-pending-XXXXXX";
-    assert(mkdtemp(dir));
+    char dir[] = QIHSE_TEST_FIXTURE("brain-ct-pending-");
+    assert(qihse_test_fixture_create(dir));
     setenv("QIHSE_AUTH_STATE_DIR", dir, 1);
     setenv("QIHSE_DATA_DIR", dir, 1);
     setenv("QIHSE_AUDIT_DIR", dir, 1);
@@ -218,6 +220,7 @@ int main(void) {
     snprintf(path, sizeof(path), "%s/ct2-pending.lock", dir); assert(!unlink(path));
     test_populated_policy(op);
     free(b); free(recovered);
+    aimem_fixture_cleanup(dir);
     puts("PASS durable CT2 retry identity, auth refusal, proven-abort subdivision, generation binding and symlink refusal");
     return 0;
 }

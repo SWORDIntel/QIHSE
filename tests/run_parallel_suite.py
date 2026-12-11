@@ -38,6 +38,7 @@ SAFE = frozenset({
     "test-aimem-scope-index", "test-aimem-qh08", "test-aimem-qh08-resp",
     "test-fabric-jobs", "test-persist",
     "test-auth-durable", "test-auth-archive", "test-auth-maintenance",
+    "test-rust-browser-unit",
 })
 
 

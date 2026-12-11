@@ -86,7 +86,7 @@ class PublicAPIInstall(unittest.TestCase):
                         "qihse_sql_fts.h", "qihse_sql_row_index.h",
                         "qihse_uwp_sql_txn_schema.h", "qihse_pg_wire.h",
                         "qihse_cluster_slot.h", "qihse_cluster_maintenance.h", "qihse_crc16.h",
-                        "qihse_kv_store.h", "qihse_resp_engine.h",
+                        "qihse_kv_store.h", "qihse_wal_checkpoint_journal.h", "qihse_resp_engine.h",
                         "qihse_resp_wire.h", "qihse_qkp.h", "qihse_ct_group_config.h"}
             installed = {header.name for header in (headers / "qihse").glob("*.h")}
             self.assertTrue(required <= installed, f"Missing headers: {required - installed}")

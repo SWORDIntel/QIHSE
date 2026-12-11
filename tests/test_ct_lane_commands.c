@@ -3,6 +3,7 @@
 #ifndef _GNU_SOURCE
 #define _GNU_SOURCE
 #endif
+#include "aimem_fixture_cleanup.h"
 #include "qihse_auth.h"
 #include "qihse_ct_group_config.h"
 #include "qihse_kv_store.h"
@@ -152,8 +153,8 @@ static void assert_value(qihse_kv_store_t *store, qihse_user_t *user,
 
 int main(void) {
     umask(0077);
-    char data_dir[] = "./qihse-ct-lane-commands-XXXXXX";
-    assert(mkdtemp(data_dir));
+    char data_dir[] = QIHSE_TEST_FIXTURE("qihse-ct-lane-commands-");
+    assert(qihse_test_fixture_create(data_dir));
     assert(setenv("QIHSE_DATA_DIR", data_dir, 1) == 0);
     assert(setenv("QIHSE_FIPS_MODE", "disabled", 1) == 0);
     assert(qihse_auth_init());
@@ -287,6 +288,7 @@ int main(void) {
     free(a); free(b); free(a2); free(expire_key);
     qihse_auth_release_principal_scoped(peer);
     qihse_auth_release_principal_scoped(op);
+    aimem_fixture_cleanup(data_dir);
     puts("CT lane RESP command regression passed");
     return 0;
 }

@@ -123,7 +123,7 @@ int main(void) {
     assert(r && r->kind == QIHSE_CTRL_ARRAY && r->count == 5);
     assert(strcmp(qihse_ctrl_reply_text(&r->items[0]), "vm-1") == 0);
     qihse_ctrl_reply_free(r);
-    r = qihse_ctrl_lease_renew(c, lease_id, 120000u);
+    r = qihse_ctrl_lease_renew(c, lease_id, 120000u, 1u);
     assert(qihse_ctrl_reply_ok(r));
     qihse_ctrl_reply_free(r);
     r = qihse_ctrl_lease_release(c, lease_id);

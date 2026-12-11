@@ -405,8 +405,8 @@ int main(void) {
     assert(ct_group_map_retry_due(7u, 7u, false, true, &retry_ticks));
     assert(ct_group_map_retry_due(8u, 7u, false, false, &retry_ticks) && !retry_ticks);
     puts("PASS routing retry: bounded pending/staging retry without another common commit");
-    char root[] = "./ct_group_failover_tick_XXXXXX";
-    assert(mkdtemp(root));
+    char root[] = QIHSE_TEST_FIXTURE("ct_group_failover_tick_");
+    assert(qihse_test_fixture_create(root));
     assert(setenv("QIHSE_DATA_DIR", root, 1) == 0);
     assert(setenv("QIHSE_FIPS_MODE", "disabled", 1) == 0);
     assert(qihse_auth_init());
@@ -446,6 +446,7 @@ int main(void) {
     test_cache_live_inputs(root);
     test_negatives(root);
     qihse_cluster_topology_destroy(tick_fixture.topology);
+    aimem_fixture_cleanup(root);
     puts("PASS CT group failover tick deterministic regressions");
-    return 0; /* Preserve synthetic trees, especially on assertion failure. */
+    return 0;
 }

@@ -2,7 +2,7 @@
  * slot-ownership journal (COPY → PERSIST → SWITCH → GC). */
 
 #include <assert.h>
-#include <dirent.h>
+#include "aimem_fixture_cleanup.h"
 #include <errno.h>
 #include <fcntl.h>
 #include <pthread.h>
@@ -31,18 +31,6 @@ int __wrap_fsync(int fd) {
     return rc;
 }
 #endif
-
-static void remove_fixture(const char* path) {
-    DIR* dir = opendir(path);
-    assert(dir);
-    struct dirent* entry;
-    while ((entry = readdir(dir))) {
-        if (!strcmp(entry->d_name, ".") || !strcmp(entry->d_name, "..")) continue;
-        assert(unlinkat(dirfd(dir), entry->d_name, 0) == 0);
-    }
-    assert(closedir(dir) == 0);
-    assert(rmdir(path) == 0);
-}
 
 typedef struct {
     int count;
@@ -520,8 +508,8 @@ static size_t sign_ct1_certificate(uint8_t* out, size_t cap,
 static void test_signed_ct1_missing_predecessor_chain(qihse_kv_store_t* store,
     qihse_user_t* op, qihse_user_t* guest) {
     (void)store;
-    char chain_data_dir[] = "./tests/.qihse_ct1_chain_store_XXXXXX";
-    assert(mkdtemp(chain_data_dir));
+    char chain_data_dir[] = QIHSE_TEST_FIXTURE("qihse_ct1_chain_store_");
+    assert(qihse_test_fixture_create(chain_data_dir));
     const char* old_data_dir = getenv("QIHSE_DATA_DIR");
     char* saved_data_dir = old_data_dir ? strdup(old_data_dir) : NULL;
     assert(!old_data_dir || saved_data_dir);
@@ -773,7 +761,7 @@ static void test_signed_ct1_missing_predecessor_chain(qihse_kv_store_t* store,
         qihse_kv_store_data_directory(chain_store)) > 0);
     assert(unlink(chain_journal) == 0);
     qihse_kv_store_destroy(chain_store);
-    remove_fixture(chain_data_dir);
+    qihse_test_fixture_remove(chain_data_dir);
     puts("[PASS] signed CT1 A->B->C chain repairs a missed predecessor, replays only slot ownership, and rejects reordered/conflicting certificates");
 }
 
@@ -833,9 +821,8 @@ static bool range_authority_test_finalize(void* opaque, qihse_user_t* principal,
     return range_authority_test_check(opaque, principal, txn, err, err_cap);
 }
 
-static void test_range_authority_reserve_precedes_intent(qihse_user_t* op) {
-    char data_dir_buf[] = "./tests/.qihse_range_authority_XXXXXX";
-    assert(mkdtemp(data_dir_buf));
+static void test_range_authority_reserve_precedes_intent(qihse_user_t* op, char* data_dir_buf) {
+    assert(qihse_test_fixture_create(data_dir_buf));
     const char* old_env = getenv("QIHSE_DATA_DIR");
     char* old_data_dir = old_env ? strdup(old_env) : NULL;
     assert(!old_env || old_data_dir);
@@ -912,8 +899,8 @@ static void test_range_authority_reserve_precedes_intent(qihse_user_t* op) {
 }
 
 int main(void) {
-    char dir[] = "./tests/.qihse_journal_XXXXXX";
-    assert(mkdtemp(dir));
+    char dir[] = QIHSE_TEST_FIXTURE("qihse_journal_");
+    assert(qihse_test_fixture_create(dir));
 
     /* append 3 entries */
     assert(qihse_cluster_ownership_journal_append(dir, 100, 199, "node-a", 5) == 0);
@@ -949,8 +936,8 @@ int main(void) {
     printf("[PASS] corrupt tail record skipped, earlier entries preserved\n");
 
     /* no journal → 0 (not an error) */
-    char dir2[] = "./tests/.qihse_journal_empty_XXXXXX";
-    assert(mkdtemp(dir2));
+    char dir2[] = QIHSE_TEST_FIXTURE("qihse_journal_empty_");
+    assert(qihse_test_fixture_create(dir2));
     memset(&r, 0, sizeof(r));
     n = qihse_cluster_ownership_journal_replay(dir2, on_entry, &r);
     assert(n == 0);
@@ -958,8 +945,8 @@ int main(void) {
 
     /* V2 transfer phases are ordered, durable and distinct from v1 ownership
      * entries. PREPARED/COMMITTED remain unresolved until FINALIZED or ABORTED. */
-    char dir3[] = "./tests/.qihse_journal_v2_XXXXXX";
-    assert(mkdtemp(dir3));
+    char dir3[] = QIHSE_TEST_FIXTURE("qihse_journal_v2_");
+    assert(qihse_test_fixture_create(dir3));
     assert(qihse_cluster_ownership_journal_append(dir3, 1, 9, "legacy", 2) == 0);
     qihse_cluster_ownership_txn_t prepared = txn(QIHSE_OWNERSHIP_PREPARED);
     assert(qihse_cluster_ownership_journal_append_txn(dir3, &prepared) == 0);
@@ -1001,8 +988,8 @@ int main(void) {
     qihse_cluster_ownership_txn_t ct1_finalized = ct1_commit;
     ct1_finalized.phase = QIHSE_OWNERSHIP_FINALIZED;
     assert(qihse_cluster_ownership_journal_append_txn(dir3, &ct1_finalized) == 0);
-    char dir_cross_domain[] = "./tests/.qihse_journal_cross_domain_XXXXXX";
-    assert(mkdtemp(dir_cross_domain));
+    char dir_cross_domain[] = QIHSE_TEST_FIXTURE("qihse_journal_cross_domain_");
+    assert(qihse_test_fixture_create(dir_cross_domain));
     qihse_cluster_ownership_txn_t cross_domain_prepare = txn(QIHSE_OWNERSHIP_PREPARED);
     strcpy(cross_domain_prepare.transfer_id, "ct2-cross-domain-cursors");
     cross_domain_prepare.source_lsn = 1000;
@@ -1019,8 +1006,8 @@ int main(void) {
 
     /* Promotion INTENT predates its quorum-assigned epoch. Bind it once,
      * while preserving every known field and rejecting later epoch changes. */
-    char dir_promotion_intent[] = "./tests/.qihse_journal_promotion_intent_XXXXXX";
-    assert(mkdtemp(dir_promotion_intent));
+    char dir_promotion_intent[] = QIHSE_TEST_FIXTURE("qihse_journal_promotion_intent_");
+    assert(qihse_test_fixture_create(dir_promotion_intent));
     qihse_cluster_ownership_txn_t promotion_intent = txn(QIHSE_OWNERSHIP_INTENT);
     strcpy(promotion_intent.transfer_id, "ct1-unassigned-epoch");
     memset(promotion_intent.lane_id, 'a', 64u); promotion_intent.lane_id[64] = 0;
@@ -1050,8 +1037,8 @@ int main(void) {
     /* A durable INTENT must survive the crash window before the backing CT
      * fence is installed. A matching PREPARED frame may then bind the exact
      * observed cut and continue through the normal terminal transition. */
-    char dir_intent[] = "./tests/.qihse_journal_intent_XXXXXX";
-    assert(mkdtemp(dir_intent));
+    char dir_intent[] = QIHSE_TEST_FIXTURE("qihse_journal_intent_");
+    assert(qihse_test_fixture_create(dir_intent));
     qihse_cluster_ownership_txn_t intent = txn(QIHSE_OWNERSHIP_INTENT);
     strcpy(intent.transfer_id, "ct2-intent-crash-window");
     intent.source_lsn = 0;
@@ -1098,8 +1085,8 @@ int main(void) {
      * journal. The append result must say a write may have occurred; errno is
      * not a safe proxy for side effects. A duplicate-ID preflight rejection
      * must leave that result false. */
-    char dir_write_outcome[] = "./tests/.qihse_journal_write_outcome_XXXXXX";
-    assert(mkdtemp(dir_write_outcome));
+    char dir_write_outcome[] = QIHSE_TEST_FIXTURE("qihse_journal_write_outcome_");
+    assert(qihse_test_fixture_create(dir_write_outcome));
     qihse_cluster_ownership_txn_t uncertain_intent = txn(QIHSE_OWNERSHIP_INTENT);
     strcpy(uncertain_intent.transfer_id, "ct2-fsync-einval-after-write");
     uncertain_intent.source_lsn = 0;
@@ -1118,14 +1105,14 @@ int main(void) {
     assert(qihse_cluster_ownership_journal_append_txn_ex(dir_write_outcome,
         &uncertain_intent, &write_may_have_occurred) == -1 && errno == EEXIST);
     assert(!write_may_have_occurred);
-    remove_fixture(dir_write_outcome);
+    qihse_test_fixture_remove(dir_write_outcome);
     puts("[PASS] journal append reports uncertain writes independently of errno");
 #endif
 
     /* A peer's proof-bearing CT1 promotion is journaled as ADOPTED before
      * routing changes. Replay must preserve that terminal peer-side record. */
-    char dir_adopted[] = "./tests/.qihse_journal_adopted_XXXXXX";
-    assert(mkdtemp(dir_adopted));
+    char dir_adopted[] = QIHSE_TEST_FIXTURE("qihse_journal_adopted_");
+    assert(qihse_test_fixture_create(dir_adopted));
     qihse_cluster_ownership_txn_t adopted = txn(QIHSE_OWNERSHIP_ADOPTED);
     strcpy(adopted.transfer_id, "ct1-signed-adoption");
     strcpy(adopted.next_generation, "generation-4");
@@ -1167,8 +1154,8 @@ int main(void) {
     /* Two processes/threads may race to finalize one PREPARED transfer. The
      * stable sidecar lock must serialize replay/validate/append/fsync so only
      * one terminal phase becomes durable. */
-    char dir_race[] = "./tests/.qihse_journal_race_XXXXXX";
-    assert(mkdtemp(dir_race));
+    char dir_race[] = QIHSE_TEST_FIXTURE("qihse_journal_race_");
+    assert(qihse_test_fixture_create(dir_race));
     qihse_cluster_ownership_txn_t race_prepare = txn(QIHSE_OWNERSHIP_PREPARED);
     strcpy(race_prepare.transfer_id, "ct2-terminal-race");
     assert(qihse_cluster_ownership_journal_append_txn(dir_race, &race_prepare) == 0);
@@ -1193,8 +1180,8 @@ int main(void) {
            (commit_race.result == 0 && n == 3 && tr.last == QIHSE_OWNERSHIP_FINALIZED));
     printf("[PASS] concurrent COMMIT/ABORT permits exactly one durable terminal phase\n");
 
-    char dir_multi[] = "./tests/.qihse_journal_multi_XXXXXX";
-    assert(mkdtemp(dir_multi));
+    char dir_multi[] = QIHSE_TEST_FIXTURE("qihse_journal_multi_");
+    assert(qihse_test_fixture_create(dir_multi));
     for (unsigned i = 0; i < 2; ++i) {
         qihse_cluster_ownership_txn_t p = txn(QIHSE_OWNERSHIP_PREPARED);
         snprintf(p.transfer_id, sizeof(p.transfer_id), "ct2-sequential-%u", i);
@@ -1215,8 +1202,8 @@ int main(void) {
 
     /* A torn prepared record is not silently discarded: startup receives a
      * hard error and a fence-required unresolved indication. */
-    char dir4[] = "./tests/.qihse_journal_torn_XXXXXX";
-    assert(mkdtemp(dir4));
+    char dir4[] = QIHSE_TEST_FIXTURE("qihse_journal_torn_");
+    assert(qihse_test_fixture_create(dir4));
     assert(qihse_cluster_ownership_journal_append_txn(dir4, &prepared) == 0);
     snprintf(path, sizeof(path), "%s/slot-ownership.journal", dir4);
     int fd = open(path, O_WRONLY | O_APPEND);
@@ -1226,8 +1213,8 @@ int main(void) {
     assert(unresolved);
     printf("[PASS] torn v2 tail requires fenced recovery\n");
 
-    char dir5[] = "./tests/.qihse_journal_corrupt_v2_XXXXXX";
-    assert(mkdtemp(dir5));
+    char dir5[] = QIHSE_TEST_FIXTURE("qihse_journal_corrupt_v2_");
+    assert(qihse_test_fixture_create(dir5));
     assert(qihse_cluster_ownership_journal_append_txn(dir5, &prepared) == 0);
     snprintf(path, sizeof(path), "%s/slot-ownership.journal", dir5);
     fd = open(path, O_RDWR);
@@ -1244,8 +1231,8 @@ int main(void) {
 
     /* Public ownership getters are Operator-only, zero outputs on every
      * refusal, and finalized CT2 outcomes remain queryable after later work. */
-    char auth_dir[] = "./tests/.qihse_ownership_lookup_XXXXXX";
-    assert(mkdtemp(auth_dir));
+    char auth_dir[] = QIHSE_TEST_FIXTURE("qihse_ownership_lookup_");
+    assert(qihse_test_fixture_create(auth_dir));
     assert(setenv("QIHSE_DATA_DIR", auth_dir, 1) == 0);
     assert(setenv("QIHSE_FIPS_MODE", "disabled", 1) == 0);
     assert(qihse_auth_init());
@@ -1259,7 +1246,8 @@ int main(void) {
     assert(store);
     const char* store_dir = qihse_kv_store_data_directory(store);
     assert(store_dir && *store_dir);
-    test_range_authority_reserve_precedes_intent(op);
+    char range_dir[] = QIHSE_TEST_FIXTURE("qihse_range_authority_");
+    test_range_authority_reserve_precedes_intent(op, range_dir);
     test_signed_ct1_missing_predecessor_chain(store, op, guest);
     test_signed_ct1_promotion_supersession(store, op, guest);
     qihse_cluster_ownership_context_t ownership = {.store = store, .principal = op};
@@ -1487,9 +1475,9 @@ int main(void) {
     qihse_audit_shutdown();
     const char* fixtures[] = {dir, dir2, dir3, dir_cross_domain, dir_race,
                              dir_multi, dir4, dir5, auth_dir, dir_intent,
-                             dir_adopted};
+                             dir_adopted, dir_promotion_intent, range_dir};
     for (size_t i = 0; i < sizeof(fixtures) / sizeof(fixtures[0]); ++i)
-        remove_fixture(fixtures[i]);
+        qihse_test_fixture_remove(fixtures[i]);
     printf("[PASS] finalized CT2 retry survives later phases; getters require active system Operator\n");
 
     printf("All ownership journal tests passed.\n");

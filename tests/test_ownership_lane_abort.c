@@ -1228,8 +1228,8 @@ native_reopened:
 }
 
 static __attribute__((noinline)) void run_zero_cut_case(const char* executable) {
-    char directory[] = "./lane_abort_zero_cut_XXXXXX", self[4096];
-    assert(mkdtemp(directory) && realpath(executable, self));
+    char directory[] = QIHSE_TEST_FIXTURE("lane_abort_zero_cut_"), self[4096];
+    assert(qihse_test_fixture_create(directory) && realpath(executable, self));
     fprintf(stderr, "zero-cut fixture: %s (preserved on failure)\n", directory);
     pid_t child = fork(); assert(child >= 0);
     if (child == 0) {
@@ -1244,9 +1244,9 @@ static __attribute__((noinline)) void run_zero_cut_case(const char* executable) 
 }
 
 static __attribute__((noinline)) void run_zero_cut_crash_case(const char* executable) {
-    char directory[] = "./lane_abort_zero_cut_crash_XXXXXX", self[4096];
-    assert(mkdtemp(directory) && realpath(executable, self));
-    fprintf(stderr, "zero-cut SIGKILL fixture: %s (preserved)\n", directory);
+    char directory[] = QIHSE_TEST_FIXTURE("lane_abort_zero_cut_crash_"), self[4096];
+    assert(qihse_test_fixture_create(directory) && realpath(executable, self));
+    fprintf(stderr, "zero-cut SIGKILL fixture: %s (preserved on failure)\n", directory);
     int pipefd[2]; assert(pipe(pipefd) == 0);
     pid_t child = fork(); assert(child >= 0);
     if (child == 0) {
@@ -1295,6 +1295,7 @@ static __attribute__((noinline)) void run_zero_cut_crash_case(const char* execut
     if (WIFSIGNALED(status) && WTERMSIG(status) == SIGALRM)
         fprintf(stderr, "FAIL zero-cut recovery watchdog expired: %s\n", directory);
     assert(WIFEXITED(status) && WEXITSTATUS(status) == 0);
+    aimem_fixture_cleanup(directory);
     puts("PASS witnessed SIGKILL/fresh-exec zero-cut SOURCE fence recovery");
 }
 
@@ -1332,12 +1333,13 @@ int main(int argc, char** argv) {
         run_zero_cut_case(argv[0]);
         run_zero_cut_crash_case(argv[0]);
     }
-    char source_root[] = "./lane_abort_source_XXXXXX";
+    char source_root[] = QIHSE_TEST_FIXTURE("lane_abort_source_");
     const char* source_dir = zero_cut ? argv[2] : source_root;
-    char target_dir[] = "./lane_abort_target_XXXXXX";
-    char successor_dir[] = "./lane_abort_successor_XXXXXX";
+    char target_dir[] = QIHSE_TEST_FIXTURE("lane_abort_target_");
+    char successor_dir[] = QIHSE_TEST_FIXTURE("lane_abort_successor_");
     if (!zero_cut)
-        assert(mkdtemp(source_root) && mkdtemp(target_dir) && mkdtemp(successor_dir));
+        assert(qihse_test_fixture_create(source_root) && qihse_test_fixture_create(target_dir) &&
+               qihse_test_fixture_create(successor_dir));
     assert(setenv("QIHSE_DATA_DIR", source_dir, 1) == 0);
     assert(setenv("QIHSE_FIPS_MODE", "disabled", 1) == 0);
     assert(qihse_auth_init() && qihse_auth_bootstrap_operator("LaneAbortOperator1!"));
@@ -1481,9 +1483,9 @@ int main(int argc, char** argv) {
     const char* stages[] = {"--staging", "--staging-meta-before",
         "--staging-meta-after", "--staging-unlink"};
     for (size_t i = 0; i < sizeof stages / sizeof stages[0]; ++i) {
-        char staging_dir[] = "./lane_abort_staging_XXXXXX";
-        assert(mkdtemp(staging_dir));
-        fprintf(stderr, "staging fixture: %s mode=%s (preserved)\n", staging_dir, stages[i]);
+        char staging_dir[] = QIHSE_TEST_FIXTURE("lane_abort_staging_");
+        assert(qihse_test_fixture_create(staging_dir));
+        fprintf(stderr, "staging fixture: %s mode=%s (preserved on failure)\n", staging_dir, stages[i]);
         child = fork(); assert(child >= 0);
         if (child == 0) {
             execl(self, self, stages[i], staging_dir, (char*)NULL);
@@ -1492,6 +1494,7 @@ int main(int argc, char** argv) {
         pid_t waited;
         do { waited = waitpid(child, &child_status, 0); } while (waited < 0 && errno == EINTR);
         assert(waited == child && WIFEXITED(child_status) && WEXITSTATUS(child_status) == 0);
+        qihse_test_fixture_remove(staging_dir);
     }
     qihse_cluster_topology_destroy(topology);
     qihse_auth_release_principal_scoped(low);

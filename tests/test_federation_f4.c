@@ -437,13 +437,11 @@ static void test_resp_federation_f4(qihse_kv_store_t* store, qihse_user_t* op) {
     used = 0; assert(f4_read_reply(&c, reply, sizeof reply, &used));
     assert(strstr(reply, "resp-group") != NULL);
 
-    /* LEASE.ACQUIRE returns a lease id.  Phase-B liveness: the expiry
-     * argument is an absolute wall-clock ms timestamp and must be in the
-     * future — the old literals here were 1970s timestamps (born-dead). */
-    uint64_t now_ms = (uint64_t)time(NULL) * 1000ULL;
-    char exp_arg[32], renew_arg[32];
-    snprintf(exp_arg, sizeof exp_arg, "%llu", (unsigned long long)(now_ms + 60000));
-    snprintf(renew_arg, sizeof renew_arg, "%llu", (unsigned long long)(now_ms + 120000));
+    /* LEASE.ACQUIRE takes a TTL; renewal binds the observed generation. */
+    char exp_arg[32], renew_arg[32], generation_arg[32];
+    snprintf(exp_arg, sizeof exp_arg, "%u", 60000u);
+    snprintf(renew_arg, sizeof renew_arg, "%u", 120000u);
+    snprintf(generation_arg, sizeof generation_arg, "%u", 1u);
     f4_send_cmd6(&c, "FEDERATION", "LEASE.ACQUIRE", "infra", "vm/lease-01", "7", exp_arg);
     used = 0; assert(f4_read_reply(&c, reply, sizeof reply, &used));
     assert(strlen(reply) > 20);
@@ -457,7 +455,8 @@ static void test_resp_federation_f4(qihse_kv_store_t* store, qihse_user_t* op) {
     assert(strstr(reply, "granted") != NULL);
 
     /* LEASE.RENEW succeeds. */
-    f4_send_cmd(&c, "FEDERATION", "LEASE.RENEW", lease_id, renew_arg);
+    f4_send_cmd6(&c, "FEDERATION", "LEASE.RENEW", lease_id, renew_arg,
+                 generation_arg, NULL);
     used = 0; assert(f4_read_reply(&c, reply, sizeof reply, &used));
     assert(strstr(reply, "OK") != NULL);
 

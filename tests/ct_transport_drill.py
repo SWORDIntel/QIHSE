@@ -9,6 +9,7 @@ isolated daemon, identity, RESP, restart, and polling helpers for those tests.
 from __future__ import annotations
 
 import ctypes
+import errno
 import os
 from pathlib import Path
 import socket
@@ -268,10 +269,22 @@ def _free_tcp_port() -> int:
         return sock.getsockname()[1]
 
 
-def _free_udp_port() -> int:
-    with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as sock:
-        sock.bind(("127.0.0.1", 0))
-        return sock.getsockname()[1]
+def _free_udp_port(exclude=()) -> int:
+    # Keep fixture bus traffic above the host's guarded UDP service range;
+    # ephemeral port 0 can land in a firewall rate-limit/reject rule.
+    for _ in range(128):
+        port = 61000 + secrets.randbelow(65536 - 61000)
+        if port in exclude:
+            continue
+        with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as sock:
+            try:
+                sock.bind(("127.0.0.1", port))
+            except OSError as exc:
+                if exc.errno != errno.EADDRINUSE:
+                    raise
+                continue
+            return port
+    raise RuntimeError("no available loopback CT bus port in 61000-65535")
 
 
 def _resp_encode(*args: str | bytes) -> bytes:
@@ -406,7 +419,7 @@ class IsolatedCluster:
             return self.endpoints[name]
         endpoint = ("127.0.0.1", _free_tcp_port())
         self.endpoints[name] = endpoint
-        self.bus_ports[name] = _free_udp_port()
+        self.bus_ports[name] = _free_udp_port(self.bus_ports.values())
         return endpoint
 
     def start_node(self, name: str, index: int, node_id: str,
