@@ -498,6 +498,12 @@ static void test_index_manager(void) {
      * to match *every* registered index; with a 2-column btree and a
      * 1-column hash on one manager it can never succeed, so each index is
      * fed through qihse_index_insert() here. */
+    /* Registration must not memcpy a NULL column schema into a new
+     * public index. In particular HASH used to dereference cols[0]. */
+    assert(qihse_index_manager_add_hash(mgr, "invalid_hash", NULL, 1, 8) == NULL);
+    assert(qihse_index_manager_add_btree(mgr, "invalid_btree", NULL, 1, 8) == NULL);
+    assert(qihse_index_manager_count(mgr) == 1);
+
     qihse_idx_col_def_t hash_col;
     memset(&hash_col, 0, sizeof(hash_col));
     hash_col.type = QIHSE_IDX_COL_INT64;
@@ -704,6 +710,14 @@ static void test_bulk_load(void) {
         key_ptrs[i] = &keys[i];
         key_lens[i] = sizeof(int64_t);
     }
+    /* One malformed row must not start a partial B-tree bulk load. It
+     * previously reached qsort's memcmp(NULL, ...) and could crash. */
+    const void* invalid_ptrs[N];
+    memcpy(invalid_ptrs, key_ptrs, sizeof(invalid_ptrs));
+    invalid_ptrs[N - 1] = NULL;
+    assert(!qihse_index_bulk_load(idx, row_ids, invalid_ptrs, key_lens, N));
+    assert(qihse_btree_size(qihse_index_btree(idx)) == 0);
+
     assert(qihse_index_bulk_load(idx, row_ids, key_ptrs, key_lens, N));
 
     uint64_t rid = 0;
@@ -754,6 +768,12 @@ static void test_bulk_load_hash(void) {
     const void* keys[4] = {&values[0], &values[1], &values[2], &values[3]};
     size_t lengths[4] = {8, 8, 8, 8};
     const uint64_t rows[4] = {1042, 1007, 1000, 1123};
+
+    /* Validation is all-or-nothing for malformed input: a NULL key late
+     * in the sequence must not commit earlier rows before failing. */
+    const void* bad_keys[4] = {keys[0], keys[1], keys[2], NULL};
+    assert(!qihse_index_bulk_load(hash, rows, bad_keys, lengths, 4));
+    assert(qihse_hash_index_size(qihse_index_hash(hash)) == 0);
 
     /* This previously dereferenced hash->btree == NULL. */
     assert(qihse_index_bulk_load(hash, rows, keys, lengths, 4));
