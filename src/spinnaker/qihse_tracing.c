@@ -10,6 +10,11 @@
 #define QIHSE_TRACE_MAX_TAGS 4096u
 #define QIHSE_TRACE_MAX_JSON (16u * 1024u * 1024u)
 
+/* Serialize span data updates and JSON serialization without changing the
+ * public qihse_span_t structure's ABI. The tracer registry mutex, when used,
+ * is always acquired before this lock; single-span setters use it alone. */
+static pthread_mutex_t g_span_state_lock = PTHREAD_MUTEX_INITIALIZER;
+
 static uint64_t now_ns(void) {
     struct timespec ts;
     if (clock_gettime(CLOCK_MONOTONIC, &ts) != 0) return 0;
@@ -130,19 +135,30 @@ qihse_span_t* qihse_span_start(qihse_tracer_t* tracer,
 int qihse_span_finish(qihse_tracer_t* tracer, qihse_span_t* span) {
     if (!span) return -1;
     if (tracer) pthread_mutex_lock(&tracer->lock);
+    pthread_mutex_lock(&g_span_state_lock);
     span->end_time_ns = now_ns();
+    int result = span->end_time_ns ? 0 : -1;
+    pthread_mutex_unlock(&g_span_state_lock);
     if (tracer) pthread_mutex_unlock(&tracer->lock);
-    return span->end_time_ns ? 0 : -1;
+    return result;
 }
 
 int qihse_span_set_tag(qihse_span_t* span, const char* key, const char* value) {
-    if (!span || !key || !value || span->num_tags >= QIHSE_TRACE_MAX_TAGS ||
-        span->num_tags >= SIZE_MAX / sizeof(char*) - 1u)
+    if (!span || !key || !value) return -1;
+    pthread_mutex_lock(&g_span_state_lock);
+    if (span->num_tags >= QIHSE_TRACE_MAX_TAGS ||
+        span->num_tags >= SIZE_MAX / sizeof(char*) - 1u) {
+        pthread_mutex_unlock(&g_span_state_lock);
         return -1;
+    }
     const size_t count = span->num_tags;
     char* k = strdup(key);
     char* v = strdup(value);
-    if (!k || !v) { free(k); free(v); return -1; }
+    if (!k || !v) {
+        free(k); free(v);
+        pthread_mutex_unlock(&g_span_state_lock);
+        return -1;
+    }
 
     /* Allocating both new arrays before publishing avoids the old bug:
      * a failed second realloc left the first pointer changed and then
@@ -151,6 +167,7 @@ int qihse_span_set_tag(qihse_span_t* span, const char* key, const char* value) {
     char** vals = (char**)malloc((count + 1u) * sizeof(*vals));
     if (!keys || !vals) {
         free(keys); free(vals); free(k); free(v);
+        pthread_mutex_unlock(&g_span_state_lock);
         return -1;
     }
     if (count) {
@@ -164,23 +181,35 @@ int qihse_span_set_tag(qihse_span_t* span, const char* key, const char* value) {
     span->tags_keys = keys;
     span->tags_values = vals;
     span->num_tags++;
+    pthread_mutex_unlock(&g_span_state_lock);
     return 0;
 }
 
 int qihse_span_set_status(qihse_span_t* span, int status) {
     if (!span) return -1;
+    pthread_mutex_lock(&g_span_state_lock);
     span->status = status;
+    pthread_mutex_unlock(&g_span_state_lock);
     return 0;
 }
 
-uint64_t qihse_span_duration_ns(const qihse_span_t* span) {
+static uint64_t span_duration_unlocked(const qihse_span_t* span) {
     if (!span || !span->end_time_ns ||
         span->end_time_ns < span->start_time_ns) return 0;
     return span->end_time_ns - span->start_time_ns;
 }
 
+uint64_t qihse_span_duration_ns(const qihse_span_t* span) {
+    pthread_mutex_lock(&g_span_state_lock);
+    uint64_t duration = span_duration_unlocked(span);
+    pthread_mutex_unlock(&g_span_state_lock);
+    return duration;
+}
+
 void qihse_span_destroy(qihse_span_t* span) {
     if (!span) return;
+    /* Only the owning tracer may destroy a registered live span. */
+    pthread_mutex_lock(&g_span_state_lock);
     free(span->trace_id);
     free(span->span_id);
     free(span->parent_span_id);
@@ -192,6 +221,7 @@ void qihse_span_destroy(qihse_span_t* span) {
     free(span->tags_keys);
     free(span->tags_values);
     free(span);
+    pthread_mutex_unlock(&g_span_state_lock);
 }
 
 /* snprintf's return is the length that WOULD have been produced. The old
@@ -272,6 +302,7 @@ char* qihse_tracer_export_json(qihse_tracer_t* tracer) {
     json_buf_t b = {0};
     bool ok = true;
     pthread_mutex_lock(&tracer->lock);
+    pthread_mutex_lock(&g_span_state_lock);
     ok = json_literal(&b, "{\"spans\":[");
     for (size_t i = 0; ok && i < tracer->num_spans; i++) {
         const qihse_span_t* s = tracer->spans[i];
@@ -289,7 +320,7 @@ char* qihse_tracer_export_json(qihse_tracer_t* tracer) {
         int n = snprintf(nums, sizeof(nums),
             ",\"start\":%llu,\"duration_ns\":%llu,\"status\":%d,\"tags\":{",
             (unsigned long long)s->start_time_ns,
-            (unsigned long long)qihse_span_duration_ns(s), s->status);
+            (unsigned long long)span_duration_unlocked(s), s->status);
         if (n < 0 || (size_t)n >= sizeof(nums)) { ok = false; break; }
         ok = json_literal(&b, nums);
         for (size_t j = 0; ok && j < s->num_tags; j++) {
@@ -300,6 +331,7 @@ char* qihse_tracer_export_json(qihse_tracer_t* tracer) {
         ok = ok && json_literal(&b, "}}");
     }
     ok = ok && json_literal(&b, "]}");
+    pthread_mutex_unlock(&g_span_state_lock);
     pthread_mutex_unlock(&tracer->lock);
     if (!ok) { free(b.data); return NULL; }
     return b.data;
