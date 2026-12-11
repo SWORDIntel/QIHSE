@@ -19,6 +19,8 @@ impl Counter {
         *self.value.lock().unwrap() += amount;
     }
     pub fn value(&self) -> f64 { *self.value.lock().unwrap() }
+    /// Returns the same name/value sample shape as the Python counter.
+    pub fn collect(&self) -> Vec<(String, f64)> { vec![(self.name.clone(), self.value())] }
     pub fn name(&self) -> &str { &self.name }
 }
 
@@ -35,6 +37,8 @@ impl Gauge {
     pub fn inc(&self, v: f64) { *self.value.lock().unwrap() += v; }
     pub fn dec(&self, v: f64) { *self.value.lock().unwrap() -= v; }
     pub fn value(&self) -> f64 { *self.value.lock().unwrap() }
+    /// Returns the same name/value sample shape as the Python gauge.
+    pub fn collect(&self) -> Vec<(String, f64)> { vec![(self.name.clone(), self.value())] }
     pub fn name(&self) -> &str { &self.name }
 }
 
@@ -85,6 +89,14 @@ impl Histogram {
     pub fn count(&self) -> u64 { self.state.lock().unwrap().count }
     pub fn sum(&self) -> f64 { self.state.lock().unwrap().sum }
     pub fn bucket_counts(&self) -> Vec<u64> { self.state.lock().unwrap().bucket_counts.clone() }
+    /// Returns count and sum together from one snapshot, like the Python histogram.
+    pub fn collect(&self) -> Vec<(String, f64)> {
+        let (count, sum) = self.samples();
+        vec![
+            (format!("{}_count", self.name), count as f64),
+            (format!("{}_sum", self.name), sum),
+        ]
+    }
     pub fn name(&self) -> &str { &self.name }
     fn samples(&self) -> (u64, f64) {
         let state = self.state.lock().unwrap();

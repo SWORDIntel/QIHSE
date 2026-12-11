@@ -1,4 +1,4 @@
-//! Buffered PostgreSQL cursor backed by the authenticated `Client::query` path.
+//! Buffered PostgreSQL cursor backed by the authenticated client SQL path.
 
 use crate::{Client, Row};
 use std::collections::VecDeque;
@@ -53,29 +53,23 @@ impl<'a> PgCursor<'a> {
 
     /// Replaces the buffered result. A failed query leaves no previous rows or metadata.
     ///
-    /// Note: `description` is populated from the returned rows' columns when at least one
-    /// row is returned over `Client::query`; if 0 rows are returned, `description` is `None`.
+    /// `description` comes from the authenticated prepared statement, including for 0 rows.
     pub async fn execute(&mut self, sql: &str, params: &[&(dyn ToSql + Sync)]) -> io::Result<()> {
         self.clear_result();
         self.ensure_open()?;
-        let rows = self.client.query(sql, params).await?;
+        let statement = self.client.prepare(sql).await?;
+        let description: Vec<_> = statement
+            .columns()
+            .iter()
+            .map(|col| ColumnDescription {
+                name: col.name().to_owned(),
+                type_name: col.type_().name().to_owned(),
+                type_oid: col.type_().oid(),
+            })
+            .collect();
+        let rows = self.client.query_prepared(&statement, params).await?;
         self.rowcount = isize::try_from(rows.len()).unwrap_or(isize::MAX);
-        self.description = rows.first().and_then(|row| {
-            let cols = row.columns();
-            if cols.is_empty() {
-                None
-            } else {
-                Some(
-                    cols.iter()
-                        .map(|col| ColumnDescription {
-                            name: col.name().to_owned(),
-                            type_name: col.type_().name().to_owned(),
-                            type_oid: col.type_().oid(),
-                        })
-                        .collect(),
-                )
-            }
-        });
+        self.description = (!description.is_empty()).then_some(description);
         self.rows = rows.into();
         Ok(())
     }

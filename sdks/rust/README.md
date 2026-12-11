@@ -11,12 +11,13 @@ The commands below are instructions, not a claim of test success or deployment.
 `Client::cursor(&self) -> PgCursor<'_>` adds an async, buffered cursor over the
 existing authenticated PostgreSQL wire client. Async
 `execute(sql, params: &[&(dyn ToSql + Sync)])` binds parameters through
-`Client::query` and replaces its buffered `Row` results, `rowcount()` and
-`description()` (`Option<&[ColumnDescription]>` when at least one row is
-returned). `execute_dml(sql, params)` and `executemany(sql, param_sets)` run
-through `Client::execute` and update `rowcount()`. `fetchone()` returns
-`Option<Row>`; `fetchmany(None)` uses the public `arraysize` (initially 100,
-configurable via `set_arraysize(n)` for `n >= 1`), and `fetchmany(Some(n))`
+the authenticated prepared-statement query path and replaces its buffered `Row`
+results, `rowcount()` and `description()` (`Option<&[ColumnDescription]>`,
+including for an empty result with columns). `execute_dml(sql, params)` and
+`executemany(sql, param_sets)` run through `Client::execute` and update
+`rowcount()`. `fetchone()` returns `Option<Row>`; `fetchmany(None)` uses the
+public `arraysize` (initially 100, configurable via `set_arraysize(n)` for
+`n >= 1`), and `fetchmany(Some(n))`
 takes up to `n` rows; `fetchall()` drains the remainder. `is_closed()` reports
 cursor state, and `close()` drops buffered rows/metadata, resets `rowcount()` to
 `-1`, and permanently closes the cursor. A failed execute clears previous rows
@@ -25,9 +26,9 @@ driven while executing.
 
 This is additive to existing Rust SQL APIs, not a synchronous Python DB-API
 cursor, autocommit or COPY implementation. It offers no row factories,
-streaming, 0-row `description` metadata or standalone transport. Existing Rust
-callers are unchanged; opt-in callers should rebuild and run the focused offline
-check from the repository root:
+streaming or standalone transport. Existing Rust callers are unchanged;
+opt-in callers should rebuild and run the focused offline check from the
+repository root:
 `cargo build --offline --locked --manifest-path sdks/rust/Cargo.toml --jobs 30`
 and `cargo test --offline --locked --manifest-path sdks/rust/Cargo.toml --test pg_cursor --jobs 30`.
 Stored data needs **no migration or reindex**. Standalone Cargo skips the
@@ -133,6 +134,13 @@ Rebuild with `cargo build --locked --offline --manifest-path sdks/rust/Cargo.tom
 Stored data needs no migration.
 
 ## Local metrics and tracing migration
+
+`Counter`, `Gauge` and `Histogram` now expose `collect()` directly, matching
+Python's ordered name/value samples (histograms emit count and sum, not bucket
+samples). As with the existing Rust registry, histogram counts are `f64` and
+retain exact integer precision only through 2^53. This is an additive
+local-only API; rebuild the Rust SDK with the
+command below. Stored data needs no migration or reindex.
 
 `Histogram::bucket_counts` exposes the Python default cumulative buckets;
 `Histogram::with_buckets` accepts 1–4096 finite, strictly increasing custom

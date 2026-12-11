@@ -269,6 +269,18 @@ async fn dml_and_executemany_update_rowcount_and_clear_metadata() {
             send(&mut socket, b'2', b"").await;
             send(&mut socket, b'C', b"SELECT 0\0").await;
             send(&mut socket, b'Z', b"I").await;
+
+            // 6. Preparation exposes a schema, but Bind/Execute denies access.
+            let prepare = next_non_close_sync(&mut socket).await;
+            assert!(prepare.iter().any(|(tag, _)| *tag == b'P'));
+            send(&mut socket, b'1', b"").await;
+            send(&mut socket, b't', &[0, 0]).await;
+            send(&mut socket, b'T', &desc).await;
+            send(&mut socket, b'Z', b"I").await;
+            let run = next_non_close_sync(&mut socket).await;
+            assert!(run.iter().any(|(tag, _)| *tag == b'B'));
+            send(&mut socket, b'E', b"SERROR\0C42501\0Mdenied\0\0").await;
+            send(&mut socket, b'Z', b"I").await;
         });
 
         let (client, connection) = Config::new().host("127.0.0.1").port(port)
@@ -302,9 +314,26 @@ async fn dml_and_executemany_update_rowcount_and_clear_metadata() {
         assert_eq!(cursor.rowcount(), -1);
         assert!(cursor.description().is_none());
 
-        // 5. 0-row SELECT sets rowcount = 0 and description = None
+        // 5. 0-row SELECT retains the authenticated prepared statement's schema.
         cursor.execute("SELECT note FROM empty_table", &[]).await.unwrap();
         assert_eq!(cursor.rowcount(), 0);
+        assert_eq!(
+            cursor.description(),
+            Some(
+                [ColumnDescription {
+                    name: "note".to_string(),
+                    type_name: "text".to_string(),
+                    type_oid: 25,
+                }]
+                .as_slice()
+            )
+        );
+        assert!(cursor.fetchall().unwrap().is_empty());
+
+        // 6. Query denial must not publish prepared metadata or stale rows.
+        let err = cursor.execute("SELECT note FROM denied_table", &[]).await.unwrap_err();
+        assert_eq!(SqlState::from_io(&err).unwrap().code(), "42501");
+        assert_eq!(cursor.rowcount(), -1);
         assert!(cursor.description().is_none());
         assert!(cursor.fetchall().unwrap().is_empty());
 

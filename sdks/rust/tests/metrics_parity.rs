@@ -26,6 +26,30 @@ fn registry_keeps_registration_order_replaces_and_unregisters_by_name() {
 }
 
 #[test]
+fn direct_collect_matches_python_metric_samples_and_registry() {
+    let registry = CollectorRegistry::new();
+    let counter = Arc::new(Counter::new("requests"));
+    counter.inc(3.0);
+    let gauge = Arc::new(Gauge::new("temperature"));
+    gauge.set(-2.5);
+    let histogram = Arc::new(Histogram::new("latency"));
+    histogram.observe(0.25);
+    histogram.observe(0.5);
+    assert_eq!(counter.collect(), vec![("requests".into(), 3.0)]);
+    assert_eq!(gauge.collect(), vec![("temperature".into(), -2.5)]);
+    assert_eq!(histogram.collect(), vec![
+        ("latency_count".into(), 2.0), ("latency_sum".into(), 0.75),
+    ]);
+    registry.register_counter(counter);
+    registry.register_gauge(gauge);
+    registry.register_histogram(histogram);
+    assert_eq!(registry.collect(), vec![
+        ("requests".into(), 3.0), ("temperature".into(), -2.5),
+        ("latency_count".into(), 2.0), ("latency_sum".into(), 0.75),
+    ]);
+}
+
+#[test]
 fn histogram_buckets_are_cumulative_and_boundaries_inclusive() {
     let h = Histogram::new("latency");
     assert_eq!(h.bucket_counts(), [0; 11]);

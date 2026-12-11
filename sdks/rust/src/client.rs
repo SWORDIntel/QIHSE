@@ -259,6 +259,16 @@ impl Client {
             .map_err(pg_error)
     }
 
+    pub(crate) async fn query_prepared(
+        &self, statement: &Statement, params: &[&(dyn ToSql + Sync)],
+    ) -> io::Result<Vec<Row>> {
+        self.pg_client()
+            .await?
+            .query(&statement.inner, params)
+            .await
+            .map_err(pg_error)
+    }
+
     pub async fn execute(&self, query: &str, params: &[&(dyn ToSql + Sync)]) -> io::Result<u64> {
         self.pg_client()
             .await?

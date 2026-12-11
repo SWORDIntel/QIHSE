@@ -144,7 +144,9 @@ async fn verified_tls_and_principal_authorization() {
             match cursor.execute(sql, &[]).await {
                 Ok(()) => {
                     assert_eq!(cursor.rowcount(), 0);
-                    assert!(cursor.description().is_none());
+                    let description = cursor.description().expect("zero-row SELECT missing schema");
+                    assert_eq!(description.len(), 1);
+                    assert_eq!(description[0].name, "note");
                     assert!(cursor.fetchall().unwrap().is_empty(),
                         "low-clearance cursor disclosed protected rows");
                 }
