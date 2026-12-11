@@ -126,7 +126,7 @@ export QIHSE_ENABLE_AVX QIHSE_ENABLE_F16C QIHSE_ENABLE_AVX2 QIHSE_ENABLE_AVX512 
        QIHSE_ENABLE_FMA QIHSE_ENABLE_BMI1 QIHSE_ENABLE_BMI2 QIHSE_ENABLE_MOVBE \
        QIHSE_ENABLE_RDSEED QIHSE_ENABLE_ADX QIHSE_ENABLE_RTM QIHSE_ENABLE_ABM
 
-.PHONY: check-isa
+.PHONY: check-isa daemons
 check-isa:
 	@echo "== QIHSE ISA configuration (host vendor: $(HOST_CPU_VENDOR)) =="
 	@for n in $(ISA_GROUPS); do \
@@ -375,8 +375,8 @@ endif
 # happens to be defined above, e.g. check-isa).
 .DEFAULT_GOAL := all
 
-all: check-isa liboqs oqs-provider lib server keygen federation-ca cluster-daemon machine-token backup-cli admin-cli
-build: check-isa liboqs oqs-provider lib server lib-ctypes keygen cluster-daemon machine-token backup-cli
+all: check-isa liboqs oqs-provider lib server keygen federation-ca daemons machine-token backup-cli admin-cli
+build: check-isa liboqs oqs-provider lib server lib-ctypes keygen daemons machine-token backup-cli
 
 build-native:
 	./scripts/build-native.sh
@@ -499,10 +499,26 @@ stress-session-delivery: lib
 	$(CC) $(CFLAGS) -o tests/stress_session_delivery tests/stress_session_delivery.c -L. -lqihse $(LDFLAGS)
 	LD_LIBRARY_PATH=. ./tests/stress_session_delivery
 
-cluster-daemon: lib
-	$(CC) $(CFLAGS) -o qihse-cluster-daemon tools/qihse_cluster_daemon.c -L. -lqihse \
+qihse-cluster-daemon: tools/qihse_cluster_daemon.c $(LIB_TARGET)
+	$(CC) $(CFLAGS) -o $@ tools/qihse_cluster_daemon.c -L. -lqihse \
 	    -Wl,-rpath,'$$ORIGIN/../lib' $(LDFLAGS)
 	@echo "qihse-cluster-daemon build successful"
+
+cluster-daemon: qihse-cluster-daemon
+
+# Both long-running daemons are built and staged into bin/, the location the
+# systemd units exec, so `make` never leaves a stale daemon behind a new lib.
+daemons: bin/qihse-cluster-daemon bin/qihse-fan-agent
+
+bin/qihse-cluster-daemon: qihse-cluster-daemon
+	@mkdir -p bin
+	@install -m 755 qihse-cluster-daemon $@
+	@echo "qihse-cluster-daemon installed to bin/"
+
+bin/qihse-fan-agent: tools/fleet/qihse-fan-agent.py
+	@mkdir -p bin
+	@install -m 755 tools/fleet/qihse-fan-agent.py $@
+	@echo "qihse-fan-agent installed to bin/"
 
 machine-token: lib
 	$(CC) $(CFLAGS) -o qihse-machine-token tools/qihse_machine_token.c -L. -lqihse $(LDFLAGS)
@@ -2750,11 +2766,13 @@ install-headers: $(addprefix include/,$(PUBLIC_API_HEADERS)) $(PUBLIC_API_TRANSI
 	    install -D -m 644 "$$h" "$(DESTDIR)$(PREFIX)/include/$$h" || exit $$?; \
 	done
 
-install-runtime: check-runtime-deps libqihse.so backup-cli admin-cli
+install-runtime: check-runtime-deps libqihse.so backup-cli admin-cli daemons
 	@install -d "$(DESTDIR)$(PREFIX)/lib" "$(DESTDIR)$(PREFIX)/bin"
 	@install -m 755 libqihse.so "$(DESTDIR)$(PREFIX)/lib/libqihse.so"
 	@install -m 755 qihse-backup "$(DESTDIR)$(PREFIX)/bin/qihse-backup"
 	@install -m 755 qihse-admin-cli "$(DESTDIR)$(PREFIX)/bin/qihse-admin-cli"
+	@install -m 755 qihse-cluster-daemon "$(DESTDIR)$(PREFIX)/bin/qihse-cluster-daemon"
+	@install -m 755 tools/fleet/qihse-fan-agent.py "$(DESTDIR)$(PREFIX)/bin/qihse-fan-agent"
 
 install: install-runtime install-headers
 	@echo "Installed public C API and library into $(DESTDIR)$(PREFIX)"
