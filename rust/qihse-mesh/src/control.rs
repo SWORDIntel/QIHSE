@@ -229,10 +229,12 @@ mod tests {
         let encoded=a.encode().unwrap();
         assert_eq!(encoded.len(),HEADER_BYTES+16);
         assert_eq!(Envelope::parse(&encoded).unwrap(),a);
-        for (offset,val) in [(0,0),(4,2),(5,99),(6,1),(11,200),(12,0)] {
+        for (offset,val) in [(0,0),(4,2),(5,99),(6,1),(11,200)] {
             let mut bad=encoded.clone();bad[offset]=val;
             assert!(Envelope::parse(&bad).is_err(),"tamper at {offset}");
         }
+        let mut bad=encoded.clone();bad[12..28].fill(0);
+        assert!(Envelope::parse(&bad).is_err(),"zero request ID");
         assert!(Envelope::parse(&encoded[..encoded.len()-1]).is_err());
         let mut huge=a;huge.payload=vec![0;MAX_CONTROL_PAYLOAD+1];
         assert!(huge.encode().is_err());

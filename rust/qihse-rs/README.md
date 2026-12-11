@@ -207,6 +207,22 @@ The controller-SDK tests (`tests/controller_sdk.rs` and the in-module tests in
 `src/controller.rs`) need no running server: they drive the client against an
 in-process mock controller bound to `127.0.0.1` ephemeral ports.
 
+The operator-browser port has two Makefile lanes (both in `make test`):
+
+```bash
+make test-rust-browser-unit   # hermetic: scripted fleets, loopback RESP mock, synthetic ES256 ceremonies
+make test-rust-browser        # invariant 3: the C fixture drives the Rust bridge against the real engine
+```
+
+Known pre-existing failures in a plain `cargo test --lib` on this host, both
+reproduced on a clean export of `HEAD` before the browser port and unrelated to
+this crate's hand-written code: the bindgen layout assertion
+`ffi::bindgen_test_layout__IO_FILE` (bindgen 0.69 emits an opaque `_IO_FILE`;
+size 1 vs 216) and the native in-module `tests::test_kv_store`, which aborts
+because the audit writer is not initialized in a bare test process. No
+Makefile lane runs them; `test-rust-browser-unit` filters `--lib` to
+`python_browser::`.
+
 ## Opt-in Python SDK port (partial)
 
 `cargo test --manifest-path rust/qihse-rs/Cargo.toml --features python-port`
@@ -247,11 +263,69 @@ plain TCP fallback is offered.
 
 `python/qihse/browser/__init__.py` `__all__` is **exactly** `keyslot`,
 `SLOT_COUNT`, `NodeSpec`, `SessionFleet`. `python_port::browser` exports all
-four names (Rust `SLOT_COUNT=16384`); the `SessionFleet` API is a *different,
-read-only* authenticated subset. `browse`/`fetch` and `prepare_action` are
-additional Rust helpers, not exports from Python's browser package root.
-Python's fleet topology/snapshot/health methods and the HTTP/WebAuthn UI,
-challenge verification, credential store, mutations, and CLI remain missing.
+four names (Rust `SLOT_COUNT=16384`). The browser package itself is now ported
+under `python_browser::{fleet, keyspace, actions, webauthn, http, bridge}`
+with the `qihse-browser` binary:
+
+| Python module | Rust | Status |
+|---|---|---|
+| `slots.py` | `python_browser` (root) | keyslot / CRC16 / hash-tag vectors match |
+| `fleet.py` | `fleet.rs` | complete: lazy per-session AUTH, `connect_seed` (credential refusal is final), one reconnect, snapshot / topology / slot owners / `owner_for_key`, federation cache, `api_error` taxonomy |
+| `keyspace.py` | `keyspace.rs` | complete: `browse`, `key_meta`, type-aware `fetch` (text + hex head, list/hash/set/zset), MOVED retarget to seeded nodes only, `census` |
+| `actions.py` | `actions.rs` | complete: the ten built-ins, validated `--extra-actions` loader, canonical-command binding, dispatch with authoritative-refusal semantics |
+| `webauthn.py` | `webauthn.rs` | complete: ES256-only relying party, single-use purpose-bound challenges, sign-count clone detection, 0600 public-key store (file layout byte-compatible with Python) |
+| `bridge.py` | `http.rs` + `bridge.rs` | complete: loopback-only HTTP/1.1 bridge, operator-context and login modes, CSRF, login rate limiting, bounded threads/bodies, every GET/POST route, static dashboard serving |
+| `__main__.py`, `dump.py` | `src/bin/qihse_browser.rs` | `qihse-browser`: same flags and exit codes, `--dump` headless modes |
+
+Gates: `make test-rust-browser-unit` (47 hermetic tests) and
+`make test-rust-browser` (AGENTS.md invariant 3: the C browser fixture —
+clearance-2 ANALYST, tenant-scoped ANALYST, classified sentinels — execs
+`qihse_browser_negative` through `QIHSE_BROWSER_TEST_RUNNER`; 42 checks, plus a
+touch-confirmed dispatch control against the real engine).
+
+The opt-in operations/display listener (`qihse-browser --api-v1`) is documented in
+`docs/architecture/operations_display_api.md`; its upgrade and client rebuild
+steps are in the single `docs/OPERATIONS_DISPLAY_API_MIGRATION.md` note. Its
+independent real-engine authorization gate is `make test-rust-api`. The v1-only
+listener refuses legacy routes, ambient operator context and password-only
+login; unsupported key reads remain 501 until bounded authenticated retrieval
+passes the negative gate.
+
+Deliberate differences from the Python bridge:
+
+* `/api/keys` and `/api/records/census` relay a server refusal for the session's
+  principal as `{"error": …}` instead of a partially filled listing.
+* `CLUSTER NODES` is parsed by wire column (`id addr flags master …`); the
+  Python parser read `flags` from the master column, so `myself`/`flags` never
+  rendered.
+* `MOVED` retargeting reads the message the controller actually carries
+  (`"1234 host:port"`, class token excluded); the Python helper required three
+  tokens and so never matched.
+* Extra-action `enum` values match case-insensitively; the Python loader
+  compared an uppercased submission against the file's raw list.
+* A system principal can complete enrollment for another user (challenge bound
+  to the session, credential stored under the target); the Python bridge always
+  ended that path with `BAD_CHALLENGE`.
+* Enrollment enforces the WebAuthn `rawId` = attested-credential-id rule and
+  refuses non-ES256 keys at enrollment rather than at first use.
+* Request logging stays in the ring (`/api/log`); stderr carries errors only,
+  as in Python.
+* Connections queue up to 20 s for a handler slot and idle keep-alive sockets
+  are closed after 5 s, so a few dashboard tabs cannot starve the bridge.
+  Python sets no handler timeout and blocks unbounded on its 16-thread
+  semaphore.
+* `/api/thermal` answers `501 UNSUPPORTED`: fleet telemetry is not ported.
+* QKP sealed transport (`--qkp-identity-dir`, `--qkp-trusted-pub`) is refused
+  explicitly at startup; `python -m qihse.browser` remains the client for
+  `--pqc-require` nodes.
+* The QHBO/QHBD journal marker applies only to object entries in both bridges;
+  the engine emits JSON-text entries, so it stays inert.
+
+`browse`/`fetch`/`key_meta`/`census` are `python_browser::keyspace` functions,
+not exports from Python's browser package root. The first-wave `KeyDetail`
+helper (TYPE/TTL/STRLEN/GETRANGE in one struct) is retired in favour of
+`keyspace::FetchDetail` + `keyspace::KeyMeta`, which mirror Python's
+`fetch`/`key_meta` pair.
 
 Conformance plan before any parity claim: (1) run matching Python/Rust fixtures
 against the same native library for hardware units, vector/FTS scores, storage
@@ -270,9 +344,16 @@ establish this conformance. The separate native extension in
 Run the feature-gated peripheral checks with
 `LD_LIBRARY_PATH=. cargo test --manifest-path rust/qihse-rs/Cargo.toml --features python-port --test python_peripheral -- --test-threads=1`
 from the repository root. Omitting `--features python-port` runs **zero** tests
-in that target, not a peripheral conformance check.
+in that target, not a peripheral conformance check. The same applies to the
+browser test targets (`python_browser`, `python_browser_webauthn`,
+`python_browser_bridge`); use the two Makefile lanes above.
 
 Upgrade: opt in with `--features python-port`, rebuild `make lib` then
-`cargo build --manifest-path rust/qihse-rs/Cargo.toml --features python-port`.
-No existing symbol is retired, no reindex is needed, and stored data needs no
-migration.
+`cargo build --manifest-path rust/qihse-rs/Cargo.toml --features python-port --bin qihse-browser`.
+The feature now enables optional crates (`p256`, `sha2`, `ciborium`, `base64`,
+`getrandom`, `serde`, `serde_json`) for the WebAuthn relying party; default
+builds stay std-only and the existing crate API is unchanged. Compatibility
+impact: callers of the first-wave `KeyDetail` move to `keyspace::FetchDetail` /
+`keyspace::KeyMeta` as named above. Required rebuild: none for Python (it stays
+active in parallel); stored data needs no migration or reindex, and the
+credential file is read by both bridges in the same format.

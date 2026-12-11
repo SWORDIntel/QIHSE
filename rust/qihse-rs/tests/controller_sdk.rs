@@ -715,8 +715,8 @@ fn command_vocabulary_matches_the_c_client() {
         row("lease_read", &[b"FEDERATION", b"LEASE.READ", b"lease-9"], INT_ONE, |c| {
             c.lease_read("lease-9").unwrap();
         }),
-        row("lease_renew", &[b"FEDERATION", b"LEASE.RENEW", b"lease-9", b"60000"], INT_ONE, |c| {
-            c.lease_renew("lease-9", 60000).unwrap();
+        row("lease_renew", &[b"FEDERATION", b"LEASE.RENEW", b"lease-9", b"60000", b"7"], INT_ONE, |c| {
+            c.lease_renew("lease-9", 60000, 7).unwrap();
         }),
         row("lease_release", &[b"FEDERATION", b"LEASE.RELEASE", b"lease-9"], INT_ONE, |c| {
             c.lease_release("lease-9").unwrap();

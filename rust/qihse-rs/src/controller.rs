@@ -938,15 +938,24 @@ impl ControllerClient {
         self.call_fed("LEASE.READ", &[lease_id])
     }
 
-    /// `FEDERATION LEASE.RENEW <lease_id> <expires_ms>` → `+OK`. Mirrors
-    /// `qihse_ctrl_lease_renew`.
+    /// `FEDERATION LEASE.RENEW <lease_id> <ttl_ms> <expected_generation>` → `+OK`.
+    /// The caller supplies the generation observed from `LEASE.READ`.
     pub fn lease_renew(
         &mut self,
         lease_id: &str,
-        expires_ms: u64,
+        ttl_ms: u64,
+        expected_generation: u64,
     ) -> Result<Reply, ControllerError> {
-        let expires = expires_ms.to_string();
-        self.call_fed("LEASE.RENEW", &[lease_id, expires.as_str()])
+        if ttl_ms == 0
+            || ttl_ms > 86_400_000
+            || expected_generation == 0
+            || expected_generation == u64::MAX
+        {
+            return Err(ControllerError::InvalidConfig("invalid lease renewal bounds"));
+        }
+        let ttl = ttl_ms.to_string();
+        let generation = expected_generation.to_string();
+        self.call_fed("LEASE.RENEW", &[lease_id, ttl.as_str(), generation.as_str()])
     }
 
     /// `FEDERATION LEASE.RELEASE <lease_id>` → `+OK`. Mirrors

@@ -5,10 +5,44 @@ edition = "2021"
 
 [features]
 default = []
-python-port = []
+# Opt-in port of the Python SDK/browser surfaces. The browser bridge's
+# WebAuthn relying party needs P-256/ES256 verification, SHA-256, CBOR,
+# base64url, OS randomness and JSON; default builds stay std-only.
+python-port = [
+    "dep:base64",
+    "dep:ciborium",
+    "dep:getrandom",
+    "dep:p256",
+    "dep:serde",
+    "dep:serde_json",
+    "dep:sha2",
+]
 
 [dependencies]
 libc = "0.2"
+base64 = { version = "0.22", optional = true }
+ciborium = { version = "0.2", optional = true }
+getrandom = { version = "0.2", optional = true }
+p256 = { version = "0.13", default-features = false, features = [
+    "ecdsa",
+    "std",
+], optional = true }
+serde = { version = "1", features = ["derive"], optional = true }
+serde_json = { version = "1", optional = true }
+sha2 = { version = "0.10", optional = true }
 
 [build-dependencies]
 bindgen = "0.69"
+
+# `qihse-browser` is the operator browser CLI/daemon (`python -m qihse.browser`);
+# `qihse_browser_negative` is the invariant-3 runner that tests/qihse_browser_fixture.c
+# execs through QIHSE_BROWSER_TEST_RUNNER.
+[[bin]]
+name = "qihse-browser"
+path = "src/bin/qihse_browser.rs"
+required-features = ["python-port"]
+
+[[bin]]
+name = "qihse_browser_negative"
+path = "src/bin/qihse_browser_negative.rs"
+required-features = ["python-port"]
