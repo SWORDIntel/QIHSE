@@ -3,7 +3,7 @@ import {
   Database, Globe2, LogOut, ScrollText, Server,
   ShieldCheck, Activity, Gauge, Terminal,
 } from 'lucide-react';
-import { apiGet, apiPost } from './api.js';
+import { apiGet, apiPost, apiError } from './api.js';
 import LoginView from './views/LoginView.jsx';
 import FleetView from './views/FleetView.jsx';
 import ClusterView from './views/ClusterView.jsx';
@@ -29,12 +29,14 @@ export default function App() {
   const [me, setMe] = useState(null);        // whoami payload or 'login'
   const [checking, setChecking] = useState(true);
   const [activeTab, setActiveTab] = useState('fleet');
+  const [sessionError, setSessionError] = useState('');
 
   const check = useCallback(async () => {
     setChecking(true);
     const { status, body } = await apiGet('/whoami');
     setChecking(false);
-    setMe(status === 200 ? body : 'login');
+    setMe(status === 200 && body.mode === 'login' && body.csrf ? body : 'login');
+    setSessionError(status !== 200 && status !== 401 ? `${body.error_class || 'ERROR'}: ${body.message || `HTTP ${status}`}` : '');
   }, []);
 
   useEffect(() => {
@@ -42,15 +44,24 @@ export default function App() {
     apiGet('/whoami').then(({ status, body }) => {
       if (!active) return;
       setChecking(false);
-      setMe(status === 200 ? body : 'login');
+      setMe(status === 200 && body.mode === 'login' && body.csrf ? body : 'login');
+      setSessionError(status !== 200 && status !== 401 ? `${body.error_class || 'ERROR'}: ${body.message || `HTTP ${status}`}` : '');
     });
-    return () => { active = false; };
+    const expired = () => { setMe('login'); setSessionError('NOAUTH: session expired; sign in again'); };
+    window.addEventListener('qihse-session-expired', expired);
+    return () => { active = false; window.removeEventListener('qihse-session-expired', expired); };
   }, []);
 
   const logout = async () => {
-    if (me && me !== 'login') await apiPost('/logout', {}, me.csrf);
+    const csrf = me && me !== 'login' ? me.csrf : null;
     setMe('login');
-    check();
+    setSessionError('');
+    if (csrf) {
+      const { status, body } = await apiPost('/logout', {}, csrf);
+      if (status !== 200 || apiError(body)) {
+        setSessionError(`Logout request failed: ${apiError(body) || `HTTP ${status}`}`);
+      }
+    }
   };
 
   const tabs = [
@@ -71,12 +82,11 @@ export default function App() {
     return <div className="login-wrap"><div className="card login-card">Checking bridge…</div></div>;
   }
 
-  // Login wall exists only in --require-login mode; the default
-  // operator-context bridge serves the dashboard straight away.
   if (me === 'login') {
     return (
       <>
         <Frame />
+        {sessionError && <div role="alert" className="form-error">{sessionError}</div>}
         <LoginView onLoggedIn={check} />
       </>
     );

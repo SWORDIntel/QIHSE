@@ -18,18 +18,22 @@ export default function RecordsView() {
 
   const loadCensus = async () => {
     const { status, body } = await apiGet('/records/census');
-    if (status !== 200) { setError(`HTTP ${status}`); return; }
-    setError(apiError(body) || '');
-    setCensus(body);
+    const err = apiError(body) || (status !== 200 ? `HTTP ${status}` : '');
+    setError(err);
+    setCensus(err ? null : body);
+    if (err) { setFamily(null); setKeys(null); setSelected(null); setDetail(null); }
   };
 
   const openFamily = async (prefix) => {
     setFamily(prefix);
+    setKeys(null);
     setSelected(null);
     setDetail(null);
     const pattern = prefix === '(bare)' ? '*' : `${prefix}:*`;
     const { status, body } = await apiGet(`/keys?pattern=${encodeURIComponent(pattern)}`);
-    if (status === 200) setKeys(body);
+    const err = apiError(body) || (status !== 200 ? `HTTP ${status}` : '');
+    setError(err);
+    setKeys(err ? null : body);
   };
 
   const openKey = async (name) => {
@@ -37,7 +41,9 @@ export default function RecordsView() {
     setDetail(null);
     setShowHex(false);
     const { status, body } = await apiGet(`/key?name=${encodeURIComponent(name)}`);
-    if (status === 200) setDetail(body);
+    const err = apiError(body) || (status !== 200 ? `HTTP ${status}` : '');
+    setError(err);
+    setDetail(err ? null : body);
   };
 
   return (
@@ -82,10 +88,10 @@ export default function RecordsView() {
           {keys && keys.truncated && (
             <div className="form-error">Truncated — many records; refine in Keyspace with a pattern</div>
           )}
-          <table className="data-table">
+          {keys ? <table className="data-table">
             <thead><tr><th>key</th><th>node</th></tr></thead>
             <tbody>
-              {(keys?.keys || []).map((k) => (
+              {keys.keys.map((k) => (
                 <tr key={`${k.node}:${k.key}`}
                     className={selected === k.key ? 'row-selected' : ''}
                     style={{ cursor: 'pointer' }} onClick={() => openKey(k.key)}>
@@ -94,7 +100,7 @@ export default function RecordsView() {
                 </tr>
               ))}
             </tbody>
-          </table>
+          </table> : <p className="muted-copy">{error ? 'Family listing unavailable' : 'Loading family…'}</p>}
         </section>
       )}
 
@@ -109,7 +115,8 @@ export default function RecordsView() {
               </button>
             )}
           </div>
-          {!detail && <p className="muted-copy">Loading…</p>}
+          {error && <div role="alert" className="form-error">{error}</div>}
+          {!detail && !error && <p className="muted-copy">Loading…</p>}
           {detail && (
             <>
               {apiError(detail) && <div className="form-error">{apiError(detail)}</div>}

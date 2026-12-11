@@ -6,7 +6,7 @@ import { getAssertion } from '../webauthn.js';
 // Two-factor login: QIHSE password (knowledge, one PBKDF2 exchange on
 // the server — expect seconds) + YubiKey touch with PIN (possession).
 export default function LoginView({ onLoggedIn }) {
-  const [username, setUsername] = useState('GODMODE_OP');
+  const [username, setUsername] = useState('');
   const [password, setPassword] = useState('');
   const [phase, setPhase] = useState('password'); // password | touch | done
   const [busy, setBusy] = useState(false);
@@ -30,17 +30,17 @@ export default function LoginView({ onLoggedIn }) {
     setCsrf(body.csrf || '');
     if (body.status === 'webauthn_required') {
       setPhase('touch');
-      runCeremony();
+      runCeremony(body.csrf);
     } else {
       onLoggedIn();
     }
   };
 
-  const runCeremony = async () => {
+  const runCeremony = async (token = csrf) => {
     setError('');
     setBusy(true);
     try {
-      const begin = await apiPost('/webauthn/begin', { purpose: 'login' }, csrf);
+      const begin = await apiPost('/webauthn/begin', { purpose: 'login' }, token);
       if (begin.status !== 200) {
         setError(`${begin.body.error_class || 'ERROR'}: ${begin.body.message || ''}`);
         setBusy(false);
@@ -48,7 +48,7 @@ export default function LoginView({ onLoggedIn }) {
       }
       const credential = await getAssertion(begin.body);
       const done = await apiPost('/webauthn/complete',
-        { purpose: 'login', credential }, csrf);
+        { purpose: 'login', credential }, token);
       setBusy(false);
       if (done.status === 200 && done.body.ok) {
         setPhase('done');

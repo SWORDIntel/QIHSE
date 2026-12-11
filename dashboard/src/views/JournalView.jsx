@@ -16,11 +16,9 @@ export default function JournalView() {
     setBusy(true);
     const { status, body } = await apiGet(`/journal?cursor=${c}&count=20`);
     setBusy(false);
-    if (status !== 200) { setError(`HTTP ${status}`); return; }
-    const err = apiError(body);
-    if (err) { setError(err); return; }
-    setError('');
-    setData(body);
+    const err = apiError(body) || (status !== 200 ? `HTTP ${status}` : '');
+    setError(err);
+    setData(err ? null : body);
   };
 
   const entries = data?.entries || [];

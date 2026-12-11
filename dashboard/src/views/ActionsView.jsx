@@ -11,6 +11,7 @@ export default function ActionsView({ me, csrf }) {
   const [armed, setArmed] = useState(false);
   const [action, setAction] = useState(null);
   const [args, setArgs] = useState({});
+  const [preparedArgs, setPreparedArgs] = useState(null);
   const [stage, setStage] = useState('form');   // form | confirm | dispatching
   const [result, setResult] = useState(null);
   const [error, setError] = useState('');
@@ -60,8 +61,12 @@ export default function ActionsView({ me, csrf }) {
 
   const beginConfirm = async () => {
     setError('');
+    const submittedArgs = Object.fromEntries(action.args
+      .filter((arg) => arg.required !== false || (args[arg.name] ?? '') !== '')
+      .map((arg) => [arg.name, args[arg.name] ?? '']));
+    setPreparedArgs(submittedArgs);
     const { status, body } = await apiPost('/webauthn/begin',
-      { purpose: 'action', action: action.name, args }, csrf);
+      { purpose: 'action', action: action.name, args: submittedArgs }, csrf);
     if (status !== 200) {
       setError(`${body.error_class || 'ERROR'}: ${body.message || ''}`);
       return;
@@ -88,7 +93,7 @@ export default function ActionsView({ me, csrf }) {
   const dispatch = async () => {
     setStage('dispatching');
     const { status, body } = await apiPost('/action',
-      { action: action.name, args, dispatch_token: token }, csrf);
+      { action: action.name, args: preparedArgs, dispatch_token: token }, csrf);
     setStage('form');
     if (status !== 200) {
       setError(`HTTP ${status}: ${body.error_class || ''} ${body.message || ''}`);

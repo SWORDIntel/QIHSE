@@ -19,24 +19,30 @@ export default function KeyspaceView() {
   const [channels, setChannels] = useState(null);
 
   const run = async (p = pattern) => {
+    setSelected(null);
+    setDetail(null);
+    setListing(null);
     const q = `?pattern=${encodeURIComponent(p)}${node ? `&node=${node}` : ''}`;
     const { status, body } = await apiGet(`/keys${q}`);
-    if (status !== 200) { setError(`HTTP ${status}`); return; }
-    const err = apiError(body);
-    setError(err || '');
-    setListing(body);
+    const err = apiError(body) || (status !== 200 ? `HTTP ${status}` : '');
+    setError(err);
+    setListing(err ? null : body);
   };
 
   const loadChannels = async () => {
     const { status, body } = await apiGet('/pubsub');
-    if (status === 200) setChannels(body.channels || []);
+    const err = apiError(body) || (status !== 200 ? `HTTP ${status}` : '');
+    setError(err);
+    setChannels(err ? null : body.channels || []);
   };
 
   const openKey = async (name) => {
     setSelected(name);
     setDetail(null);
     const { status, body } = await apiGet(`/key?name=${encodeURIComponent(name)}`);
-    if (status === 200) setDetail(body);
+    const err = apiError(body) || (status !== 200 ? `HTTP ${status}` : '');
+    setError(err);
+    setDetail(err ? null : body);
   };
 
   return (
@@ -97,7 +103,8 @@ export default function KeyspaceView() {
           <div className="section-heading">
             <div><span className="section-kicker">Key</span><h2><code>{selected}</code></h2></div>
           </div>
-          {!detail && <p className="muted-copy">Loading…</p>}
+          {error && <div role="alert" className="form-error">{error}</div>}
+          {!detail && !error && <p className="muted-copy">Loading…</p>}
           {detail && (
             <>
               {apiError(detail) && <div className="form-error">{apiError(detail)}</div>}

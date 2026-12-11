@@ -1,5 +1,3 @@
-import { useEffect, useState } from 'react';
-import { apiGet } from '../api.js';
 import { usePoll } from './usePoll.js';
 
 export function NodeTable({ overview }) {
@@ -11,7 +9,7 @@ export function NodeTable({ overview }) {
         <div><dt>cluster_state</dt><dd>{cluster.cluster_state ?? '—'}</dd></div>
         <div><dt>slots assigned</dt><dd>{cluster.cluster_slots_assigned ?? '—'}</dd></div>
         <div><dt>slots ok</dt><dd>{cluster.cluster_slots_ok ?? '—'}</dd></div>
-        <div><dt>known nodes</dt><dd>{cluster.cluster_known_nodes ?? nodes.length}</dd></div>
+        <div><dt>known nodes</dt><dd>{cluster.cluster_known_nodes ?? '—'}</dd></div>
         <div><dt>current epoch</dt><dd>{cluster.cluster_current_epoch ?? '—'}</dd></div>
       </div>
       <table className="data-table">
@@ -49,20 +47,6 @@ export function NodeTable({ overview }) {
 
 export default function FleetView() {
   const { data, error, loading } = usePoll('/overview', 3000);
-  const [events, setEvents] = useState([]);
-
-  useEffect(() => {
-    let cancelled = false;
-    const tick = async () => {
-      const { status, body } = await apiGet('/log?limit=10');
-      if (!cancelled && status === 200) {
-        setEvents((body.log || []).slice(-10).reverse());
-      }
-    };
-    tick();
-    const iv = setInterval(tick, 4000);
-    return () => { cancelled = true; clearInterval(iv); };
-  }, []);
 
   return (
     <>
@@ -71,32 +55,15 @@ export default function FleetView() {
           <div><span className="section-kicker">Fleet</span><h2>Per-node state</h2></div>
           <span className="live-label">
             <span className={`dot ${data ? 'ok' : 'warn'}`} />
-            {data && !error ? `live · 3s poll${data.nodes ? ` · ${data.nodes.length} nodes` : ''}` : 'connecting…'}
+            {error ? 'unavailable' : data ? `live · 3s poll${data.nodes ? ` · ${data.nodes.length} nodes` : ''}` : 'connecting…'}
           </span>
         </div>
         {error && <div className="form-error">{error}</div>}
         {data ? <NodeTable overview={data} /> : (
-          <p className="muted-copy">{loading ? 'Polling fleet…' : 'No data'}</p>
+          <p className="muted-copy">{loading ? 'Polling fleet…' : error ? 'Fleet data unavailable' : 'No data'}</p>
         )}
       </section>
 
-      <section className="card tab-card">
-        <div className="section-heading">
-          <div><span className="section-kicker">Bridge</span><h2>Recent events</h2></div>
-        </div>
-        <div className="recent-events">
-          {events.map((e, i) => (
-            <div className="re-line" key={`${e.ts}-${i}`}>
-              <span className="re-kind">{e.kind}</span>
-              <span className="re-ts">
-                {new Date(e.ts * 1000).toLocaleTimeString([], { hour12: false })}
-              </span>
-              <span>{e.msg}</span>
-            </div>
-          ))}
-          {!events.length && <p className="muted-copy">waiting for events…</p>}
-        </div>
-      </section>
     </>
   );
 }

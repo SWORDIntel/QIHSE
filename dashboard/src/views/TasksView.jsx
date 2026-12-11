@@ -14,9 +14,9 @@ export default function TasksView() {
 
   const load = async () => {
     const { status, body } = await apiGet('/tasks');
-    if (status !== 200) { setError(`HTTP ${status}`); return; }
-    setError('');
-    setData(body);
+    const err = apiError(body) || (status !== 200 ? `HTTP ${status}` : '');
+    setError(err);
+    setData(err ? null : body);
   };
 
   return (

@@ -1,0 +1,54 @@
+name: Rust operations API authorization
+
+on:
+  push:
+    paths:
+      - '.github/workflows/rust-operations-api.yml'
+      - 'rust/qihse-rs/**'
+      - 'dashboard/**'
+      - 'portal/src/Qihse.Studio.Client/**'
+      - 'docs/architecture/operations_display_api.md'
+      - 'docs/OPERATIONS_DISPLAY_API_MIGRATION.md'
+      - 'tests/qihse_browser_fixture.c'
+      - 'Makefile'
+      - 'src/**'
+      - 'include/**'
+      - 'vendor/liboqs/**'
+  pull_request:
+    paths:
+      - '.github/workflows/rust-operations-api.yml'
+      - 'rust/qihse-rs/**'
+      - 'dashboard/**'
+      - 'portal/src/Qihse.Studio.Client/**'
+      - 'docs/architecture/operations_display_api.md'
+      - 'docs/OPERATIONS_DISPLAY_API_MIGRATION.md'
+      - 'tests/qihse_browser_fixture.c'
+      - 'Makefile'
+      - 'src/**'
+      - 'include/**'
+      - 'vendor/liboqs/**'
+  workflow_dispatch:
+
+jobs:
+  real-engine-negative:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          submodules: recursive
+      - name: Install build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y build-essential cmake ninja-build pkg-config \
+            libssl-dev liburing-dev libpython3-dev libluajit-5.1-dev \
+            libbpf-dev libxdp-dev libsqlite3-dev zlib1g-dev nlohmann-json3-dev
+      - name: Install repository PQC build dependencies
+        run: |
+          sudo make liboqs
+          sudo ldconfig
+          sudo make oqs-provider
+          sudo ldconfig
+      - name: Fetch locked Rust dependencies
+        run: cargo fetch --locked --manifest-path rust/qihse-rs/Cargo.toml
+      - name: Real-engine v1 authorization gate
+        run: make test-rust-api

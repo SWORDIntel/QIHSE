@@ -10,20 +10,24 @@ export default function ClusterView() {
   const { data, error } = usePoll('/cluster', 5000);
   const [probe, setProbe] = useState('');
   const [groups, setGroups] = useState(null);
+  const [groupError, setGroupError] = useState('');
   const [intros, setIntros] = useState(null);
   const loadIntros = async () => {
     const out = {};
     for (const key of ['qkp', 'bus', 'crl']) {
       const { status, body } = await apiGet(`/introspection/${key}`);
-      out[key] = status === 200 ? body : { error: `HTTP ${status}` };
+      out[key] = status === 200 ? body : { error: apiError(body) || `HTTP ${status}` };
       const err = status === 200 ? apiError(body) : '';
       if (err) out[key] = { error: err };
     }
     setIntros(out);
   };
   const loadGroups = async () => {
+    setGroups(null);
     const { status, body } = await apiGet('/cluster/groups');
-    if (status === 200) setGroups(body.groups || []);
+    const err = apiError(body) || (status !== 200 ? `HTTP ${status}` : '');
+    setGroupError(err);
+    setGroups(err ? null : body.groups || []);
   };
   const topology = data?.topology || {};
   const owners = data?.owners || {};
@@ -95,6 +99,7 @@ export default function ClusterView() {
           <div><span className="section-kicker">Cluster</span><h2>Group broadcast</h2></div>
         </div>
         <button className="ghost-btn" onClick={loadGroups}>Load groups</button>
+        {groupError && <div role="alert" className="form-error">{groupError}</div>}
         {groups && groups.length > 0 && (
           <table className="data-table">
             <thead><tr><th>group</th><th>status</th></tr></thead>
