@@ -45,6 +45,33 @@ Always run the complete suite with the maximum parallelism supported by the Make
 - Put upgrade instructions in one short migration note: compatibility impact, required rebuild or reindex, and the exact command to run. Say explicitly when stored data needs no migration.
 - Prefer a small compatibility adapter and a repeatable migration over a second implementation. Keep ordinary upgrades incremental so local work can be rebased or cherry-picked without a coordinated rewrite.
 
+## SDK exports are a matched header/library pair
+
+A client built against an SDK export (`include/`, `persistence/`, `libqihse.so`)
+MUST load that export's `libqihse.so`. Headers and library from different engine
+vintages are an ABI mismatch, not a configuration choice.
+
+- Rebuilding the engine library makes every existing export stale. Regenerate the
+  export in the same change that rebuilds `libqihse.so`, and state the required
+  client rebuild in the migration note.
+- `LD_LIBRARY_PATH` outranks `DT_RUNPATH`. A client that must stay pinned to its
+  SDK links with `-Wl,--disable-new-dtags` and an absolute rpath (`DT_RPATH`);
+  otherwise the loader silently pairs it with whichever `libqihse.so` the
+  environment names.
+- Treat any change to a public struct consumed by clients (RESP server config,
+  controller config, QKP config) as a client-visible ABI change even when every
+  symbol still resolves: a stale client fails inside its own configuration or
+  handshake, not at link or load time, so nothing names the real cause.
+
+Incident (2026-12-10, KEYSTONE DIRECTEYE QKP fixture): the reported failure was
+a KEYSTONE build defect — a non-QIHSE `keystone_directeye.o` stub relinked into
+the QIHSE test because make did not track compile-flag changes. No engine
+defect was found and no engine change was needed. Rebuilding that test against
+the 2026-11-15 export while `LD_LIBRARY_PATH` selected the live library then
+failed at the consumer's `config` stage (the fixture RESP server port is the
+only value it reads through the RESP API); the identical binary passed against
+the export's own library.
+
 <!-- START: RELATIVE_PATHS_RULE -->
 ## Path Resolution Policy (this QIHSE repository only)
 > **CRITICAL RULE**: This policy applies ONLY to code, configuration, scripts, and
