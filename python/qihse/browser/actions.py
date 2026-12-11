@@ -29,6 +29,7 @@ CONSISTENCY_CLASSES = {"LOCAL", "EVENTUAL", "CAUSAL", "QUORUM", "LINEARIZABLE"}
 
 _HOST_RE = re.compile(r"^[A-Za-z0-9._-]+$")
 _HEX32_RE = re.compile(r"^[0-9a-fA-F]{32}$")
+_DECIMAL_RE = re.compile(r"^(0|[1-9][0-9]*)$")
 
 
 class ActionError(Exception):
@@ -135,8 +136,12 @@ def _node_revoke(fleet, args):
 
 def _lease_renew(fleet, args):
     lease = _str_arg(args, "lease_id", 256)
-    return (f"FEDERATION LEASE.RENEW {lease}",
-            ["FEDERATION", "LEASE.RENEW", lease])
+    ttl = _int_arg(args, "ttl_ms", 1, 86400000)
+    generation = _str_arg(args, "expected_generation", 20, _DECIMAL_RE)
+    if int(generation) < 1 or int(generation) >= (1 << 64) - 1:
+        raise ActionError("BAD_ARG", "invalid lease renewal bounds")
+    return (f"FEDERATION LEASE.RENEW {lease} {ttl} {generation}",
+            ["FEDERATION", "LEASE.RENEW", lease, str(ttl), generation])
 
 
 def _ns_register(fleet, args):
@@ -168,7 +173,9 @@ REGISTRY: dict[str, Action] = {
                [{"name": "lease_id", "type": "string"}],
                _lease_release),
         Action("lease_renew", "Renew a federation lease",
-               [{"name": "lease_id", "type": "string"}],
+               [{"name": "lease_id", "type": "string"},
+                {"name": "ttl_ms", "type": "int"},
+                {"name": "expected_generation", "type": "string"}],
                _lease_renew),
         Action("fed_state", "Set federation state",
                [{"name": "state", "type": "enum", "values": sorted(FEDERATION_STATES)}],

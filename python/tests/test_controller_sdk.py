@@ -680,8 +680,8 @@ class TestWireShapesMatchCClient(unittest.TestCase):
              (b"FEDERATION", b"LEASE.ACQUIRE", b"ns", b"r1", b"7", b"60000")),
             (lambda c: c.lease_read("L1"),
              (b"FEDERATION", b"LEASE.READ", b"L1")),
-            (lambda c: c.lease_renew("L1", 120000),
-             (b"FEDERATION", b"LEASE.RENEW", b"L1", b"120000")),
+            (lambda c: c.lease_renew("L1", 120000, 1),
+             (b"FEDERATION", b"LEASE.RENEW", b"L1", b"120000", b"1")),
             (lambda c: c.lease_release("L1"),
              (b"FEDERATION", b"LEASE.RELEASE", b"L1")),
             (lambda c: c.epoch_next(), (b"FEDERATION", b"EPOCH.NEXT")),
@@ -1265,7 +1265,7 @@ class TestControllerE2E(unittest.TestCase):
         record = c.lease_read(lease_id)
         self.assertEqual(len(record), 5)
         self.assertEqual(record[0].as_bytes(), b"vm-1")
-        self.assertTrue(c.lease_renew(lease_id, 120000).is_ok())
+        self.assertTrue(c.lease_renew(lease_id, 120000, record[3].as_int()).is_ok())
         self.assertTrue(c.lease_release(lease_id).is_ok())
 
         # Event journal + resumable watch (stateful cursor handling).

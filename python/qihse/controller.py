@@ -1332,9 +1332,17 @@ class Controller:
         fencing_epoch, generation, expires_hlc_physical]."""
         return self._fed("LEASE.READ", lease_id)
 
-    def lease_renew(self, lease_id: str, expires_ms: int) -> Reply:
-        """FEDERATION LEASE.RENEW — +OK."""
-        return self._fed("LEASE.RENEW", lease_id, _u64(expires_ms, "expires_ms"))
+    def lease_renew(self, lease_id: str, ttl_ms: int, expected_generation: int) -> Reply:
+        """FEDERATION LEASE.RENEW — bind the holder's observed generation."""
+        ttl_text = _u64(ttl_ms, "ttl_ms")
+        generation_text = _u64(expected_generation, "expected_generation")
+        ttl = int(ttl_text)
+        generation = int(generation_text)
+        if ttl == 0 or ttl > 86400000:
+            raise ValueError("ttl_ms must be between 1 and 86400000")
+        if generation == 0 or generation == (1 << 64) - 1:
+            raise ValueError("expected_generation must be positive and below UINT64_MAX")
+        return self._fed("LEASE.RENEW", lease_id, ttl, generation)
 
     def lease_release(self, lease_id: str) -> Reply:
         """FEDERATION LEASE.RELEASE — +OK."""
