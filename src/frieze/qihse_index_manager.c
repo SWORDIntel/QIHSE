@@ -41,7 +41,10 @@ qihse_index_manager_t* qihse_index_manager_create(void) {
     if (!m) return NULL;
     m->head = NULL;
     m->count = 0;
-    pthread_rwlock_init(&m->lock, NULL);
+    if (pthread_rwlock_init(&m->lock, NULL) != 0) {
+        free(m);
+        return NULL;
+    }
     return m;
 }
 
