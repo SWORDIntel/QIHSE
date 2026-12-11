@@ -41,7 +41,10 @@ qihse_index_manager_t* qihse_index_manager_create(void) {
     if (!m) return NULL;
     m->head = NULL;
     m->count = 0;
-    pthread_rwlock_init(&m->lock, NULL);
+    if (pthread_rwlock_init(&m->lock, NULL) != 0) {
+        free(m);
+        return NULL;
+    }
     return m;
 }
 
@@ -72,6 +75,10 @@ static qihse_index_t* index_alloc(const char* name,
                                   qihse_index_type_t type,
                                   const qihse_idx_col_def_t* cols,
                                   size_t ncol) {
+    /* Public registration accepts caller-owned column metadata. Refuse
+     * inconsistent pointers and multiplication overflow before memcpy. */
+    if (ncol > 0u && (!cols || ncol > SIZE_MAX / sizeof(*cols)))
+        return NULL;
     qihse_index_t* idx = (qihse_index_t*)calloc(1, sizeof(*idx));
     if (!idx) return NULL;
     strncpy(idx->name, name ? name : "", sizeof(idx->name) - 1);
@@ -197,7 +204,13 @@ bool qihse_index_manager_drop(qihse_index_manager_t* mgr, const char* name) {
 
 size_t qihse_index_manager_count(const qihse_index_manager_t* mgr) {
     if (!mgr) return 0;
-    return mgr->count;
+    /* Registry inserts/drops mutate count under the rwlock. Reading it
+     * without the same lock is a C data race, not a harmless stale count. */
+    qihse_index_manager_t* m = (qihse_index_manager_t*)mgr;
+    pthread_rwlock_rdlock(&m->lock);
+    size_t count = m->count;
+    pthread_rwlock_unlock(&m->lock);
+    return count;
 }
 
 size_t qihse_index_manager_bytes(const qihse_index_manager_t* mgr) {
@@ -264,7 +277,11 @@ bool qihse_index_insert(qihse_index_t* idx,
                         const void* const* col_values,
                         const size_t* col_lens,
                         size_t ncol) {
-    if (!idx || !col_values) return false;
+    if (!idx || ncol != idx->ncol || (ncol && (!col_values || !col_lens)))
+        return false;
+    for (size_t i = 0; i < ncol; i++) {
+        if (!col_values[i]) return false;
+    }
     (void)col_types;
 
     switch (idx->type) {
@@ -313,7 +330,11 @@ bool qihse_index_delete(qihse_index_t* idx,
                         const void* const* col_values,
                         const size_t* col_lens,
                         size_t ncol) {
-    if (!idx || !col_values) return false;
+    if (!idx || ncol != idx->ncol || (ncol && (!col_values || !col_lens)))
+        return false;
+    for (size_t i = 0; i < ncol; i++) {
+        if (!col_values[i]) return false;
+    }
 
     (void)col_types;
     switch (idx->type) {
@@ -352,6 +373,23 @@ bool qihse_index_delete(qihse_index_t* idx,
     }
 }
 
+/* The manager feeds one caller row to multiple index schemas. If any
+ * registration disagrees on arity or a column is NULL, refuse BEFORE touching
+ * the first index. Runtime insertion/allocation failures can still leave a
+ * prefix applied; this is a preflight guard, not a transaction manager. */
+static bool manager_row_preflight(const qihse_index_manager_t* mgr,
+                                  const void* const* col_values,
+                                  const size_t* col_lens, size_t ncol) {
+    if (ncol && (!col_values || !col_lens)) return false;
+    for (size_t i = 0; i < ncol; i++) {
+        if (!col_values[i]) return false;
+    }
+    for (const qihse_index_t* cur = mgr->head; cur; cur = cur->next) {
+        if (cur->ncol != ncol) return false;
+    }
+    return true;
+}
+
 bool qihse_index_manager_insert_row(qihse_index_manager_t* mgr,
                                     uint64_t row_id,
                                     const qihse_idx_col_type_t* col_types,
@@ -360,6 +398,10 @@ bool qihse_index_manager_insert_row(qihse_index_manager_t* mgr,
                                     size_t ncol) {
     if (!mgr) return false;
     pthread_rwlock_rdlock(&mgr->lock);
+    if (!manager_row_preflight(mgr, col_values, col_lens, ncol)) {
+        pthread_rwlock_unlock(&mgr->lock);
+        return false;
+    }
     bool ok = true;
     for (qihse_index_t* cur = mgr->head; cur; cur = cur->next) {
         if (!qihse_index_insert(cur, row_id, col_types, col_values, col_lens, ncol))
@@ -377,6 +419,10 @@ bool qihse_index_manager_delete_row(qihse_index_manager_t* mgr,
                                     size_t ncol) {
     if (!mgr) return false;
     pthread_rwlock_rdlock(&mgr->lock);
+    if (!manager_row_preflight(mgr, col_values, col_lens, ncol)) {
+        pthread_rwlock_unlock(&mgr->lock);
+        return false;
+    }
     bool ok = true;
     for (qihse_index_t* cur = mgr->head; cur; cur = cur->next) {
         if (!qihse_index_delete(cur, row_id, col_types, col_values, col_lens, ncol))
@@ -421,6 +467,12 @@ bool qihse_index_bulk_load(qihse_index_t* idx,
         return false;
     if (nrows == 0u) return true;
     if (!row_ids || !keys || !key_lens) return false;
+    /* Validate the entire caller-supplied set before touching an index.
+     * qsort/BTREE must never call memcmp on NULL keys, and a malformed
+     * later row must not leave a partly inserted earlier prefix. */
+    for (size_t i = 0; i < nrows; i++) {
+        if (!keys[i]) return false;
+    }
 
     /* HASH bulk load is an ordinary series of hash inserts. The old code
      * called qihse_btree_insert(idx->btree) here even for HASH, where btree
@@ -429,7 +481,7 @@ bool qihse_index_bulk_load(qihse_index_t* idx,
     if (idx->type == QIHSE_INDEX_HASH) {
         if (!idx->hash) return false;
         for (size_t i = 0; i < nrows; i++) {
-            if (!keys[i] || !qihse_hash_index_insert(
+            if (!qihse_hash_index_insert(
                     idx->hash, keys[i], key_lens[i], row_ids[i]))
                 return false;
         }
