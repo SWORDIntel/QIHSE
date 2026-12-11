@@ -72,6 +72,10 @@ static qihse_index_t* index_alloc(const char* name,
                                   qihse_index_type_t type,
                                   const qihse_idx_col_def_t* cols,
                                   size_t ncol) {
+    /* Public registration accepts caller-owned column metadata. Refuse
+     * inconsistent pointers and multiplication overflow before memcpy. */
+    if (ncol > 0u && (!cols || ncol > SIZE_MAX / sizeof(*cols)))
+        return NULL;
     qihse_index_t* idx = (qihse_index_t*)calloc(1, sizeof(*idx));
     if (!idx) return NULL;
     strncpy(idx->name, name ? name : "", sizeof(idx->name) - 1);
@@ -421,6 +425,12 @@ bool qihse_index_bulk_load(qihse_index_t* idx,
         return false;
     if (nrows == 0u) return true;
     if (!row_ids || !keys || !key_lens) return false;
+    /* Validate the entire caller-supplied set before touching an index.
+     * qsort/BTREE must never call memcmp on NULL keys, and a malformed
+     * later row must not leave a partly inserted earlier prefix. */
+    for (size_t i = 0; i < nrows; i++) {
+        if (!keys[i]) return false;
+    }
 
     /* HASH bulk load is an ordinary series of hash inserts. The old code
      * called qihse_btree_insert(idx->btree) here even for HASH, where btree
@@ -429,7 +439,7 @@ bool qihse_index_bulk_load(qihse_index_t* idx,
     if (idx->type == QIHSE_INDEX_HASH) {
         if (!idx->hash) return false;
         for (size_t i = 0; i < nrows; i++) {
-            if (!keys[i] || !qihse_hash_index_insert(
+            if (!qihse_hash_index_insert(
                     idx->hash, keys[i], key_lens[i], row_ids[i]))
                 return false;
         }
