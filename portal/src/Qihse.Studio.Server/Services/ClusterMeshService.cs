@@ -13,6 +13,7 @@ public class ClusterMeshService : BackgroundService
 {
     private readonly IHubContext<TelemetryHub> _hubContext;
     private readonly ILogger<ClusterMeshService> _logger;
+    private readonly IConfiguration _configuration;
     private List<QihseNodeConfig> _configuredNodes = new();
     private readonly Dictionary<string, QihseRespClient> _clients = new();
     private readonly Dictionary<string, (string Status, double Ping, DateTime LastChecked)> _remoteProbeCache = new();
@@ -50,6 +51,7 @@ public class ClusterMeshService : BackgroundService
     {
         _hubContext = hubContext;
         _logger = logger;
+        _configuration = config;
 
         LoadClusterCredentials();
         InitializeBaselineNodes();
@@ -229,12 +231,17 @@ public class ClusterMeshService : BackgroundService
         return name.ToLowerInvariant();
     }
 
-    private static List<QihseNodeConfig> DiscoverRemoteNodes()
+    private List<QihseNodeConfig> DiscoverRemoteNodes()
     {
         // Only inventory-provided, RFC1918 overlay candidates. Never create
         // fallback machines, voting roles, hard-coded IPs, or hardware claims.
         // An inventory entry is *not* proof of QIHSE membership or health.
-        string[] paths = { "/etc/qihse/inventory.json", "/etc/qihse/cluster.json" };
+        // An operator-controlled inventory directory, not a hard-coded
+        // personal path. Tests can supply a new empty directory instead of
+        // accidentally reading a production host's inventory.
+        string dir = _configuration["Studio:InventoryDirectory"] ?? "/etc/qihse";
+        string[] paths = { Path.Combine(dir, "inventory.json"),
+                           Path.Combine(dir, "cluster.json") };
         foreach (var path in paths)
         {
             if (!File.Exists(path)) continue;
