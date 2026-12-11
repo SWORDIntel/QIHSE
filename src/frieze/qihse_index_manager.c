@@ -201,7 +201,13 @@ bool qihse_index_manager_drop(qihse_index_manager_t* mgr, const char* name) {
 
 size_t qihse_index_manager_count(const qihse_index_manager_t* mgr) {
     if (!mgr) return 0;
-    return mgr->count;
+    /* Registry inserts/drops mutate count under the rwlock. Reading it
+     * without the same lock is a C data race, not a harmless stale count. */
+    qihse_index_manager_t* m = (qihse_index_manager_t*)mgr;
+    pthread_rwlock_rdlock(&m->lock);
+    size_t count = m->count;
+    pthread_rwlock_unlock(&m->lock);
+    return count;
 }
 
 size_t qihse_index_manager_bytes(const qihse_index_manager_t* mgr) {
