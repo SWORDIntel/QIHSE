@@ -1,6 +1,6 @@
 # QIHSE Studio Rust v2 — Project-wide improvements and engineering tricks
 
-> **Status: implementation proposal / backlog, NOT completed code.** Prepared against `main` at `abafeea57a6fbafb3c15a610cbcf345385caaffd` on 2026-12-10. This is an additive design companion to `docs/plans/QIHSE_STUDIO_DISPLAY_ARCHITECTURE.md`, not a replacement for `ROADMAP.md`. No deployment, credential rotation, CT migration or existing data modification is authorized. New API, RPC, service integration and client-facing implementation is **Rust**, not Python. The current C database, federation auth/consensus and durable ownership mechanisms remain authoritative. No new GitHub Actions/CI tooling.
+> **Status: selected stack accepted 2026-12-12; implementation backlog remains incomplete.** [ROADMAP.md — Studio web platform](../../ROADMAP.md#studio-web-platform) is authoritative for the React/TypeScript/Vite + Rust/Axum/Tokio decision, HTTP/SSE/WebSocket choices, resource measurements and S0–S5 migration gates. The original cross-project backlog was prepared against `main` at `abafeea57a6fbafb3c15a610cbcf345385caaffd` on 2026-12-10; its historical findings and test records are dated evidence, not a fresh status audit. Selecting this stack does not complete the migration or automatically accept every separate engine proposal. New API/service work is Rust; the existing C database, native security and durable ownership remain authoritative. No deployment, credential rotation, CT migration, stored-data change or new GitHub Actions is authorized by this documentation decision.
 
 ## Bug-sweep implementation status (2026-12-10)
 
@@ -49,9 +49,9 @@ These are separate reviewable PRs to keep native changes out of the Studio migra
 
 ---
 
-## Decision: rewrite Studio (B), not the legacy browser (A)
+## Delivery target: consolidate Studio with the Rust operations service
 
-Target `portal/src/Qihse.Studio.Server` (ASP.NET Core 8 / SignalR) for a Rust-native API; retain the React/Vite TypeScript client at `portal/src/Qihse.Studio.Client`. Keep `python/qihse/browser` + `dashboard/` available as a security/behaviour reference and fallback until the Rust Studio passes *equivalent* negative-auth tests and the frontend has been migrated. Do not rewrite the existing C QIHSE engine just to build an operations UI.
+Replace the Studio ASP.NET/SignalR host with the selected Axum/Tokio service while retaining the React/Vite TypeScript client at `portal/src/Qihse.Studio.Client`. Reuse the existing Rust browser/operations principal, session, WebAuthn, CSRF, domain and test-fixture work; move HTTP and streaming onto the maintained async framework. The existing threaded Rust HTTP adapter and partial `/api/v1` implementation are migration inputs, not completed Studio parity. Keep the legacy hosts available for required capabilities and rollback until S0–S5 are satisfied, then retire superseded services while preserving independent SDK/CLI consumers. Lower service resource use must be measured with equivalent features and authorization. The current C engine remains in place.
 
 ### Observations from current code, separated from proposals
 
