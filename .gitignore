@@ -6,6 +6,8 @@
 *.a
 *.egg-info/
 bin/
+!/rust/qihse-rs/src/bin/
+!/rust/qihse-rs/src/bin/*.rs
 lib/
 /qihse-server
 /qihse_keygen
@@ -219,3 +221,6 @@ rust/*/target/
 /artifacts/
 /dashboard/dist-v1/
 /codegraph-chunked-tests-*/
+
+# Vendored node_modules restored by npm install (see qql-grammar/package.json)
+/qql-grammar/node_modules/
