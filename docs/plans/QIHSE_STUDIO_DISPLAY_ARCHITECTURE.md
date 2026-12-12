@@ -1,11 +1,11 @@
-# QIHSE Studio: Next-Gen Real-Time Display & Control Architecture
+# QIHSE Studio — Historical ASP.NET Display Architecture
 
-> **Architecture direction update (2026-12-10):** The ASP.NET Core/SignalR material below documents the existing Studio prototype and its original design. The proposed replacement is a **Rust-native Studio v2 backend**, retaining the React client and QIHSE's existing C security/storage authority. The code-linked enhancement and migration programme is [QIHSE_STUDIO_RUST_V2_PROJECTWIDE_ENHANCEMENTS.md](QIHSE_STUDIO_RUST_V2_PROJECTWIDE_ENHANCEMENTS.md). No Rust Studio service is claimed as implemented by this note; current deployed authentication remains a separate urgent security concern.
+> **Accepted replacement architecture (2026-12-12):** [ROADMAP.md — Studio web platform](../../ROADMAP.md#studio-web-platform) selects **React/TypeScript/Vite + Rust/Axum/Tokio**, versioned HTTP APIs, SSE updates and WebSockets where bidirectional features require them. The existing C engine remains authoritative. Lower server resource use is a measured objective; the Rust service and frontend migration remain incomplete. This document preserves the ASP.NET/SignalR prototype's original design and dated claims; it is not a current deployment, benchmark or feature-completeness statement. See the [Rust enhancement design](QIHSE_STUDIO_RUST_V2_PROJECTWIDE_ENHANCEMENTS.md) for supporting detail.
 
 > **Roadmap authority:** [ROADMAP.md](../../ROADMAP.md) is the sole authority for delivery status, remaining work, sequencing and acceptance. This file retains supporting design, acceptance criteria and dated evidence; historical status labels below are not an independent current checklist. Consolidated 2026-11-07.
 
-> **Status:** supporting architecture; implemented scope is tracked under master W6, broader coverage under W11.5. Architecture specification for the next-generation QIHSE operations, telemetry, and vector exploration studio.
-> **Role:** Master architectural blueprint for the ASP.NET Core 8 SignalR backend and modern React (TypeScript/Tailwind/shadcn) SPA frontend.
+> **Status:** historical supporting design. Existing prototype scope is tracked under W6; accepted migration sequence and gates are S0–S5 in the master roadmap; broader coverage remains W11.5.
+> **Role:** preserve the ASP.NET Core/SignalR prototype rationale for migration and comparison. Historical listen addresses, dependency versions, security defaults and performance targets below must not be read as current source or deployment evidence.
 > **Cross-reference:** Complements [ROADMAP.md](../../ROADMAP.md) and [docs/plans/ZEN4_ZEN2_HARDWARE_ROADMAP.md](ZEN4_ZEN2_HARDWARE_ROADMAP.md).
 
 ---
