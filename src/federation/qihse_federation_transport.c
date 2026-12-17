@@ -15,6 +15,9 @@
 #include <openssl/ssl.h>
 #include <openssl/x509.h>
 #include <pthread.h>
+#include <errno.h>
+#include <fcntl.h>
+#include <limits.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -24,6 +27,7 @@
 #include <poll.h>
 #include <sys/socket.h>
 #include <sys/time.h>
+#include <time.h>
 #include <unistd.h>
 
 /* ── Server ────────────────────────────────────────────────────────────── */
@@ -605,6 +609,126 @@ qihse_fed_tls_session_t* qihse_federation_tls_connect_to(qihse_fed_tls_server_t*
     }
     }
     return session;
+}
+
+/* ── Bounded, trust-checked control frames ─────────────────────────────── */
+
+static bool control_header_valid(const uint8_t* frame, size_t length) {
+    if (!frame || length < QIHSE_FED_CONTROL_HEADER_BYTES ||
+        length > QIHSE_FED_CONTROL_MAX_FRAME ||
+        memcmp(frame, "QMSC", 4) != 0 || frame[4] != 1 ||
+        frame[5] < 1 || frame[5] > 7 || frame[6] || frame[7]) return false;
+    uint32_t payload = ((uint32_t)frame[8] << 24) | ((uint32_t)frame[9] << 16) |
+                       ((uint32_t)frame[10] << 8) | frame[11];
+    return payload <= 16384u && length == QIHSE_FED_CONTROL_HEADER_BYTES + payload;
+}
+
+static int64_t control_now_ms(void) {
+    struct timespec now;
+    if (clock_gettime(CLOCK_MONOTONIC, &now) != 0) return -1;
+    return (int64_t)now.tv_sec * 1000 + now.tv_nsec / 1000000;
+}
+
+/* SSL owns its fd, but only this operation may use the session while its fd is
+ * temporarily nonblocking. Restore the original flags on every exit path. */
+static qihse_fed_frame_result_t control_exact(SSL* ssl, uint8_t* data,
+                                              size_t length, bool writing,
+                                              int64_t deadline) {
+    size_t done = 0;
+    while (done < length) {
+        if (control_now_ms() >= deadline) return QIHSE_FED_FRAME_TIMEOUT;
+        size_t moved = 0;
+        errno = 0;
+        int rc = writing ? SSL_write_ex(ssl, data + done, length - done, &moved) :
+                           SSL_read_ex(ssl, data + done, length - done, &moved);
+        if (rc == 1) {
+            if (!moved) return QIHSE_FED_FRAME_IO_ERROR;
+            done += moved;
+            continue;
+        }
+        int err = SSL_get_error(ssl, rc);
+        if (err == SSL_ERROR_ZERO_RETURN || (err == SSL_ERROR_SYSCALL && errno == 0))
+            return QIHSE_FED_FRAME_CLOSED;
+        if (err != SSL_ERROR_WANT_READ && err != SSL_ERROR_WANT_WRITE)
+            return QIHSE_FED_FRAME_IO_ERROR;
+        struct pollfd pfd = { .fd = SSL_get_fd(ssl),
+            .events = err == SSL_ERROR_WANT_WRITE ? POLLOUT : POLLIN, .revents = 0 };
+        int pr;
+        do {
+            int64_t remaining = deadline - control_now_ms();
+            if (remaining <= 0) return QIHSE_FED_FRAME_TIMEOUT;
+            pr = poll(&pfd, 1, remaining > INT_MAX ? INT_MAX : (int)remaining);
+        } while (pr < 0 && errno == EINTR);
+        if (pr == 0) return QIHSE_FED_FRAME_TIMEOUT;
+        if (pr < 0 || (pfd.revents & POLLNVAL)) return QIHSE_FED_FRAME_IO_ERROR;
+    }
+    return QIHSE_FED_FRAME_OK;
+}
+
+static qihse_fed_frame_result_t control_open(qihse_fed_tls_session_t* session,
+                                             int timeout_ms, int* fd, int* flags,
+                                             int64_t* deadline) {
+    if (!session || !session->ssl || timeout_ms < 1 || timeout_ms > 10000)
+        return QIHSE_FED_FRAME_INVALID;
+    *deadline = control_now_ms();
+    if (*deadline < 0) return QIHSE_FED_FRAME_IO_ERROR;
+    *deadline += timeout_ms;
+    if (qihse_federation_tls_session_recheck(session, NULL) != QIHSE_PEER_ACCEPT)
+        return QIHSE_FED_FRAME_UNTRUSTED;
+    *fd = SSL_get_fd(session->ssl);
+    if (*fd < 0 || (*flags = fcntl(*fd, F_GETFL)) < 0 ||
+        fcntl(*fd, F_SETFL, *flags | O_NONBLOCK) < 0) return QIHSE_FED_FRAME_IO_ERROR;
+    return QIHSE_FED_FRAME_OK;
+}
+
+qihse_fed_frame_result_t qihse_federation_tls_control_write(
+    qihse_fed_tls_session_t* session, const uint8_t* frame, size_t length,
+    int timeout_ms) {
+    if (!control_header_valid(frame, length)) return QIHSE_FED_FRAME_INVALID;
+    int fd, flags;
+    int64_t deadline;
+    qihse_fed_frame_result_t result = control_open(session, timeout_ms, &fd, &flags, &deadline);
+    if (result != QIHSE_FED_FRAME_OK) return result;
+    result = control_exact(session->ssl, (uint8_t*)frame, length, true, deadline);
+    if (fcntl(fd, F_SETFL, flags) < 0) result = QIHSE_FED_FRAME_IO_ERROR;
+    return result;
+}
+
+qihse_fed_frame_result_t qihse_federation_tls_control_read(
+    qihse_fed_tls_session_t* session, uint8_t* frame, size_t capacity,
+    size_t* out_length, int timeout_ms) {
+    if (out_length) *out_length = 0;
+    if (!frame || !out_length || capacity < QIHSE_FED_CONTROL_MAX_FRAME)
+        return QIHSE_FED_FRAME_INVALID;
+    int fd, flags;
+    int64_t deadline;
+    qihse_fed_frame_result_t result = control_open(session, timeout_ms, &fd, &flags, &deadline);
+    if (result != QIHSE_FED_FRAME_OK) return result;
+    result = control_exact(session->ssl, frame, QIHSE_FED_CONTROL_HEADER_BYTES, false, deadline);
+    if (result == QIHSE_FED_FRAME_OK) {
+        uint32_t payload = ((uint32_t)frame[8] << 24) | ((uint32_t)frame[9] << 16) |
+                           ((uint32_t)frame[10] << 8) | frame[11];
+        size_t length = QIHSE_FED_CONTROL_HEADER_BYTES + (size_t)payload;
+        if (payload > 16384u || length > capacity ||
+            frame[4] != 1 || frame[5] < 1 || frame[5] > 7 ||
+            frame[6] || frame[7] || memcmp(frame, "QMSC", 4) != 0)
+            result = QIHSE_FED_FRAME_INVALID;
+        else {
+            result = control_exact(session->ssl, frame + QIHSE_FED_CONTROL_HEADER_BYTES,
+                                   payload, false, deadline);
+            if (result == QIHSE_FED_FRAME_OK &&
+                qihse_federation_tls_session_recheck(session, NULL) != QIHSE_PEER_ACCEPT)
+                result = QIHSE_FED_FRAME_UNTRUSTED;
+            if (result == QIHSE_FED_FRAME_OK && control_now_ms() > deadline)
+                result = QIHSE_FED_FRAME_TIMEOUT;
+            if (result == QIHSE_FED_FRAME_OK) *out_length = length;
+        }
+    }
+    if (fcntl(fd, F_SETFL, flags) < 0) {
+        *out_length = 0;
+        result = QIHSE_FED_FRAME_IO_ERROR;
+    }
+    return result;
 }
 
 /* ── Replication transport ─────────────────────────────────────────────── */

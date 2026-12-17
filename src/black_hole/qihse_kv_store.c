@@ -272,6 +272,10 @@ static void sst_meta_index_insert(sst_meta_index_t* idx, const char* key,
     size_t j = (size_t)(sst_meta_hash(key) & (idx->cap - 1u));
     while (idx->slots[j].key) {
         if (strcmp(idx->slots[j].key, key) == 0) {
+            if (aimem_durability_test_fail_once("sst-index-update")) {
+                idx->degraded = true;
+                return;
+            }
             idx->slots[j].classification = classification;
             idx->slots[j].sci_compartment = sci_compartment;
             idx->slots[j].expire_time_ms = expire_time_ms;
@@ -589,7 +593,8 @@ typedef enum {
     KV_LOOKUP_ERROR = -1,
     KV_LOOKUP_MISS = 0,
     KV_LOOKUP_LIVE = 1,
-    KV_LOOKUP_DEAD = 2
+    KV_LOOKUP_DEAD = 2,
+    KV_LOOKUP_OVERSIZE = 3
 } kv_lookup_state_t;
 
 typedef struct {
@@ -3974,12 +3979,12 @@ static int sst_fd_get(qihse_kv_store_t* store, const char* dir, int32_t sid) {
  * position-independent so concurrent readers can share the fd. */
 static int disk_record_read_at_limit(int fd, uint64_t offset, kv_disk_record_t* r,
                                      size_t max_val_len, qihse_user_t* search_user,
-                                     const char* search_key) {
+                                     const char* search_key, bool guarded) {
     if (fd < 0 || !r) return -1;
     memset(r, 0, sizeof(*r));
     char hbuf[KV_HEADER_LINE_MAX + 1u];
     ssize_t hn;
-    if (search_user) {
+    if (guarded) {
         /* Do not prefetch value bytes into the header buffer before ACL. */
         size_t used = 0u;
         for (; used < KV_HEADER_LINE_MAX; ++used) {
@@ -4006,24 +4011,39 @@ static int disk_record_read_at_limit(int fd, uint64_t offset, kv_disk_record_t* 
     if (fields < 6) flags = 0u;
     if (fields < KV_SEQ_FIELDS_V4) seq = 0u;
     if (key_len == 0u || key_len > KV_MAX_KEY_LEN || val_len > KV_MAX_VALUE_LEN ||
-        val_len > max_val_len || classif > UINT16_MAX || sci > UINT16_MAX ||
+        classif > UINT16_MAX || sci > UINT16_MAX ||
         (flags & ~KV_ALLOWED_FLAGS) != 0u) return -1;
     if ((flags & KV_FLAG_TOMBSTONE) != 0u && val_len != 0u) return -1;
     /* Search must authorize the authoritative record header before allocating
      * or reading any classified payload; index labels are not authoritative. */
-    if (search_user && (!qihse_auth_user_is_active(search_user) ||
+    if (guarded && ((search_user && !qihse_auth_user_is_active(search_user)) ||
         !qihse_auth_can_access(search_user, (uint16_t)classif, (uint16_t)sci)))
         return 0;
     r->key = (char*)malloc(key_len + 1u);
-    r->val = (char*)malloc(val_len + 1u);
-    if (!r->key || !r->val) { disk_record_free(r); return -1; }
+    if (!r->key) return -1;
     off_t pos = (off_t)offset + (off_t)hlen;
     if (pread(fd, r->key, key_len, pos) != (ssize_t)key_len) { disk_record_free(r); return -1; }
     pos += (off_t)key_len;
     if (search_key && (strlen(search_key) != key_len ||
         memcmp(r->key, search_key, key_len) != 0)) {
+        disk_record_free(r); return -1;
+    }
+    if (guarded && ((flags & KV_FLAG_TOMBSTONE) != 0u ||
+        (expire != 0u && (uint64_t)expire <= current_time_ms()))) {
         disk_record_free(r); return 0;
     }
+    if (val_len > max_val_len) {
+        char term = 0;
+        if (pread(fd, &term, 1u, pos + (off_t)val_len) != 1 || term != '\n') {
+            disk_record_free(r); return -1;
+        }
+        disk_record_free(r);
+        r->classification = (uint16_t)classif;
+        r->sci_compartment = (uint16_t)sci;
+        return 2;
+    }
+    r->val = (char*)malloc(val_len + 1u);
+    if (!r->val) { disk_record_free(r); return -1; }
     if (search_user && aimem_durability_test_fail_once("directeye-search-payload")) {
         disk_record_free(r); return -1;
     }
@@ -4044,7 +4064,7 @@ static int disk_record_read_at_limit(int fd, uint64_t offset, kv_disk_record_t* 
 }
 
 static int disk_record_read_at(int fd, uint64_t offset, kv_disk_record_t* r) {
-    return disk_record_read_at_limit(fd, offset, r, KV_MAX_VALUE_LEN, NULL, NULL);
+    return disk_record_read_at_limit(fd, offset, r, KV_MAX_VALUE_LEN, NULL, NULL, false);
 }
 
 /* Read a single record by (file id, byte offset) as pinpointed by the
@@ -4054,16 +4074,21 @@ static kv_lookup_state_t lookup_one_sstable_limit(qihse_kv_store_t* store, const
                                             const char* key, int32_t sstable_id,
                                             uint64_t offset, kv_lookup_result_t* out,
                                             size_t max_val_len,
-                                            qihse_user_t* search_user) {
+                                            qihse_user_t* search_user, bool guarded) {
     pthread_mutex_lock(&store->sst_fd_lock);
     int fd = sst_fd_get(store, dir, sstable_id);
     int e = errno;
     pthread_mutex_unlock(&store->sst_fd_lock);
-    if (fd < 0) return (e == ENOENT) ? KV_LOOKUP_MISS : KV_LOOKUP_ERROR;
+    if (fd < 0) return (e == ENOENT && !guarded) ? KV_LOOKUP_MISS : KV_LOOKUP_ERROR;
     uint64_t now = current_time_ms();
     kv_disk_record_t r;
     int rc = disk_record_read_at_limit(fd, offset, &r, max_val_len,
-                                       search_user, search_user ? key : NULL);
+                                       search_user, guarded ? key : NULL, guarded);
+    if (rc == 2) {
+        out->classification = r.classification;
+        out->sci_compartment = r.sci_compartment;
+        return KV_LOOKUP_OVERSIZE;
+    }
     if (rc != 1) return (rc < 0) ? KV_LOOKUP_ERROR : KV_LOOKUP_MISS;
     if (strcmp(r.key, key) != 0) { disk_record_free(&r); return KV_LOOKUP_MISS; }
     out->classification = r.classification;
@@ -4083,7 +4108,7 @@ static kv_lookup_state_t lookup_one_sstable(qihse_kv_store_t* store, const char*
                                             const char* key, int32_t sstable_id,
                                             uint64_t offset, kv_lookup_result_t* out) {
     return lookup_one_sstable_limit(store, dir, key, sstable_id, offset, out,
-                                    KV_MAX_VALUE_LEN, NULL);
+                                    KV_MAX_VALUE_LEN, NULL, false);
 }
 
 static kv_lookup_state_t lookup_sstables(qihse_kv_store_t* store, const char* key,
@@ -4123,20 +4148,25 @@ static kv_lookup_state_t lookup_sstables(qihse_kv_store_t* store, const char* ke
     return KV_LOOKUP_MISS;
 }
 
-static kv_lookup_state_t logical_lookup(qihse_kv_store_t* store, const char* key,
-                                        kv_lookup_result_t* out) {
+static kv_lookup_state_t logical_lookup_impl(qihse_kv_store_t* store, const char* key,
+                                             kv_lookup_result_t* out, qihse_user_t* user,
+                                             bool guarded, size_t max_val_len) {
     if (!out) return KV_LOOKUP_ERROR;
     memset(out, 0, sizeof(*out)); out->state = KV_LOOKUP_MISS;
     if (!store || !store->trie || !key) return KV_LOOKUP_ERROR;
     size_t out_size = 0u;
     kv_payload_t* p = (kv_payload_t*)qihse_trinary_trie_search(store->trie, key, &out_size);
     if (p) {
+        if (guarded && ((user && !qihse_auth_user_is_active(user)) ||
+            !qihse_auth_can_access(user, p->classification, p->sci_compartment)))
+            return KV_LOOKUP_MISS;
         out->classification = p->classification;
         out->sci_compartment = p->sci_compartment;
         out->expire_time_ms = p->expire_time_ms;
         out->flags = p->flags;
         out->change_seq = p->change_seq;
         if (payload_is_dead(p, current_time_ms())) { out->state = KV_LOOKUP_DEAD; return out->state; }
+        if (guarded && strlen(p->val) > max_val_len) return KV_LOOKUP_OVERSIZE;
         out->value = strdup(p->val);
         if (!out->value) { out->state = KV_LOOKUP_ERROR; return out->state; }
         out->state = KV_LOOKUP_LIVE; return out->state;
@@ -4145,16 +4175,32 @@ static kv_lookup_state_t logical_lookup(qihse_kv_store_t* store, const char* key
      * the newest copy, so we open just that file instead of scanning them all.
      * When the index is complete (not degraded) an index miss is authoritative:
      * the key is absent from every SSTable. */
+    /* A failed index update can leave an older hit behind. Even an authentic
+     * on-disk header cannot prove that hit is the newest version. */
+    if (guarded && (!store->sst_meta || store->sst_meta->degraded)) {
+        errno = EIO;
+        return KV_LOOKUP_ERROR;
+    }
     if (store->sst_meta && !store->sst_meta->degraded) {
         int32_t sid = -1; uint64_t off = 0u;
         if (sst_meta_index_lookup(store->sst_meta, key, NULL, NULL, NULL, NULL, &sid, &off)) {
             const char* dir = get_qihse_data_dir();
             if (!dir) return KV_LOOKUP_ERROR;
-            return lookup_one_sstable(store, dir, key, sid, off, out);
+            return guarded ? lookup_one_sstable_limit(store, dir, key, sid, off, out,
+                          max_val_len, user, true) : lookup_one_sstable(store, dir, key, sid, off, out);
         }
         return KV_LOOKUP_MISS;
     }
+    /* shortcut: degraded SST metadata index, refuse user reads rather than
+     * materialize unrelated classified records; upgrade when bounded
+     * header-only fallback scanning is available. */
+    if (guarded) { errno = EIO; return KV_LOOKUP_ERROR; }
     return lookup_sstables(store, key, out);
+}
+
+static kv_lookup_state_t logical_lookup(qihse_kv_store_t* store, const char* key,
+                                        kv_lookup_result_t* out) {
+    return logical_lookup_impl(store, key, out, NULL, false, KV_MAX_VALUE_LEN);
 }
 
 /* CT replay must compare equal-version bytes even after TTL expiry. Ordinary
@@ -4413,12 +4459,6 @@ static int sst_foreach_newest_ex(qihse_kv_store_t* store, bool include_tombstone
     }
     sst_meta_index_destroy(seen);
     return 1;
-}
-
-static int sst_foreach_newest(qihse_kv_store_t* store, bool include_tombstones,
-    bool include_expired, kv_sst_record_cb cb, void* ud) {
-    return sst_foreach_newest_ex(store, include_tombstones, include_expired,
-                               false, false, cb, ud);
 }
 
 /* Publish a merged durable SSTable before retiring any inputs. Keep latest
@@ -9529,7 +9569,7 @@ qihse_kv_cas_result_t qihse_kv_compare_set_user(
 }
 
 static char* kv_get_user_impl(qihse_kv_store_t* store, const char* key, qihse_user_t* user) {
-    if (!store || !key) return NULL;
+    if (!store || !key || (user && !qihse_auth_user_is_active(user))) return NULL;
     if (!__atomic_load_n(&store->qdd_ctx, __ATOMIC_ACQUIRE)) {
         /* CAS-publish so concurrent readers (kv_lock read side) can't
          * double-init; the loser frees its context instead of leaking it. */
@@ -9545,7 +9585,7 @@ static char* kv_get_user_impl(qihse_kv_store_t* store, const char* key, qihse_us
         uint64_t h = 14695981039346656037ULL; h = fnv1a64_update(h, key, strlen(key));
         qihse_qdd_report_access(qdd, h, "0.0.0.0");
     }
-    kv_lookup_result_t r; kv_lookup_state_t state = logical_lookup(store, key, &r);
+    kv_lookup_result_t r; kv_lookup_state_t state = logical_lookup_impl(store, key, &r, user, true, KV_MAX_VALUE_LEN);
     if (state != KV_LOOKUP_LIVE || !qihse_auth_can_access(user, r.classification, r.sci_compartment)) {
         lookup_result_free(&r); return NULL;
     }
@@ -9562,17 +9602,48 @@ char* qihse_kv_get_user(qihse_kv_store_t* store, const char* key, qihse_user_t* 
     return value;
 }
 
+qihse_kv_bounded_result_t qihse_kv_get_bounded_user(
+    qihse_kv_store_t* store, const char* key, qihse_user_t* user,
+    size_t max_value_len, char** out_value) {
+    if (!out_value) return QIHSE_KV_BOUNDED_ERROR;
+    *out_value = NULL;
+    if (!store || !key || (user && !qihse_auth_user_is_active(user)))
+        return QIHSE_KV_BOUNDED_ERROR;
+    kv_store_rdlock(store);
+    if (store->recovery_pending || !ct_key_read_ready(store, key)) {
+        kv_store_unlock(store);
+        return QIHSE_KV_BOUNDED_ERROR;
+    }
+    kv_lookup_result_t r;
+    kv_lookup_state_t state = logical_lookup_impl(store, key, &r, user, true,
+                                                  max_value_len);
+    qihse_kv_bounded_result_t result = QIHSE_KV_BOUNDED_ERROR;
+    if (state == KV_LOOKUP_LIVE &&
+        qihse_auth_can_access(user, r.classification, r.sci_compartment)) {
+        *out_value = r.value;
+        r.value = NULL;
+        result = QIHSE_KV_BOUNDED_OK;
+    } else if (state == KV_LOOKUP_OVERSIZE) {
+        result = qihse_auth_can_access(user, r.classification, r.sci_compartment)
+            ? QIHSE_KV_BOUNDED_OVERSIZE : QIHSE_KV_BOUNDED_MISS;
+    } else if (state == KV_LOOKUP_MISS || state == KV_LOOKUP_DEAD) {
+        result = QIHSE_KV_BOUNDED_MISS;
+    }
+    lookup_result_free(&r);
+    kv_store_unlock(store);
+    return result;
+}
+
 bool qihse_kv_meta_user(qihse_kv_store_t* store, const char* key,
                         qihse_user_t* user, qihse_kv_record_meta_t* out) {
-    if (!store || !key || !out) return false;
+    if (!store || !key || !out || (user && !qihse_auth_user_is_active(user))) return false;
     kv_store_rdlock(store);
     if (store->recovery_pending || !ct_key_read_ready(store, key)) { kv_store_unlock(store); return false; }
     memset(out, 0, sizeof(*out));
-    /* Same lookup and same authorization gate as the value path; the value
-     * is materialized by the lookup and freed here without ever leaving
-     * this function. Miss/expired/not-cleared remain indistinguishable. */
+    /* Denied memtable/SST values are never copied before the authorization
+     * check. A permitted value is still materialized for this metadata API. */
     kv_lookup_result_t r;
-    kv_lookup_state_t state = logical_lookup(store, key, &r);
+    kv_lookup_state_t state = logical_lookup_impl(store, key, &r, user, true, KV_MAX_VALUE_LEN);
     bool ok = state == KV_LOOKUP_LIVE &&
               qihse_auth_can_access(user, r.classification, r.sci_compartment);
     if (ok) {
@@ -10664,29 +10735,21 @@ static bool foreach_user_cb(const char* key, void* value, size_t value_size, voi
     return foreach_user_deliver(ctx, key, p->val, p->classification, p->sci_compartment);
 }
 
-static bool foreach_sst_emit_cb(const char* key, const kv_disk_record_t* r, void* ud) {
-    foreach_user_ctx_t* ctx = (foreach_user_ctx_t*)ud;
-    if (!ctx || !key || !r) return false;
-    if (ctx->prefix && strncmp(key, ctx->prefix, ctx->prefix_len) != 0) return true;
-    if (!foreach_label_allowed(ctx, r->classification, r->sci_compartment)) return true;
-    if (!qihse_auth_can_access(ctx->user, r->classification, r->sci_compartment)) return true;
-    return foreach_user_deliver(ctx, key, r->val, r->classification, r->sci_compartment);
-}
-
-/* Prefix reads use the existing exact SST metadata index to locate candidate
- * records.  Scan keys in RAM, then read only matching records by pinned file
- * offset.  The index is not an authorization source: check the classification
+/* User enumerations use the existing exact SST metadata index to locate
+ * candidate records. Scan keys in RAM, then read records by pinned file
+ * offset. The index is not an authorization source: check the classification
  * and SCI from the actual record before releasing its value. */
 static int sst_foreach_prefix_indexed(qihse_kv_store_t* store,
                                       foreach_user_ctx_t* ctx) {
-    if (!store || !ctx || !ctx->prefix || !store->sst_meta ||
+    if (!store || !ctx || !store->sst_meta ||
         store->sst_meta->degraded) return -1;
     const char* dir = get_qihse_data_dir();
     if (!dir) return -1;
     const sst_meta_index_t* idx = store->sst_meta;
     for (size_t i = 0; i < idx->cap; i++) {
         const sst_meta_entry_t* e = &idx->slots[i];
-        if (!e->key || strncmp(e->key, ctx->prefix, ctx->prefix_len) != 0)
+        if (!e->key || (ctx->prefix &&
+            strncmp(e->key, ctx->prefix, ctx->prefix_len) != 0))
             continue;
         if (qihse_trinary_trie_search(store->trie, e->key, NULL) != NULL)
             continue;
@@ -10696,13 +10759,11 @@ static int sst_foreach_prefix_indexed(qihse_kv_store_t* store,
         }
         kv_lookup_result_t record;
         memset(&record, 0, sizeof(record));
-        kv_lookup_state_t state = ctx->search_remaining
-            ? lookup_one_sstable_limit(store, dir, e->key, e->sstable_id,
-                                       e->sst_offset, &record, ctx->search_max_value,
-                                       ctx->user)
-            : lookup_one_sstable(store, dir, e->key, e->sstable_id,
-                                 e->sst_offset, &record);
-        if (state == KV_LOOKUP_ERROR) {
+        kv_lookup_state_t state = lookup_one_sstable_limit(
+            store, dir, e->key, e->sstable_id, e->sst_offset, &record,
+            ctx->search_remaining ? ctx->search_max_value : KV_MAX_VALUE_LEN,
+            ctx->user, true);
+        if (state == KV_LOOKUP_ERROR || state == KV_LOOKUP_OVERSIZE) {
             lookup_result_free(&record);
             return -1;
         }
@@ -10770,9 +10831,7 @@ static bool foreach_user_filtered(qihse_kv_store_t* store, const char* prefix,
     bool traversed = qihse_trinary_trie_foreach(store->trie, foreach_user_cb, &ctx);
     int rc = 0;
     if (traversed && ctx.ok && store->sstable_counter > 0) {
-        rc = prefix && *prefix
-           ? sst_foreach_prefix_indexed(store, &ctx)
-           : sst_foreach_newest(store, false, false, foreach_sst_emit_cb, &ctx);
+        rc = sst_foreach_prefix_indexed(store, &ctx);
     }
     kv_store_unlock(store);
     return traversed && ctx.ok && rc >= 0;
@@ -10930,6 +10989,7 @@ typedef struct {
     qihse_kv_key_iter_cb cb;
     void* user_data;
     uint64_t now;
+    uint64_t* earliest_expiry_ms;
     bool stopped;
 } key_iter_ctx_t;
 
@@ -10942,6 +11002,9 @@ static bool key_iter_mem_cb(const char* key, void* value, size_t value_size,
         !ct_key_owned_for_read(ctx->store, key) ||
         !qihse_auth_can_access(ctx->user, p->classification,
                                p->sci_compartment)) return true;
+    if (ctx->earliest_expiry_ms && p->expire_time_ms &&
+        (!*ctx->earliest_expiry_ms || p->expire_time_ms < *ctx->earliest_expiry_ms))
+        *ctx->earliest_expiry_ms = p->expire_time_ms;
     if (!ctx->cb(key, ctx->user_data)) {
         ctx->stopped = true;
         return false;
@@ -10949,8 +11012,9 @@ static bool key_iter_mem_cb(const char* key, void* value, size_t value_size,
     return true;
 }
 
-bool qihse_kv_foreach_key_user(qihse_kv_store_t* store, qihse_user_t* user,
-                               qihse_kv_key_iter_cb cb, void* user_data) {
+bool qihse_kv_foreach_key_expiry_user(qihse_kv_store_t* store, qihse_user_t* user,
+    qihse_kv_key_iter_cb cb, void* user_data, uint64_t* earliest_expiry_ms) {
+    if (earliest_expiry_ms) *earliest_expiry_ms = 0u;
     if (!store || !store->trie || !user ||
         !qihse_auth_user_is_active(user) || !cb) return false;
     kv_store_rdlock(store);
@@ -10963,7 +11027,7 @@ bool qihse_kv_foreach_key_user(qihse_kv_store_t* store, qihse_user_t* user,
         return false;
     }
     key_iter_ctx_t ctx = { .store = store, .user = user, .cb = cb, .user_data = user_data,
-                           .now = current_time_ms(), .stopped = false };
+                           .now = current_time_ms(), .earliest_expiry_ms = earliest_expiry_ms };
     bool traversed = qihse_trinary_trie_foreach(store->trie, key_iter_mem_cb, &ctx);
     if (traversed && !ctx.stopped && store->sstable_counter > 0) {
         const sst_meta_index_t* idx = store->sst_meta;
@@ -10975,11 +11039,18 @@ bool qihse_kv_foreach_key_user(qihse_kv_store_t* store, qihse_user_t* user,
                 qihse_trinary_trie_search(store->trie, e->key, NULL) != NULL ||
                 !qihse_auth_can_access(user, e->classification,
                                        e->sci_compartment)) continue;
+            if (earliest_expiry_ms && e->expire_time_ms &&
+                (!*earliest_expiry_ms || e->expire_time_ms < *earliest_expiry_ms))
+                *earliest_expiry_ms = e->expire_time_ms;
             if (!cb(e->key, user_data)) break;
         }
     }
     kv_store_unlock(store);
     return traversed;
+}
+bool qihse_kv_foreach_key_user(qihse_kv_store_t* store, qihse_user_t* user,
+                               qihse_kv_key_iter_cb cb, void* user_data) {
+    return qihse_kv_foreach_key_expiry_user(store, user, cb, user_data, NULL);
 }
 void qihse_kv_foreach(qihse_kv_store_t* store, qihse_kv_iter_cb cb, void* user_data) {
     (void)qihse_kv_foreach_user(store, NULL, cb, user_data);

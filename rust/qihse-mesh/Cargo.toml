@@ -17,6 +17,9 @@ path = "src/main.rs"
 [features]
 native-federation = []
 
+[lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(mesh_native_fixture)'] }
+
 [[bin]]
 name = "qihse-mesh-preflight"
 path = "src/bin/qihse-mesh-preflight.rs"

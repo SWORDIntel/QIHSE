@@ -1255,9 +1255,10 @@ test-browser: lib
 .PHONY: test-rust-browser-unit
 # `--lib` is filtered to python_browser:: because the crate's pre-existing
 # native in-module tests (tests::test_kv_store) abort without audit init.
-test-rust-browser-unit:
+test-rust-browser-unit: lib
 	LD_LIBRARY_PATH="$(CURDIR)$${LD_LIBRARY_PATH:+:$${LD_LIBRARY_PATH}}" cargo test --locked --offline --manifest-path rust/qihse-rs/Cargo.toml --features python-port --lib --jobs 30 -- python_browser::
 	LD_LIBRARY_PATH="$(CURDIR)$${LD_LIBRARY_PATH:+:$${LD_LIBRARY_PATH}}" cargo test --locked --offline --manifest-path rust/qihse-rs/Cargo.toml --features python-port --test python_browser --test python_browser_webauthn --test python_browser_bridge --jobs 30
+	LD_LIBRARY_PATH="$(CURDIR)$${LD_LIBRARY_PATH:+:$${LD_LIBRARY_PATH}}" cargo test --locked --offline --manifest-path rust/qihse-rs/Cargo.toml --features python-port --bin qihse-browser --jobs 30
 
 # Invariant-3 gate for the Rust browser bridge: the same C fixture
 # (low-clearance ANALYST, tenant principal, classified sentinels) drives the
@@ -1270,10 +1271,27 @@ test-rust-browser: lib
 	$(CC) $(CFLAGS) -o tests/qihse_browser_fixture tests/qihse_browser_fixture.c -L. -lqihse $(LDFLAGS)
 	QIHSE_BROWSER_TEST_RUNNER="$(CURDIR)/rust/qihse-rs/target/debug/qihse_browser_negative" LD_LIBRARY_PATH=. ./tests/qihse_browser_fixture 0
 
+# Explicit opt-in proof diagnostic, using the existing classified-data C fixture.
+# The Rust test binary is compiled before the fixture starts its loopback server.
+.PHONY: test-keystone-proof-real-resp
+test-keystone-proof-real-resp:
+	test -f libqihse.so
+	cargo test --locked --offline --manifest-path rust/qihse-rs/Cargo.toml --features python-port --lib --jobs 40 --no-run
+	$(CC) $(CFLAGS) -o tests/qihse_browser_fixture tests/qihse_browser_fixture.c -L. -lqihse $(LDFLAGS)
+	QIHSE_BROWSER_TEST_RUNNER="sh tests/run_keystone_proof_real_resp.sh" LD_LIBRARY_PATH=. ./tests/qihse_browser_fixture 0
+
+# Native collection previews: real principal/SCI denial and oversized replies.
+.PHONY: test-resp-preview-bounds
+test-resp-preview-bounds: lib
+	$(CC) $(CFLAGS) -UNDEBUG -DQIHSE_AIMEM_DURABILITY_TEST -Wl,--export-dynamic \
+	    -o tests/test_resp_preview_bounds tests/test_resp_preview_bounds.c \
+	    src/black_hole/qihse_kv_store.c -L. -lqihse $(LDFLAGS)
+	LD_LIBRARY_PATH=. ./tests/test_resp_preview_bounds
+
 # V1 operations/display HTTP adapter: the real-engine fixture supplies low
 # clearance + SCI sentinels and the runner checks v1 denial independently.
 .PHONY: test-rust-api
-test-rust-api: lib
+test-rust-api: lib test-resp-preview-bounds
 	cargo build --locked --offline --manifest-path rust/qihse-rs/Cargo.toml --features python-port --bin qihse_browser_negative --jobs 30
 	$(CC) $(CFLAGS) -o tests/qihse_browser_fixture tests/qihse_browser_fixture.c -L. -lqihse $(LDFLAGS)
 	QIHSE_BROWSER_TEST_RUNNER="$(CURDIR)/rust/qihse-rs/target/debug/qihse_browser_negative --v1" LD_LIBRARY_PATH=. ./tests/qihse_browser_fixture 0
@@ -1299,6 +1317,12 @@ test-federation-repl: lib
 test-federation-transport: lib
 	$(CC) $(CFLAGS) -o tests/test_federation_transport tests/test_federation_transport.c -L. -lqihse $(LDFLAGS)
 	LD_LIBRARY_PATH=. ./tests/test_federation_transport
+
+# Disposable Rust-to-C mTLS verification uses loopback only in this test build.
+.PHONY: test-rust-mesh-native
+test-rust-mesh-native: lib
+	$(CC) $(CFLAGS) -Wno-unused-function -shared -o tests/libqihse_mesh_fixture.so tests/qihse_mesh_native_fixture.c -L. -lqihse -Wl,--disable-new-dtags -Wl,-rpath,$(CURDIR) $(LDFLAGS)
+	RUSTFLAGS="--cfg mesh_native_fixture --check-cfg=cfg(mesh_native_fixture) -L native=$(CURDIR) -L native=$(CURDIR)/tests -C link-arg=-Wl,--disable-new-dtags -C link-arg=-Wl,-rpath,$(CURDIR) -C link-arg=-Wl,-rpath,$(CURDIR)/tests" cargo test --locked --offline --manifest-path rust/qihse-mesh/Cargo.toml --features native-federation --lib native_verified_link_over_real_federation_tls --jobs 30
 
 test-federation-ca: lib
 	$(CC) $(CFLAGS) -o tests/test_federation_ca tests/test_federation_ca.c \
@@ -1344,10 +1368,14 @@ test-keystone-feed-wire: lib
 	LD_LIBRARY_PATH=. ./tests/qihse_keystone_feed_fixture
 
 # W7 item 4: external clients reach --pqc-require nodes via QKP1.
-test-controller-qkp: lib
-	$(CC) $(CFLAGS) -o tests/test_controller_qkp tests/test_controller_qkp.c -L. -lqihse $(LDFLAGS)
+tests/rust_controller_qkp_fixture: tests/rust_controller_qkp_fixture.c lib
+	$(CC) $(CFLAGS) -o $@ $< -L. -lqihse $(LDFLAGS)
+
+test-controller-qkp: lib cluster-daemon tests/rust_controller_qkp_fixture
+	$(CC) $(CFLAGS) -Wl,--wrap=qihse_qkp_session_free -o tests/test_controller_qkp tests/test_controller_qkp.c src/controller/qihse_controller.c -L. -lqihse $(LDFLAGS)
 	LD_LIBRARY_PATH=. ./tests/test_controller_qkp
 	PYTHONPATH=python LD_LIBRARY_PATH=. python3 python/tests/test_controller_qkp.py
+	LD_LIBRARY_PATH="$(CURDIR)$${LD_LIBRARY_PATH:+:$${LD_LIBRARY_PATH}}" cargo test --locked --offline --manifest-path rust/qihse-rs/Cargo.toml --features python-port --bin qihse-browser --test controller_qkp --jobs 30
 
 test-consensus: lib
 	$(CC) $(CFLAGS) -o tests/test_consensus tests/test_consensus.c src/federation/qihse_consensus.c -L. -lqihse $(LDFLAGS)
@@ -1735,7 +1763,12 @@ test: test-parallel test-ct1-recovery-host-auth test-ct1-source-hold-resp test-c
 test-parallel-runner:
 	PYTHONPATH=tests python3 -m unittest -v test_parallel_suite test_gold_parallel
 
-test-serial: test-parallel-runner test-trinary-trie-foreach
+test-serial: test-parallel-runner test-trinary-trie-foreach test-subscription-plugin-abi
+.PHONY: test-subscription-plugin-abi
+test-subscription-plugin-abi: lib
+	$(CC) $(CFLAGS) -UNDEBUG -o tests/test_subscription_plugin_abi tests/test_subscription_plugin_abi.c -L. -lqihse $(LDFLAGS)
+	LD_LIBRARY_PATH=. ./tests/test_subscription_plugin_abi
+
 .PHONY: test-trinary-trie-foreach
 test-trinary-trie-foreach:
 	$(CC) $(CFLAGS) -UNDEBUG -Wl,--wrap=malloc -o tests/test_trinary_trie_foreach tests/test_trinary_trie_foreach.c algorithms/qihse_trinary_trie.c

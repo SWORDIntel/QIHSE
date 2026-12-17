@@ -680,6 +680,7 @@ bool qihse_federation_request_seen(void* store_void, void* user_void,
 
 struct qihse_federation_journal {
     qihse_event_stream_t* stream;
+    qihse_es_durability_t durability;
     qihse_hlc_t clock;
     uint8_t previous_hash[48];
     bool has_previous;
@@ -691,6 +692,7 @@ qihse_federation_journal_t* qihse_federation_journal_open(const char* log_direct
     qihse_federation_journal_t* j = (qihse_federation_journal_t*)calloc(1, sizeof(*j));
     if (!j) return NULL;
     j->stream = qihse_event_stream_open(log_directory, durability, false);
+    j->durability = durability;
     if (!j->stream) {
         free(j);
         return NULL;
@@ -850,6 +852,113 @@ uint64_t qihse_federation_journal_append(qihse_federation_journal_t* journal,
     journal->has_previous = true;
     if (out_event) *out_event = ev;
     return offset;
+}
+
+static bool journal_append_idempotent_scoped(
+    qihse_federation_journal_t* journal, const qihse_user_t* user,
+    uint16_t classification, uint16_t sci,
+    const qihse_federation_mutation_t* mutation,
+    const char* event_type, const char* resource_id,
+    const uint8_t* payload, size_t payload_len,
+    qihse_es_batch_result_t* receipt, bool hax_only) {
+    const size_t header_len = 64 + 64 + 16 + 16 + 16 + sizeof(qihse_hlc_t) + 8 + 8 + 4 + 4 + 48;
+    if (!journal || !journal->stream || journal->durability == QIHSE_ES_DURABILITY_NONE ||
+        !user || !mutation || !event_type || !resource_id || !receipt ||
+        qihse_uuid_is_nil(&mutation->request_id) ||
+        !qihse_infra_scope_check((void*)user, hax_only ? QIHSE_SCOPE_TELEMETRY_WRITE
+                                                    : QIHSE_SCOPE_FEDERATION_WRITE) ||
+        strnlen(event_type, 64) == 0 || strnlen(event_type, 64) == 64 ||
+        strnlen(resource_id, 64) == 0 || strnlen(resource_id, 64) == 64 ||
+        (payload_len && !payload) || payload_len > QIHSE_ES_MAX_PAYLOAD - header_len)
+        return false;
+    if (hax_only) {
+        if (qihse_user_get_tenant_id(user) != QIHSE_TENANT_SYSTEM ||
+            !qihse_auth_can_access_object(user, QIHSE_HAX_APPEND_ACL_NAMESPACE,
+                QIHSE_HAX_APPEND_ACL_RESOURCE, QIHSE_ACL_WRITE) ||
+            (strcmp(event_type, "hax.routing.decision.v1") != 0 &&
+             strcmp(event_type, "hax.routing.observation.v1") != 0)) return false;
+        char request_text[QIHSE_UUID_STR_LEN + 1u];
+        if (!qihse_uuid_format(&mutation->request_id, request_text) ||
+            strncmp(resource_id, "hax/atr/", 8u) != 0 ||
+            strcmp(resource_id + 8u, request_text) != 0) return false;
+    }
+    uint32_t uid = qihse_user_get_id(user);
+    for (size_t i = 0; i < 16; ++i) {
+        uint8_t expected = i < 4 ? (uint8_t)(uid >> (8 * i)) : 0;
+        if (mutation->principal_id.bytes[i] != expected) return false;
+    }
+    uint8_t id[48];
+    EVP_MD_CTX* ctx = EVP_MD_CTX_new();
+    unsigned int id_len = 0;
+    bool hashed = ctx &&
+        EVP_DigestInit_ex(ctx, EVP_sha384(), NULL) == 1 &&
+        EVP_DigestUpdate(ctx, "QIHSE federation request v2", 27) == 1 &&
+        EVP_DigestUpdate(ctx, mutation->request_id.bytes, 16) == 1 &&
+        EVP_DigestFinal_ex(ctx, id, &id_len) == 1 && id_len == sizeof(id);
+    EVP_MD_CTX_free(ctx);
+    if (!hashed) return false;
+    uint8_t* blob = malloc(header_len + payload_len);
+    if (!blob) return false;
+    qihse_federation_event_t ev = {0};
+    ev.mutation.request_id = mutation->request_id;
+    ev.mutation.origin_node = mutation->origin_node;
+    ev.mutation.principal_id = mutation->principal_id;
+    ev.mutation.hlc.physical_ms = mutation->hlc.physical_ms;
+    ev.mutation.hlc.logical = mutation->hlc.logical;
+    ev.mutation.expected_generation = mutation->expected_generation;
+    ev.mutation.fencing_epoch = mutation->fencing_epoch;
+    ev.mutation.consistency = mutation->consistency;
+    ev.mutation.flags = mutation->flags;
+    memcpy(ev.event_type, event_type, strlen(event_type));
+    memcpy(ev.resource_id, resource_id, strlen(resource_id));
+    journal_serialize(&ev, payload, payload_len, blob, header_len + payload_len);
+    qihse_es_scope_t scope = {"federation-idempotent", classification, sci};
+    qihse_es_batch_record_t record = {1u, id, blob, header_len + payload_len};
+    qihse_es_batch_result_t result;
+    bool ok = qihse_event_stream_append_batch(journal->stream, user, &scope,
+                                               &record, 1, &result);
+    free(blob);
+    /* A duplicate may have originated under a previous NONE-durability handle.
+     * Fence its file and directory before returning a durable receipt. */
+    if (ok && result.duplicate) ok = qihse_event_stream_flush(journal->stream);
+    if (ok) *receipt = result;
+    return ok;
+}
+
+bool qihse_federation_journal_append_idempotent(
+    qihse_federation_journal_t* journal, const qihse_user_t* user,
+    uint16_t classification, uint16_t sci,
+    const qihse_federation_mutation_t* mutation,
+    const char* event_type, const char* resource_id,
+    const uint8_t* payload, size_t payload_len,
+    qihse_es_batch_result_t* receipt) {
+    return journal_append_idempotent_scoped(journal, user, classification, sci,
+        mutation, event_type, resource_id, payload, payload_len, receipt, false);
+}
+
+bool qihse_federation_journal_append_hax_idempotent(
+    qihse_federation_journal_t* journal, const qihse_user_t* user,
+    uint16_t classification, uint16_t sci,
+    const qihse_federation_mutation_t* mutation,
+    const char* event_type, const char* resource_id,
+    const uint8_t* payload, size_t payload_len,
+    qihse_es_batch_result_t* receipt) {
+    return journal_append_idempotent_scoped(journal, user, classification, sci,
+        mutation, event_type, resource_id, payload, payload_len, receipt, true);
+}
+
+bool qihse_federation_journal_read_idempotent(
+    qihse_federation_journal_t* journal, const qihse_user_t* user,
+    uint16_t classification, uint16_t sci, uint64_t* cursor,
+    qihse_es_read_record_t* records, size_t capacity,
+    size_t max_payload_bytes, size_t* out_count) {
+    if (!journal || !journal->stream || !user ||
+        !qihse_infra_scope_check((void*)user, QIHSE_SCOPE_FEDERATION_READ))
+        return false;
+    qihse_es_scope_t scope = {"federation-idempotent", classification, sci};
+    return qihse_event_stream_read_batch(journal->stream, user, &scope,
+                                         cursor, records, capacity,
+                                         max_payload_bytes, out_count);
 }
 
 bool qihse_federation_event_is_tombstone(const qihse_federation_event_t* event) {

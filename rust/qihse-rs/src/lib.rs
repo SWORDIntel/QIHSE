@@ -11,24 +11,25 @@ pub mod ffi {
 // ============================================================================
 
 pub mod controller;
+pub mod qkp;
 
 // Opt-in Python SDK surface; the original crate API remains unchanged.
-#[cfg(feature = "python-port")]
-pub mod python_vector;
-#[cfg(feature = "python-port")]
-pub mod python_storage;
-#[cfg(feature = "python-port")]
-pub mod python_remote;
 #[cfg(feature = "python-port")]
 pub mod python_browser;
 #[cfg(feature = "python-port")]
 pub mod python_peripheral;
 #[cfg(feature = "python-port")]
 pub mod python_port;
+#[cfg(feature = "python-port")]
+pub mod python_remote;
+#[cfg(feature = "python-port")]
+pub mod python_storage;
+#[cfg(feature = "python-port")]
+pub mod python_vector;
 
 pub use controller::{
     CasPrecondition, ControllerClient, ControllerConfig, ControllerError, Credentials, Reply,
-    Watch, WatchEvent, DEFAULT_TIMEOUT_MS, MAX_BULK, MAX_DEPTH, MAX_ITEMS,
+    Watch, WatchEvent, DEFAULT_TIMEOUT_MS, MAX_BULK, MAX_DEPTH, MAX_ITEMS, MAX_REPLY_BYTES,
 };
 
 use std::ffi::{CStr, CString};
@@ -46,20 +47,33 @@ impl KVStore {
     /// Creates a new KVStore instance.
     pub fn new() -> Option<Self> {
         let ptr = unsafe { ffi::qihse_kv_store_create() };
-        if ptr.is_null() { None } else { Some(Self { ptr }) }
+        if ptr.is_null() {
+            None
+        } else {
+            Some(Self { ptr })
+        }
     }
 
     /// Sets a key-value pair with optional cell-level security labels.
     pub fn set(&self, key: &str, value: &str, classification: u16, sci_compartment: u16) -> bool {
         let key_c = CString::new(key).expect("CString::new failed");
         let val_c = CString::new(value).expect("CString::new failed");
-        unsafe { ffi::qihse_kv_set(self.ptr, key_c.as_ptr(), val_c.as_ptr(), classification, sci_compartment) }
+        unsafe {
+            ffi::qihse_kv_set(
+                self.ptr,
+                key_c.as_ptr(),
+                val_c.as_ptr(),
+                classification,
+                sci_compartment,
+            )
+        }
     }
 
     /// Gets a value by key. Returns `None` if not found.
     pub fn get(&self, key: &str) -> Option<String> {
         let key_c = CString::new(key).expect("CString::new failed");
-        let val_ptr = unsafe { ffi::qihse_kv_get_user(self.ptr, key_c.as_ptr(), std::ptr::null_mut()) };
+        let val_ptr =
+            unsafe { ffi::qihse_kv_get_user(self.ptr, key_c.as_ptr(), std::ptr::null_mut()) };
         if val_ptr.is_null() {
             None
         } else {
@@ -101,7 +115,11 @@ impl TrinaryTrie {
     /// Creates a new TrinaryTrie instance.
     pub fn new() -> Option<Self> {
         let ptr = unsafe { ffi::qihse_trinary_trie_create() };
-        if ptr.is_null() { None } else { Some(Self { ptr }) }
+        if ptr.is_null() {
+            None
+        } else {
+            Some(Self { ptr })
+        }
     }
 
     /// Inserts a raw byte value under `key`. Returns `true` on success.
@@ -121,9 +139,8 @@ impl TrinaryTrie {
     pub fn get(&self, key: &str) -> Option<Vec<u8>> {
         let key_c = CString::new(key).expect("CString::new failed");
         let mut out_size: usize = 0;
-        let ptr = unsafe {
-            ffi::qihse_trinary_trie_search(self.ptr, key_c.as_ptr(), &mut out_size)
-        };
+        let ptr =
+            unsafe { ffi::qihse_trinary_trie_search(self.ptr, key_c.as_ptr(), &mut out_size) };
         if ptr.is_null() || out_size == 0 {
             None
         } else {
@@ -208,7 +225,11 @@ impl Auth {
         let name = CString::new(username).ok()?;
         let pw = CString::new(password).ok()?;
         let ptr = unsafe { ffi::qihse_auth_authenticate(name.as_ptr(), pw.as_ptr()) };
-        if ptr.is_null() { None } else { Some(User { ptr }) }
+        if ptr.is_null() {
+            None
+        } else {
+            Some(User { ptr })
+        }
     }
 
     /// Authenticates principal `user_id` (user 0 is the system operator) with
@@ -216,7 +237,11 @@ impl Auth {
     pub fn authenticate_id(user_id: u32, password: &str) -> Option<User> {
         let pw = CString::new(password).ok()?;
         let ptr = unsafe { ffi::qihse_auth_authenticate_id(user_id, pw.as_ptr()) };
-        if ptr.is_null() { None } else { Some(User { ptr }) }
+        if ptr.is_null() {
+            None
+        } else {
+            Some(User { ptr })
+        }
     }
 }
 
@@ -247,13 +272,17 @@ impl VectorDB {
                 path_c.as_ref().map_or(std::ptr::null(), |s| s.as_ptr()),
             )
         };
-        if ptr.is_null() { None } else { Some(Self { ptr }) }
+        if ptr.is_null() {
+            None
+        } else {
+            Some(Self { ptr })
+        }
     }
 
     /// Adds `vectors` (flat row-major `f32` array, `dims` per vector).
     /// `ids` is optional; pass `None` for auto-assigned IDs.
     pub fn add_vectors(&self, vectors: &[f32], dims: usize, ids: Option<&[u64]>) -> bool {
-        let num = if dims == 0 { 0 } else { vectors.len() / dims };
+        let num = vectors.len().checked_div(dims).unwrap_or(0);
         let id_ptr = ids.map_or(std::ptr::null(), |s| s.as_ptr());
         unsafe {
             ffi::qihse_vector_db_add_vectors(
@@ -311,9 +340,8 @@ impl VectorDB {
             user: user.ptr,
         };
 
-        let found = unsafe {
-            ffi::qihse_vector_db_search(self.ptr, &q, raw_results.as_mut_ptr(), top_k)
-        };
+        let found =
+            unsafe { ffi::qihse_vector_db_search(self.ptr, &q, raw_results.as_mut_ptr(), top_k) };
 
         if found <= 0 {
             return Vec::new();
@@ -321,7 +349,10 @@ impl VectorDB {
 
         raw_results[..found as usize]
             .iter()
-            .map(|r| VectorResult { id: r.id, score: r.score })
+            .map(|r| VectorResult {
+                id: r.id,
+                score: r.score,
+            })
             .collect()
     }
 
@@ -355,7 +386,11 @@ impl TimeSeriesDB {
     /// Creates a new TimeSeriesDB instance.
     pub fn new() -> Option<Self> {
         let ptr = unsafe { ffi::qihse_tsdb_create() };
-        if ptr.is_null() { None } else { Some(Self { ptr }) }
+        if ptr.is_null() {
+            None
+        } else {
+            Some(Self { ptr })
+        }
     }
 
     /// Inserts a data point. `classification` and `sci_compartment` support
@@ -368,12 +403,23 @@ impl TimeSeriesDB {
         classification: u16,
         sci_compartment: u16,
     ) -> bool {
-        unsafe { ffi::qihse_tsdb_insert(self.ptr, series_id, timestamp, value, classification, sci_compartment) }
+        unsafe {
+            ffi::qihse_tsdb_insert(
+                self.ptr,
+                series_id,
+                timestamp,
+                value,
+                classification,
+                sci_compartment,
+            )
+        }
     }
 
     /// Returns the average of all values in `[start_ts, end_ts]`.
     pub fn average_range(&self, start_ts: u64, end_ts: u64) -> f64 {
-        unsafe { ffi::qihse_tsdb_average_range_user(self.ptr, start_ts, end_ts, std::ptr::null_mut()) }
+        unsafe {
+            ffi::qihse_tsdb_average_range_user(self.ptr, start_ts, end_ts, std::ptr::null_mut())
+        }
     }
 
     /// Flush buffered out-of-order data into compressed lanes.
@@ -412,7 +458,11 @@ impl DocumentStore {
     /// this `DocumentStore`.
     pub fn new(kv: &KVStore) -> Option<Self> {
         let ptr = unsafe { ffi::qihse_doc_store_create(kv.ptr) };
-        if ptr.is_null() { None } else { Some(Self { ptr }) }
+        if ptr.is_null() {
+            None
+        } else {
+            Some(Self { ptr })
+        }
     }
 
     /// Inserts a JSON document. Returns `true` on success.
@@ -449,18 +499,76 @@ impl Drop for DocumentStore {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
+    use std::path::{Path, PathBuf};
+    use std::sync::{Mutex, OnceLock};
+
+    static STORE_LOCK: Mutex<()> = Mutex::new(());
+
+    fn audit_test_dir() -> &'static Path {
+        static DIR: OnceLock<PathBuf> = OnceLock::new();
+        DIR.get_or_init(|| {
+            if let Some(dir) = std::env::var_os("QIHSE_DATA_DIR").filter(|dir| !dir.is_empty()) {
+                return PathBuf::from(dir);
+            }
+            let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("target/audit-tests");
+            std::fs::create_dir_all(&root).expect("create Cargo audit test root");
+            let nonce = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos();
+            let dir = root.join(format!("{}-{nonce}", std::process::id()));
+            std::fs::DirBuilder::new()
+                .mode(0o700)
+                .create(&dir)
+                .expect("create private Cargo audit test directory");
+            std::env::set_var("QIHSE_DATA_DIR", &dir);
+            dir
+        })
+        .as_path()
+    }
+
+    #[test]
+    fn test_audit_directory_is_private_and_isolated() {
+        let dir = audit_test_dir();
+        assert_eq!(
+            std::fs::metadata(dir).unwrap().permissions().mode() & 0o077,
+            0
+        );
+        assert_ne!(
+            dir.canonicalize().unwrap(),
+            Path::new(env!("CARGO_MANIFEST_DIR"))
+                .canonicalize()
+                .unwrap()
+        );
+    }
 
     #[test]
     fn test_kv_store() {
-        let store = KVStore::new().expect("Failed to create KV store");
+        let _store_lock = STORE_LOCK.lock().unwrap();
+        let operator = operator_for_search_tests();
+        let ptr = unsafe { ffi::qihse_kv_store_create_user(operator.ptr) };
+        assert!(!ptr.is_null(), "Failed to create authenticated KV store");
+        let store = KVStore { ptr };
+        let key_text = format!("test_key_{}", std::process::id());
+        let key = CString::new(key_text.as_str()).unwrap();
+        let value = CString::new("test_value").unwrap();
 
-        assert_eq!(store.exists("test_key"), false);
-        assert!(store.set("test_key", "test_value", 0, 0));
-        assert_eq!(store.exists("test_key"), true);
-        let val = store.get("test_key");
-        assert_eq!(val, Some("test_value".to_string()));
-        assert!(store.delete("test_key"));
-        assert_eq!(store.exists("test_key"), false);
+        assert!(!unsafe { ffi::qihse_kv_exists_user(ptr, key.as_ptr(), operator.ptr) });
+        assert!(unsafe {
+            ffi::qihse_kv_set_user(ptr, key.as_ptr(), value.as_ptr(), 3, 1, operator.ptr)
+        });
+        assert!(unsafe { ffi::qihse_kv_exists_user(ptr, key.as_ptr(), operator.ptr) });
+        let found = unsafe { ffi::qihse_kv_get_user(ptr, key.as_ptr(), operator.ptr) };
+        assert!(!found.is_null());
+        assert_eq!(unsafe { CStr::from_ptr(found) }.to_bytes(), b"test_value");
+        unsafe { libc::free(found.cast()) };
+        // Legacy context-free reads must not become an authorization bypass.
+        assert!(!store.exists(&key_text));
+        assert_eq!(store.get(&key_text), None);
+        assert!(!store.delete(&key_text));
+        assert!(unsafe { ffi::qihse_kv_del_user(ptr, key.as_ptr(), operator.ptr) });
+        assert!(!unsafe { ffi::qihse_kv_exists_user(ptr, key.as_ptr(), operator.ptr) });
     }
 
     #[test]
@@ -481,22 +589,25 @@ mod tests {
     /// bootstrap the operator with a fixed test password. The password must
     /// be at least 12 characters (C requirement).
     fn operator_for_search_tests() -> User {
-        const PW: &str = "qihse-rs-vector-test-op";
-        assert!(Auth::init(), "qihse_auth_init failed");
-        if let Ok(env_pw) = std::env::var("QIHSE_OPERATOR_PASSWORD") {
-            if !env_pw.is_empty() {
-                if let Some(user) = Auth::authenticate_id(0, &env_pw) {
-                    return user;
+        static PASSWORD: OnceLock<String> = OnceLock::new();
+        let password = PASSWORD.get_or_init(|| {
+            audit_test_dir();
+            assert!(Auth::init(), "qihse_auth_init failed");
+            if let Ok(env_pw) = std::env::var("QIHSE_OPERATOR_PASSWORD") {
+                if !env_pw.is_empty() && Auth::authenticate_id(0, &env_pw).is_some() {
+                    return env_pw;
                 }
             }
-        }
-        if Auth::authenticate_id(0, PW).is_none() {
-            assert!(
-                Auth::bootstrap_operator(PW),
-                "operator bootstrap failed (verifier already configured?)"
-            );
-        }
-        Auth::authenticate_id(0, PW).expect("no authenticated operator for vector search")
+            const PW: &str = "qihse-rs-vector-test-op";
+            if Auth::authenticate_id(0, PW).is_none() {
+                assert!(
+                    Auth::bootstrap_operator(PW),
+                    "operator bootstrap failed (verifier already configured?)"
+                );
+            }
+            PW.to_owned()
+        });
+        Auth::authenticate_id(0, password).expect("no authenticated operator for vector search")
     }
 
     #[test]
@@ -601,9 +712,21 @@ mod tests {
 
     #[test]
     fn test_doc_store() {
-        let kv = KVStore::new().expect("Failed to create KVStore");
+        let _store_lock = STORE_LOCK.lock().unwrap();
+        let operator = operator_for_search_tests();
+        let ptr = unsafe { ffi::qihse_kv_store_create_user(operator.ptr) };
+        assert!(!ptr.is_null(), "Failed to create authenticated KV store");
+        let kv = KVStore { ptr };
         let store = DocumentStore::new(&kv).expect("Failed to create DocumentStore");
-
-        assert!(store.insert_json(1, r#"{"name":"alice","age":30}"#));
+        let json = CString::new(r#"{"name":"alice","age":30}"#).unwrap();
+        assert!(unsafe {
+            ffi::qihse_doc_store_insert_json_user(store.ptr, 1, json.as_ptr(), operator.ptr)
+        });
+        let mut found = std::ptr::null_mut();
+        assert!(unsafe {
+            ffi::qihse_doc_store_get_json_user(store.ptr, 1, operator.ptr, &mut found)
+        });
+        assert_eq!(unsafe { CStr::from_ptr(found) }.to_bytes(), json.as_bytes());
+        unsafe { libc::free(found.cast()) };
     }
 }

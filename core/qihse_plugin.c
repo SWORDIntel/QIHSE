@@ -26,12 +26,31 @@ qihse_error_t qihse_plugin_unload(qihse_backend_t backend) {
     return QIHSE_ERROR_NOT_IMPLEMENTED;
 }
 
+qihse_error_t qihse_plugin_get_info(
+    const char* plugin_path,
+    qihse_plugin_info_t* info
+) {
+    if (!plugin_path || !info) return QIHSE_ERROR_INVALID_ARGUMENT;
+    return QIHSE_ERROR_NOT_IMPLEMENTED;
+}
+
+qihse_error_t qihse_plugin_list_directory(
+    const char* plugin_dir,
+    qihse_plugin_info_t* plugins,
+    size_t* num_plugins
+) {
+    (void)plugins;
+    if (!plugin_dir || !num_plugins) return QIHSE_ERROR_INVALID_ARGUMENT;
+    return QIHSE_ERROR_NOT_IMPLEMENTED;
+}
+
 qihse_error_t qihse_plugin_enumerate(
     qihse_context_t ctx,
     qihse_plugin_info_t* plugins,
     size_t* num_plugins
 ) {
     (void)ctx; (void)plugins;
+    if (!num_plugins) return QIHSE_ERROR_INVALID_ARGUMENT;
     *num_plugins = 0;
     return QIHSE_OK;
 }

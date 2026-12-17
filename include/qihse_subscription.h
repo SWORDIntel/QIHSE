@@ -79,6 +79,8 @@ bool qihse_subscription_unregister(
  * @brief Tests an incoming vector against all open subscriptions in the registry
  * 
  * This function should be called whenever a new vector is added to the database.
+ * Callbacks may unregister subscriptions or destroy the registry; destruction is
+ * deferred until dispatch returns. A registry is not safe for concurrent threads.
  * 
  * @param registry The subscription registry
  * @param vector_id The ID of the newly inserted vector

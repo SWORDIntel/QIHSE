@@ -12,7 +12,7 @@ The Rust crate now has `qihse-mesh-preflight --manifest PATH`. It parses an exac
 
 - 32-byte discovery key loaded with no-follow, regular-file, single-link, owner and 0600/0400 controls.
 - Federation CA and node certificate PEM, CA self-signature, node signature verified by pinned CA public key, SHA-384 of the CA **raw public key** matching the out-of-band fingerprint supplied by the existing QIHSE CA tool.
-- CA and node certificate validity window, exact node CN `QIHSE node <canonical UUID>`, and certificate serial equal to enrollment epoch + 1 (matching the current C issuer).
+- CA and node certificate validity window, exact node CN `QIHSE node <canonical UUID>` including any interior NUL or trailing bytes (both refused), and certificate serial equal to enrollment epoch + 1 (matching the current C issuer).
 - Local private key is readable only under strict no-follow/permissions and matches the node certificate's public key.
 
 All failure paths exit nonzero, without printing private keys or network secrets. The tool does **not** open a listener, issue a certificate, contact the cluster, mutate `fednode:` trust records or update the CRL.
@@ -56,6 +56,8 @@ The current X509 validation uses OpenSSL. Post-quantum ML-DSA verification requi
 - No automatic CA issuance/renewal or remote enrollment approval API; must remain an external/authorized control.
 - No systemd generator or modification of existing cluster services. No runtime install, credential rotation, or firewall updates.
 - No joint IPv6/VLAN/host networking drill, SELinux/AppArmor policy test or full supply-chain verification.
-- No Cargo build or mTLS integration tests executed in the current connected-repository environment.
+- Local offline all-target Rust tests (27) and release build passed on 2026-12-13; no live CA enrollment, mTLS integration or LAN drill was executed. Native-feature `cargo check --locked --offline --features native-federation --all-targets` passed type-check only, not linking or handshake. Strict default-feature and native-feature all-target Clippy pass locally; native-feature lint is a type-check, not a linked mTLS handshake.
 
 The *operator goal* is zero manual **peer coordinates** once a host has been preauthorized; it is **not** zero trust bootstrap or anonymous enrollment.
+
+**Upgrade note:** rebuild the Rust preflight executable with `cargo build --release --locked --offline --manifest-path rust/qihse-mesh/Cargo.toml --jobs 30` before using it to validate previously issued certificates. A certificate CN with an embedded NUL suffix that the old preflight truncated is now rejected; reissue such a certificate from the authorized CA rather than bypass the check. No stored QIHSE data migration or reindex is required.

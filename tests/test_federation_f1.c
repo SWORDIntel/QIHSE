@@ -342,6 +342,25 @@ static void send_cmd(client_t* c, const char* a, const char* b, const char* d, c
     assert(send(c->fd, out, off, 0) == (ssize_t)off);
 }
 
+static void send_page(client_t* c, const char* cursor, const char* count) {
+    const char* args[5] = {"FEDERATION", "NS.PAGE", cursor, "COUNT", count};
+    size_t argc = count ? 5u : 3u;
+    char wire[512]; size_t off = 0u;
+    off += (size_t)snprintf(wire + off, sizeof(wire) - off, "*%zu\r\n", argc);
+    for (size_t i = 0; i < argc; i++)
+        off += (size_t)snprintf(wire + off, sizeof(wire) - off,
+                                "$%zu\r\n%s\r\n", strlen(args[i]), args[i]);
+    assert(off < sizeof(wire));
+    assert(send(c->fd, wire, off, 0) == (ssize_t)off);
+}
+
+static void page_cursor(const char* reply, char cursor[32]) {
+    const char* delim = strchr(reply, '|');
+    assert(delim && (size_t)(delim - reply) < 32u);
+    memcpy(cursor, reply, (size_t)(delim - reply));
+    cursor[delim - reply] = '\0';
+}
+
 static void test_resp_federation(void) {
     char data_root[] = "build/fed_f1_resp_XXXXXX";
     assert(mkdtemp(data_root));
@@ -446,6 +465,129 @@ static void test_resp_federation(void) {
     used = 0; assert(read_reply(&c, reply, sizeof reply, &used));
     assert(strstr(reply, "namespace not found") != NULL);
 
+    /* Real restricted KV records must be present, while the low system
+     * analyst's page cannot enumerate either classified or SCI-only names. */
+    qihse_user_t* op = qihse_auth_get_user(0);
+    qihse_user_t* low = qihse_auth_create_user(op, 7810u, QIHSE_ROLE_ANALYST,
+                                                2u, 0u, "F1AnalystPass1!", false);
+    assert(low);
+    const char* wire_value = "0\t00000000-0000-0000-0000-000000000000\t1";
+    qihse_uuid_t page_node;
+    assert(qihse_uuid_parse("00000000-0000-0000-0000-000000000000", &page_node));
+    for (unsigned i = 0; i < 70u; i++) {
+        char name[32];
+        snprintf(name, sizeof name, "ns-page-%03u", i);
+        assert(qihse_federation_namespace_register(store, op, name,
+            QIHSE_CONSISTENCY_LOCAL, &page_node, &page_node));
+    }
+    assert(qihse_kv_set_user(store, "fedns:secret-classified", wire_value, 4u, 0u, op));
+    assert(qihse_kv_set_user(store, "fedns:secret-sci", wire_value, 2u, 0x0004u, op));
+    char* protected_value = NULL;
+    assert(qihse_kv_get_bounded_user(store, "fedns:secret-classified", op,
+                                     128u, &protected_value) == QIHSE_KV_BOUNDED_OK);
+    assert(protected_value && strcmp(protected_value, wire_value) == 0);
+    free(protected_value);
+    protected_value = NULL;
+    assert(qihse_kv_get_bounded_user(store, "fedns:secret-sci", op,
+                                     128u, &protected_value) == QIHSE_KV_BOUNDED_OK);
+    assert(protected_value && strcmp(protected_value, wire_value) == 0);
+    free(protected_value);
+    client_t analyst = {0}, other = {0};
+    analyst.fd = socket(AF_INET, SOCK_STREAM, 0);
+    other.fd = socket(AF_INET, SOCK_STREAM, 0);
+    assert(analyst.fd >= 0 && other.fd >= 0);
+    assert(connect(analyst.fd, (struct sockaddr*)&addr, sizeof addr) == 0);
+    assert(connect(other.fd, (struct sockaddr*)&addr, sizeof addr) == 0);
+    send_cmd(&analyst, "AUTH", "User_7810", "F1AnalystPass1!", NULL);
+    used = 0; assert(read_reply(&analyst, reply, sizeof reply, &used));
+    assert(strcmp(reply, "OK") == 0);
+    send_cmd(&other, "AUTH", "GODMODE_OP", "F1RespOpPass1!", NULL);
+    used = 0; assert(read_reply(&other, reply, sizeof reply, &used));
+    assert(strcmp(reply, "OK") == 0);
+
+    send_page(&analyst, "0", NULL);
+    used = 0; assert(read_reply(&analyst, reply, sizeof reply, &used));
+    assert(strstr(reply, "ns-page-000|LOCAL|") && strstr(reply, "ns-page-062|LOCAL|"));
+    assert(!strstr(reply, "ns-page-063") && !strstr(reply, "secret-classified") &&
+           !strstr(reply, "secret-sci") && used < 65536u);
+    char first[32], next[32];
+    page_cursor(reply, first);
+    assert(strcmp(first, "0") != 0);
+    send_page(&other, first, NULL);
+    used = 0; assert(read_reply(&other, reply, sizeof reply, &used));
+    assert(strstr(reply, "cursor invalid"));
+    send_page(&analyst, first, NULL);
+    used = 0; assert(read_reply(&analyst, reply, sizeof reply, &used));
+    assert(strncmp(reply, "0|", 2u) == 0 && strstr(reply, "ns-page-069|LOCAL|"));
+    assert(!strstr(reply, "secret-classified") && !strstr(reply, "secret-sci"));
+    send_page(&analyst, first, NULL);
+    used = 0; assert(read_reply(&analyst, reply, sizeof reply, &used));
+    assert(strstr(reply, "cursor invalid"));
+
+    send_page(&c, "0", "64");
+    used = 0; assert(read_reply(&c, reply, sizeof reply, &used));
+    page_cursor(reply, first);
+    send_page(&c, first, "1");
+    used = 0; assert(read_reply(&c, reply, sizeof reply, &used));
+    assert(strstr(reply, "cursor invalid"));
+    send_page(&c, "0", "64");
+    used = 0; assert(read_reply(&c, reply, sizeof reply, &used));
+    page_cursor(reply, first);
+    send_cmd(&c, "SCAN", first, NULL, NULL);
+    used = 0; assert(read_reply(&c, reply, sizeof reply, &used));
+    assert(strstr(reply, "cursor invalid"));
+    send_page(&c, first, "64");
+    used = 0; assert(read_reply(&c, reply, sizeof reply, &used));
+    assert(strstr(reply, "cursor invalid"));
+
+    send_page(&c, "0", "64");
+    used = 0; assert(read_reply(&c, reply, sizeof reply, &used));
+    page_cursor(reply, first);
+    assert(qihse_kv_set_user(store, "fedns:ns-page-069", wire_value, 0u, 0u, op));
+    send_page(&c, first, "64");
+    used = 0; assert(read_reply(&c, reply, sizeof reply, &used));
+    assert(strstr(reply, "invalidated"));
+    send_page(&c, "0", "64");
+    used = 0; assert(read_reply(&c, reply, sizeof reply, &used));
+    page_cursor(reply, next);
+    send_cmd(&c, "AUTH", "GODMODE_OP", "F1RespOpPass1!", NULL);
+    used = 0; assert(read_reply(&c, reply, sizeof reply, &used));
+    assert(strcmp(reply, "OK") == 0);
+    send_page(&c, next, "64");
+    used = 0; assert(read_reply(&c, reply, sizeof reply, &used));
+    assert(strstr(reply, "cursor invalid"));
+
+    send_page(&other, "0", "64");
+    used = 0; assert(read_reply(&other, reply, sizeof reply, &used));
+    page_cursor(reply, next);
+    send_page(&other, next, NULL);
+    used = 0; assert(read_reply(&other, reply, sizeof reply, &used));
+    assert(strstr(reply, "secret-classified|LOCAL|") &&
+           strstr(reply, "secret-sci|LOCAL|"));
+    assert(strncmp(reply, "0|", 2u) == 0);
+
+    assert(qihse_kv_set_user(store, "fedns:aaa-malformed", "0\tbad-uuid\t1", 0u, 0u, op));
+    send_page(&c, "0", "64");
+    used = 0; assert(read_reply(&c, reply, sizeof reply, &used));
+    assert(strstr(reply, "malformed") && !strstr(reply, "cluster-cfg"));
+    assert(qihse_kv_del_user(store, "fedns:aaa-malformed", op));
+    char oversized[160]; memset(oversized, 'x', sizeof oversized - 1u);
+    oversized[sizeof oversized - 1u] = '\0';
+    assert(qihse_kv_set_user(store, "fedns:aaa-oversized", oversized, 0u, 0u, op));
+    send_page(&c, "0", "64");
+    used = 0; assert(read_reply(&c, reply, sizeof reply, &used));
+    assert(strstr(reply, "oversized") && !strstr(reply, "cluster-cfg"));
+    assert(qihse_kv_del_user(store, "fedns:aaa-oversized", op));
+    assert(qihse_kv_set_user(store, "fedns:ns-page-003", "8\tbad\t2", 0u, 0u, op));
+    send_page(&c, "0", "64");
+    used = 0; assert(read_reply(&c, reply, sizeof reply, &used));
+    assert(strstr(reply, "malformed") && !strstr(reply, "ns-page-000"));
+    assert(qihse_kv_set_user(store, "fedns:ns-page-003", wire_value, 0u, 0u, op));
+    send_page(&c, "0", "65");
+    used = 0; assert(read_reply(&c, reply, sizeof reply, &used));
+    assert(strstr(reply, "COUNT must be 1..64"));
+    close(analyst.fd); close(other.fd);
+
     /* AGENTS.md invariant 3: low-clearance principal is denied FEDERATION.*
      * (a new externally reachable adapter). A tenant user (tenant_id != 0,
      * i.e. not the system domain) must be rejected with NOPERM and must not
@@ -468,6 +610,9 @@ static void test_resp_federation(void) {
     send_cmd(&g, "FEDERATION", "NS.LIST", NULL, NULL);
     used = 0; assert(read_reply(&g, reply, sizeof reply, &used));
     assert(strstr(reply, "NOPERM") != NULL);
+    send_page(&g, "0", "64");
+    used = 0; assert(read_reply(&g, reply, sizeof reply, &used));
+    assert(strstr(reply, "NOPERM") && !strstr(reply, "ns-page-000"));
     /* FEDERATION.NS.REGISTER is denied — no namespace creation. */
     send_cmd(&g, "FEDERATION", "NS.REGISTER", "evil", "LOCAL");
     used = 0; assert(read_reply(&g, reply, sizeof reply, &used));
@@ -478,7 +623,7 @@ static void test_resp_federation(void) {
     qihse_resp_server_stop(server);
     qihse_resp_server_destroy(server);
     qihse_kv_store_destroy(store);
-    printf("PASS RESP FEDERATION.STATUS/STATE/NS.REGISTER/LIST/WRITABLE/UNREGISTER (AC1+AC2) + tenant-guest NOPERM\n");
+    printf("PASS RESP FEDERATION.STATUS/STATE/NS.REGISTER/LIST/PAGE/WRITABLE/UNREGISTER + low-clearance/SCI/tenant denials\n");
 }
 
 extern char** environ;

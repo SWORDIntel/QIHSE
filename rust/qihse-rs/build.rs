@@ -23,6 +23,10 @@ fn main() {
         // The input header we would like to generate
         // bindings for.
         .header("wrapper.h")
+        // glibc's private FILE is only used behind pointers here; bindgen's
+        // opaque one-byte stand-in must not emit a contradictory layout test.
+        .blocklist_type("^_IO_FILE$")
+        .raw_line("pub type _IO_FILE = ::std::ffi::c_void;")
         // Add include path
         .clang_arg(format!("-I{}/include", qihse_path))
         .clang_arg(format!("-I{}/algorithms", qihse_path))

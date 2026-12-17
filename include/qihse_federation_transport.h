@@ -184,6 +184,33 @@ qihse_peer_verdict_t qihse_federation_tls_session_recheck(
     qihse_fed_tls_session_t* session,
     qihse_runtime_trust_t* out_trust);
 
+/* One bounded QMSC frame on this authenticated TLS session, never a raw fd or
+ * replication operation. Return OK, CLOSED (including a peer that closes before
+ * ACK), TIMEOUT, INVALID (malformed/oversized frame), UNTRUSTED (current peer
+ * check failed), or IO_ERROR. No partial frame is returned. The caller owns
+ * exclusive session I/O; failures require discarding the session. timeout_ms
+ * must be 1..10000 and bounds the entire TLS frame, not each SSL read/write.
+ * Trust-store rechecks are synchronous and can extend wall-clock time beyond
+ * this deadline; callers need separate store availability limits. The caller
+ * must still bind sender/receiver and challenge to the TLS identity. */
+typedef enum qihse_fed_frame_result {
+    QIHSE_FED_FRAME_OK = 0,
+    QIHSE_FED_FRAME_CLOSED = 1,
+    QIHSE_FED_FRAME_TIMEOUT = 2,
+    QIHSE_FED_FRAME_INVALID = 3,
+    QIHSE_FED_FRAME_UNTRUSTED = 4,
+    QIHSE_FED_FRAME_IO_ERROR = 5
+} qihse_fed_frame_result_t;
+
+#define QIHSE_FED_CONTROL_HEADER_BYTES 92u
+#define QIHSE_FED_CONTROL_MAX_FRAME (QIHSE_FED_CONTROL_HEADER_BYTES + 16384u)
+qihse_fed_frame_result_t qihse_federation_tls_control_write(
+    qihse_fed_tls_session_t* session, const uint8_t* frame, size_t length,
+    int timeout_ms);
+qihse_fed_frame_result_t qihse_federation_tls_control_read(
+    qihse_fed_tls_session_t* session, uint8_t* frame, size_t capacity,
+    size_t* out_length, int timeout_ms);
+
 /* ── Replication transport over the verified channel ───────────────────── */
 
 /* Build transport ops bound to a session.  The peer identity comes from the

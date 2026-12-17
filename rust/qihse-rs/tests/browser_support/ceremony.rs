@@ -10,7 +10,7 @@
 use base64::Engine;
 use p256::ecdsa::signature::Signer;
 use p256::ecdsa::{DerSignature, SigningKey};
-use serde_json::{Value, json};
+use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 
 pub const UP: u8 = 0x01;
@@ -51,12 +51,20 @@ impl SyntheticAuthenticator {
 
     fn public_coordinates(&self) -> (Vec<u8>, Vec<u8>) {
         let encoded = self.signing.verifying_key().to_encoded_point(false);
-        (encoded.x().expect("uncompressed").to_vec(), encoded.y().expect("uncompressed").to_vec())
+        (
+            encoded.x().expect("uncompressed").to_vec(),
+            encoded.y().expect("uncompressed").to_vec(),
+        )
     }
 
     /// Wire-exact authenticator data. The AT flag is set only when attested
     /// credential data is carried.
-    pub fn auth_data(&self, sign_count: u32, attested: Option<(&[u8], &ciborium::Value)>, flags: Option<u8>) -> Vec<u8> {
+    pub fn auth_data(
+        &self,
+        sign_count: u32,
+        attested: Option<(&[u8], &ciborium::Value)>,
+        flags: Option<u8>,
+    ) -> Vec<u8> {
         let mut out = self.rp_id_hash.to_vec();
         let mut bits = flags.unwrap_or(UP | UV);
         if attested.is_some() {
@@ -66,7 +74,9 @@ impl SyntheticAuthenticator {
         out.extend_from_slice(&sign_count.to_be_bytes());
         if let Some((credential_id, cose)) = attested {
             out.extend_from_slice(&[0u8; 16]); // zero AAGUID
-            out.extend_from_slice(&u16::to_be_bytes(u16::try_from(credential_id.len()).expect("credential id fits")));
+            out.extend_from_slice(&u16::to_be_bytes(
+                u16::try_from(credential_id.len()).expect("credential id fits"),
+            ));
             out.extend_from_slice(credential_id);
             let mut encoded = Vec::new();
             ciborium::into_writer(cose, &mut encoded).expect("encode COSE key");
@@ -92,7 +102,14 @@ impl SyntheticAuthenticator {
     }
 
     /// `navigator.credentials.create()` result for an enrollment challenge.
-    pub fn attestation(&self, challenge: &str, credential_id: &[u8], sign_count: u32, origin: Option<&str>, raw_id: Option<&[u8]>) -> Value {
+    pub fn attestation(
+        &self,
+        challenge: &str,
+        credential_id: &[u8],
+        sign_count: u32,
+        origin: Option<&str>,
+        raw_id: Option<&[u8]>,
+    ) -> Value {
         let cose = self.cose_key();
         let auth = self.auth_data(sign_count, Some((credential_id, &cose)), None);
         let attestation = ciborium::Value::Map(vec![

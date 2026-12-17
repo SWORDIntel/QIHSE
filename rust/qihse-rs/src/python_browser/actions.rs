@@ -43,6 +43,7 @@ pub const TRUST_STATES: [&str; 6] = [
 ];
 pub const CONSISTENCY_CLASSES: [&str; 5] =
     ["LOCAL", "EVENTUAL", "CAUSAL", "QUORUM", "LINEARIZABLE"];
+const LEGACY_TRUST_STATES: [&str; 3] = ["PENDING", "APPROVED", "REVOKED"];
 
 // The deliberate escape hatch ("control surfaces if they're ever needed"): a
 // file on the BRIDGE HOST (never reachable from the browser) in which the
@@ -169,11 +170,13 @@ fn uuid36(args: &ActionArgs, name: &str) -> Result<String, ActionError> {
 fn decimal_arg(args: &ActionArgs, name: &str, lo: u64, hi: u64) -> Result<String, ActionError> {
     let number = match args.get(name) {
         Some(Arg::Text(s))
-            if !s.is_empty() && s.len() <= 20 && s.bytes().all(|b| b.is_ascii_digit()) =>
+            if !s.is_empty()
+                && s.len() <= 20
+                && !s.starts_with('0')
+                && s.bytes().all(|b| b.is_ascii_digit()) =>
         {
             s.parse::<u64>().ok()
         }
-        Some(Arg::Int(n)) => u64::try_from(*n).ok(),
         _ => None,
     };
     match number {
@@ -228,8 +231,8 @@ fn b_moveslots(seeds: &[NodeSpec], args: &ActionArgs) -> Result<PreparedAction, 
 fn uuid_command(sub: &'static str, args: &ActionArgs) -> Result<PreparedAction, ActionError> {
     let uuid = uuid36(args, "uuid")?;
     let mut wire = vec!["FEDERATION".into(), sub.into(), uuid];
-    if sub == "NODE.APPROVE" && args.contains_key("epoch") {
-        wire.push(decimal_arg(args, "epoch", 1, i64::MAX as u64)?);
+    if sub == "NODE.APPROVE" && args.contains_key("enrollment_epoch") {
+        wire.push(decimal_arg(args, "enrollment_epoch", 1, i64::MAX as u64)?);
     }
     finish(wire)
 }
@@ -238,7 +241,7 @@ fn lease_command(sub: &'static str, args: &ActionArgs) -> Result<PreparedAction,
     let lease = uuid36(args, "lease_id")?;
     let mut wire = vec!["FEDERATION".into(), sub.into(), lease];
     if sub == "LEASE.RENEW" {
-        wire.push(decimal_arg(args, "ttl_ms", 1, 86_400_000)?);
+        wire.push(int_arg(args, "ttl_ms", 1, 86_400_000)?.to_string());
         wire.push(decimal_arg(args, "expected_generation", 1, u64::MAX - 1)?);
     }
     finish(wire)
@@ -246,7 +249,13 @@ fn lease_command(sub: &'static str, args: &ActionArgs) -> Result<PreparedAction,
 
 fn b_trust_set(_: &[NodeSpec], args: &ActionArgs) -> Result<PreparedAction, ActionError> {
     let uuid = uuid36(args, "uuid")?;
-    let state = enum_arg(args, "state", &TRUST_STATES)?;
+    let state = str_arg(args, "state", 32)?;
+    if !TRUST_STATES.contains(&state.as_str()) {
+        return Err(ActionError::new(
+            "BAD_ARG",
+            "state must be an uppercase trust state",
+        ));
+    }
     let result = str_arg(args, "result", 63)?;
     if !result
         .bytes()
@@ -264,7 +273,10 @@ fn b_trust_set(_: &[NodeSpec], args: &ActionArgs) -> Result<PreparedAction, Acti
 }
 
 fn b_fed_state(_: &[NodeSpec], args: &ActionArgs) -> Result<PreparedAction, ActionError> {
-    let state = enum_arg(args, "state", &FEDERATION_STATES)?.to_ascii_lowercase();
+    let state = str_arg(args, "state", 32)?;
+    if !FEDERATION_STATES.contains(&state.to_ascii_uppercase().as_str()) {
+        return Err(ActionError::new("BAD_ARG", "invalid federation state"));
+    }
     finish(vec!["FEDERATION".into(), "STATE".into(), state])
 }
 
@@ -274,7 +286,13 @@ fn b_bgsave(_: &[NodeSpec], _: &ActionArgs) -> Result<PreparedAction, ActionErro
 
 fn b_ns_register(_: &[NodeSpec], args: &ActionArgs) -> Result<PreparedAction, ActionError> {
     let name = str_arg(args, "name", 63)?;
-    let class = enum_arg(args, "class", &CONSISTENCY_CLASSES)?;
+    let class = str_arg(args, "class", 32)?;
+    if !CONSISTENCY_CLASSES.contains(&class.as_str()) {
+        return Err(ActionError::new(
+            "BAD_ARG",
+            "class must be an uppercase consistency class",
+        ));
+    }
     finish(vec!["FEDERATION".into(), "NS.REGISTER".into(), name, class])
 }
 
@@ -283,21 +301,122 @@ fn b_ns_unregister(_: &[NodeSpec], args: &ActionArgs) -> Result<PreparedAction, 
     finish(vec!["FEDERATION".into(), "NS.UNREGISTER".into(), name])
 }
 
+// Legacy Python's bounds count characters, not UTF-8 bytes. Keep the C-facing
+// frozen v1 builders above separate: their wire constraints are different.
+fn legacy_text(args: &ActionArgs, name: &str, max: usize) -> Result<String, ActionError> {
+    match args.get(name) {
+        Some(Arg::Text(text))
+            if !text.is_empty()
+                && text.chars().count() <= max
+                && !text.chars().any(char::is_control) =>
+        {
+            Ok(text.clone())
+        }
+        _ => Err(ActionError::new(
+            "BAD_ARG",
+            format!("{name} must be a non-empty string (<= {max} chars)"),
+        )),
+    }
+}
+
+fn legacy_enum<A: AsRef<str>>(
+    args: &ActionArgs,
+    name: &str,
+    allowed: &[A],
+) -> Result<String, ActionError> {
+    let value = legacy_text(args, name, 32)?.to_uppercase();
+    if allowed.iter().any(|candidate| candidate.as_ref() == value) {
+        Ok(value)
+    } else {
+        Err(ActionError::new(
+            "BAD_ARG",
+            format!("{name} has an invalid value"),
+        ))
+    }
+}
+
+fn legacy_uuid(args: &ActionArgs) -> Result<String, ActionError> {
+    let uuid = legacy_text(args, "uuid", 32)?;
+    if uuid.len() != 32 || !uuid.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return Err(ActionError::new("BAD_ARG", "uuid has an invalid format"));
+    }
+    Ok(uuid.to_ascii_lowercase())
+}
+
+fn legacy_prepare(
+    seeds: &[NodeSpec],
+    name: &str,
+    args: &ActionArgs,
+) -> Result<PreparedAction, ActionError> {
+    let prefix = |sub: &str| vec!["FEDERATION".into(), sub.into()];
+    match name {
+        "trust_set" => {
+            let mut wire = prefix("TRUST.SET");
+            wire.extend([
+                legacy_uuid(args)?,
+                legacy_enum(args, "state", &LEGACY_TRUST_STATES)?,
+                legacy_text(args, "result", 64)?,
+            ]);
+            finish(wire)
+        }
+        "node_approve" | "node_revoke" => {
+            let mut wire = prefix(if name == "node_approve" {
+                "NODE.APPROVE"
+            } else {
+                "NODE.REVOKE"
+            });
+            wire.push(legacy_uuid(args)?);
+            finish(wire)
+        }
+        "lease_release" | "lease_renew" => {
+            let mut wire = prefix(if name == "lease_release" {
+                "LEASE.RELEASE"
+            } else {
+                "LEASE.RENEW"
+            });
+            wire.push(legacy_text(args, "lease_id", 256)?);
+            if name == "lease_renew" {
+                wire.push(int_arg(args, "ttl_ms", 1, 86_400_000)?.to_string());
+                let generation = legacy_text(args, "expected_generation", 20)?;
+                if generation.starts_with('0')
+                    || !generation.bytes().all(|b| b.is_ascii_digit())
+                    || !matches!(generation.parse::<u64>(), Ok(1..=u64::MAX))
+                    || generation == u64::MAX.to_string()
+                {
+                    return Err(ActionError::new("BAD_ARG", "invalid lease renewal bounds"));
+                }
+                wire.push(generation);
+            }
+            finish(wire)
+        }
+        "fed_state" => finish(vec![
+            "FEDERATION".into(),
+            "STATE".into(),
+            legacy_enum(args, "state", &FEDERATION_STATES)?,
+        ]),
+        "ns_register" => finish(vec![
+            "FEDERATION".into(),
+            "NS.REGISTER".into(),
+            legacy_text(args, "name", 128)?,
+            legacy_enum(args, "class", &CONSISTENCY_CLASSES)?,
+        ]),
+        "ns_unregister" => finish(vec![
+            "FEDERATION".into(),
+            "NS.UNREGISTER".into(),
+            legacy_text(args, "name", 128)?,
+        ]),
+        "moveslots" => b_moveslots(seeds, args),
+        "bgsave" => b_bgsave(seeds, args),
+        _ => Err(ActionError::new("UNKNOWN_ACTION", "not in the allowlist")),
+    }
+}
+
 #[derive(Clone, Debug)]
 enum ParamSpec {
-    Int {
-        lo: i64,
-        hi: i64,
-    },
-    Enum {
-        values: Vec<String>,
-    },
+    Int { lo: i64, hi: i64 },
+    Enum { values: Vec<String> },
     Hex32,
-    Text {
-        max: usize,
-    },
-    /// `$key` appears in the wire but has no spec in the action file: shown
-    /// in the schema (type string) and refused at preparation time.
+    Text { max: usize },
     Missing,
 }
 
@@ -352,7 +471,7 @@ impl Action {
         }
         match &self.kind {
             Kind::Builtin { builder } => builder(seeds, args),
-            Kind::Extra { wire, params } => build_extra(wire, params, args),
+            Kind::Extra { wire, params } => build_extra(wire, params, args, false),
         }
     }
 }
@@ -361,6 +480,7 @@ fn build_extra(
     wire: &[String],
     params: &BTreeMap<String, ParamSpec>,
     args: &ActionArgs,
+    legacy: bool,
 ) -> Result<PreparedAction, ActionError> {
     let mut out: Vec<String> = Vec::with_capacity(wire.len());
     for token in wire {
@@ -371,10 +491,12 @@ fn build_extra(
                     format!("${key} has no param spec in the action file"),
                 )
             })?;
-            out.push(match spec {
+            let value = match spec {
                 ParamSpec::Int { lo, hi } => int_arg(args, key, *lo, *hi)?.to_string(),
+                ParamSpec::Enum { values } if legacy => legacy_enum(args, key, values)?,
                 ParamSpec::Enum { values } => enum_arg(args, key, values)?,
                 ParamSpec::Hex32 => hex32(args, key)?,
+                ParamSpec::Text { max } if legacy => legacy_text(args, key, *max)?,
                 ParamSpec::Text { max } => str_arg(args, key, *max)?,
                 ParamSpec::Missing => {
                     return Err(ActionError::new(
@@ -382,7 +504,14 @@ fn build_extra(
                         format!("${key} has no param spec in the action file"),
                     ))
                 }
-            });
+            };
+            if value.chars().any(char::is_whitespace) {
+                return Err(ActionError::new(
+                    "BAD_ARG",
+                    format!("${key} cannot contain whitespace"),
+                ));
+            }
+            out.push(value);
         } else {
             out.push(token.clone());
         }
@@ -407,6 +536,7 @@ fn is_falsy(value: &Value) -> bool {
 #[derive(Clone)]
 pub struct ActionRegistry {
     actions: Vec<Action>,
+    legacy: bool,
 }
 
 impl Default for ActionRegistry {
@@ -425,6 +555,7 @@ impl ActionRegistry {
     pub fn builtins() -> Self {
         let arg = |name: &str, kind: &str| json!({"name": name, "type": kind});
         Self {
+            legacy: false,
             actions: vec![
                 Action::builtin(
                     "moveslots",
@@ -475,7 +606,7 @@ impl ActionRegistry {
                     "Approve an enrolled node",
                     vec![
                         arg("uuid", "string"),
-                        json!({"name": "epoch", "type": "string", "required": false}),
+                        json!({"name": "enrollment_epoch", "type": "string", "required": false}),
                     ],
                     |_, args| uuid_command("NODE.APPROVE", args),
                 ),
@@ -505,6 +636,23 @@ impl ActionRegistry {
         }
     }
 
+    /// Python `/api/*` action contract, without changing frozen `/api/v1/*`.
+    pub fn legacy() -> Self {
+        let mut registry = Self::builtins();
+        registry.legacy = true;
+        if let Some(action) = registry.actions.iter_mut().find(|a| a.name == "trust_set") {
+            action.arg_schema[1]["values"] = values(&LEGACY_TRUST_STATES);
+        }
+        if let Some(action) = registry
+            .actions
+            .iter_mut()
+            .find(|a| a.name == "node_approve")
+        {
+            action.arg_schema.pop();
+        }
+        registry
+    }
+
     pub fn get(&self, name: &str) -> Option<&Action> {
         self.actions.iter().find(|action| action.name == name)
     }
@@ -518,7 +666,11 @@ impl ActionRegistry {
 
     fn param_spec(spec: &Value) -> Result<ParamSpec, ActionError> {
         let bad = |message: &str| ActionError::new("BAD_ACTION_FILE", message);
-        let kind = spec.get("type").and_then(Value::as_str).unwrap_or("string");
+        let kind = match spec.get("type") {
+            None => "string",
+            Some(Value::String(kind)) => kind.as_str(),
+            _ => return Err(bad("param type must be a string")),
+        };
         match kind {
             "int" => {
                 let (lo, hi) = match spec.get("range") {
@@ -534,6 +686,9 @@ impl ActionRegistry {
                     }
                     Some(_) => return Err(bad("int range must be two integers")),
                 };
+                if lo > hi {
+                    return Err(bad("int range lower bound exceeds upper bound"));
+                }
                 Ok(ParamSpec::Int { lo, hi })
             }
             "enum" => {
@@ -547,8 +702,15 @@ impl ActionRegistry {
                         .iter()
                         .map(|item| {
                             item.as_str()
-                                .map(|value| value.to_uppercase())
-                                .ok_or_else(|| bad("enum values must be strings"))
+                                .filter(|value| {
+                                    !value.is_empty()
+                                        && value.len() <= 32
+                                        && !value.chars().any(char::is_control)
+                                })
+                                .map(str::to_uppercase)
+                                .ok_or_else(|| {
+                                    bad("enum values must be non-empty safe strings <=32 bytes")
+                                })
                         })
                         .collect::<Result<_, _>>()?,
                     Some(_) => return Err(bad("enum values must be strings")),
@@ -556,7 +718,7 @@ impl ActionRegistry {
                 Ok(ParamSpec::Enum { values })
             }
             "hex32" => Ok(ParamSpec::Hex32),
-            _ => {
+            "string" => {
                 let max = match spec.get("max") {
                     None => 256,
                     Some(max) => max
@@ -568,6 +730,7 @@ impl ActionRegistry {
                     max: usize::try_from(max).unwrap_or(256),
                 })
             }
+            _ => Err(bad("unknown param type")),
         }
     }
 
@@ -621,6 +784,46 @@ impl ActionRegistry {
                 .map(|t| t.as_str().expect("string checked").to_owned())
                 .collect();
             wire[0] = wire[0].to_uppercase();
+            if wire.iter().any(|t| {
+                t.is_empty()
+                    || t.chars().any(char::is_control)
+                    || (!t.starts_with('$') && t.chars().any(char::is_whitespace))
+            }) || wire[0].starts_with('$')
+            {
+                return Err(ActionError::new(
+                    "BAD_ACTION_FILE",
+                    format!("{where_}: unsafe command token"),
+                ));
+            }
+            // The touch binds a rendered canonical string. An extra action
+            // must not reinterpret a built-in's whitespace-bearing argument.
+            if (wire[0] == "FEDERATION"
+                && wire.get(1).is_some_and(|sub| {
+                    sub.starts_with('$')
+                        || [
+                            "TRUST.SET",
+                            "LEASE.RELEASE",
+                            "LEASE.RENEW",
+                            "STATE",
+                            "NODE.APPROVE",
+                            "NODE.REVOKE",
+                            "NS.REGISTER",
+                            "NS.UNREGISTER",
+                        ]
+                        .iter()
+                        .any(|builtin| sub.eq_ignore_ascii_case(builtin))
+                }))
+                || (wire[0] == "CLUSTER"
+                    && wire.get(1).is_some_and(|sub| {
+                        sub.starts_with('$') || sub.eq_ignore_ascii_case("MOVESLOTS")
+                    }))
+                || wire[0] == "BGSAVE"
+            {
+                return Err(ActionError::new(
+                    "BAD_ACTION_FILE",
+                    format!("{where_}: command shadows a built-in"),
+                ));
+            }
             if FORBIDDEN_EXTRA.contains(&wire[0].as_str()) {
                 return Err(ActionError::new(
                     "FORBIDDEN_ACTION",
@@ -686,7 +889,19 @@ impl ActionRegistry {
                             ))
                         }
                     };
-                    specs.insert(key.clone(), Self::param_spec(spec)?);
+                    let mut parsed = Self::param_spec(spec)?;
+                    if self.legacy {
+                        if let (ParamSpec::Enum { values }, Some(Value::Array(items))) =
+                            (&mut parsed, spec.get("values"))
+                        {
+                            *values = items
+                                .iter()
+                                .filter_map(Value::as_str)
+                                .map(str::to_owned)
+                                .collect();
+                        }
+                    }
+                    specs.insert(key.clone(), parsed);
                 } else {
                     specs.insert(key.clone(), ParamSpec::Missing);
                 }
@@ -743,7 +958,39 @@ impl ActionRegistry {
                 format!("{action_name:?} is not in the allowlist"),
             )
         })?;
-        action.canonical(seeds, args)
+        if self.legacy && matches!(action.kind, Kind::Builtin { .. }) {
+            if let Some(key) = args.keys().find(|key| {
+                !action
+                    .arg_schema
+                    .iter()
+                    .any(|field| field["name"] == key.as_str())
+            }) {
+                return Err(ActionError::new(
+                    "BAD_ARG",
+                    format!("unsupported argument {key}"),
+                ));
+            }
+            legacy_prepare(seeds, action_name, args)
+        } else if self.legacy && matches!(action.kind, Kind::Extra { .. }) {
+            if let Some(key) = args.keys().find(|key| {
+                !action
+                    .arg_schema
+                    .iter()
+                    .any(|field| field["name"] == key.as_str())
+            }) {
+                return Err(ActionError::new(
+                    "BAD_ARG",
+                    format!("unsupported argument {key}"),
+                ));
+            }
+            if let Kind::Extra { wire, params } = &action.kind {
+                build_extra(wire, params, args, true)
+            } else {
+                unreachable!()
+            }
+        } else {
+            action.canonical(seeds, args)
+        }
     }
 
     /// Validate → dispatch once on the first seeded node → relay the server's
@@ -771,7 +1018,7 @@ impl ActionRegistry {
             Ok(reply) => {
                 let text = reply_to_json(&reply);
                 log(format!(
-                    "ACTION principal={principal} node={idx} cmd={canonical:?} -> ok: {text}"
+                    "ACTION principal={principal} node={idx} cmd={canonical:?} -> ok"
                 ));
                 Ok(DispatchResult {
                     ok: true,
@@ -840,10 +1087,172 @@ mod d9_wire_tests {
     }
 
     #[test]
+    fn legacy_python_wire_contract_keeps_frozen_v1_separate() {
+        let registry = ActionRegistry::legacy();
+        let legacy = |name: &str, fields: &[(&str, Arg)]| {
+            registry.prepare_with_seeds(
+                &[],
+                name,
+                &fields
+                    .iter()
+                    .map(|(k, v)| ((*k).into(), v.clone()))
+                    .collect(),
+            )
+        };
+        let id = "0123456789abcdef0123456789ABCDEF";
+        assert_eq!(
+            legacy("node_approve", &[("uuid", Arg::Text(id.into()))])
+                .unwrap()
+                .canonical,
+            "FEDERATION NODE.APPROVE 0123456789abcdef0123456789abcdef"
+        );
+        assert_eq!(
+            legacy("node_approve", &[("uuid", Arg::Text(ID.into()))])
+                .unwrap_err()
+                .code,
+            "BAD_ARG"
+        );
+        assert_eq!(
+            legacy(
+                "node_approve",
+                &[
+                    ("uuid", Arg::Text(id.into())),
+                    ("enrollment_epoch", Arg::Text("42".into()))
+                ]
+            )
+            .unwrap_err()
+            .code,
+            "BAD_ARG"
+        );
+        assert_eq!(
+            legacy(
+                "trust_set",
+                &[
+                    ("uuid", Arg::Text(id.into())),
+                    ("state", Arg::Text("approved".into())),
+                    ("result", Arg::Text("x".repeat(64)))
+                ]
+            )
+            .unwrap()
+            .wire[3],
+            "APPROVED"
+        );
+        assert_eq!(
+            legacy(
+                "trust_set",
+                &[
+                    ("uuid", Arg::Text(id.into())),
+                    ("state", Arg::Text("TRUSTED".into())),
+                    ("result", Arg::Text("x".into()))
+                ]
+            )
+            .unwrap_err()
+            .code,
+            "BAD_ARG"
+        );
+        assert_eq!(
+            legacy("fed_state", &[("state", Arg::Text("fenced".into()))])
+                .unwrap()
+                .canonical,
+            "FEDERATION STATE FENCED"
+        );
+        assert_eq!(
+            ActionRegistry::builtins()
+                .prepare_with_seeds(
+                    &[],
+                    "fed_state",
+                    &[("state".into(), Arg::Text("fenced".into()))].into()
+                )
+                .unwrap()
+                .canonical,
+            "FEDERATION STATE fenced"
+        );
+        assert!(legacy(
+            "ns_register",
+            &[
+                ("name", Arg::Text("é".repeat(128))),
+                ("class", Arg::Text("eventual".into()))
+            ]
+        )
+        .is_ok());
+        assert_eq!(
+            legacy("ns_unregister", &[("name", Arg::Text("x".repeat(129)))])
+                .unwrap_err()
+                .code,
+            "BAD_ARG"
+        );
+        assert_eq!(
+            legacy(
+                "lease_renew",
+                &[
+                    ("lease_id", Arg::Text("lease".into())),
+                    ("ttl_ms", Arg::Int(1)),
+                    ("expected_generation", Arg::Text(u64::MAX.to_string()))
+                ]
+            )
+            .unwrap_err()
+            .code,
+            "BAD_ARG"
+        );
+    }
+
+    #[test]
+    fn extra_specs_fail_closed_before_any_dispatch() {
+        for invalid in [
+            json!({"type":"raw"}),
+            json!({"type":42}),
+            json!({"type":"int", "range":[9,2]}),
+            json!({"type":"enum", "values":["GOOD", 2]}),
+            json!({"type":"string", "max":0}),
+        ] {
+            assert_eq!(
+                ActionRegistry::param_spec(&invalid).unwrap_err().code,
+                "BAD_ACTION_FILE"
+            );
+        }
+        let spec =
+            ActionRegistry::param_spec(&json!({"type":"enum", "values":["lowercase"]})).unwrap();
+        assert!(matches!(spec, ParamSpec::Enum { values } if values == ["LOWERCASE"]));
+        let wire = vec!["REPL".into(), "$mode".into()];
+        let args = [("mode".into(), Arg::Text("sync".into()))]
+            .into_iter()
+            .collect();
+        let mut params = BTreeMap::new();
+        params.insert(
+            "mode".into(),
+            ParamSpec::Enum {
+                values: vec!["SYNC".into()],
+            },
+        );
+        assert_eq!(
+            build_extra(&wire, &params, &args, true).unwrap().canonical,
+            "REPL SYNC"
+        );
+        params.insert(
+            "mode".into(),
+            ParamSpec::Enum {
+                values: vec!["sync".into()],
+            },
+        );
+        assert_eq!(
+            build_extra(&wire, &params, &args, true).unwrap_err().code,
+            "BAD_ARG"
+        );
+        params.insert("mode".into(), ParamSpec::Text { max: 256 });
+        let spaced = [("mode".into(), Arg::Text("a b".into()))]
+            .into_iter()
+            .collect();
+        assert_eq!(
+            build_extra(&wire, &params, &spaced, true).unwrap_err().code,
+            "BAD_ARG"
+        );
+    }
+
+    #[test]
     fn c_wire_contract_and_boundaries() {
         let trust = [
             ("uuid", Arg::Text(ID.into())),
-            ("state", Arg::Text("trusted_degraded".into())),
+            ("state", Arg::Text("TRUSTED_DEGRADED".into())),
             ("result", Arg::Text("Attested: pass".into())),
         ];
         assert_eq!(
@@ -857,7 +1266,7 @@ mod d9_wire_tests {
             ]
         );
         assert_eq!(
-            prepare("fed_state", &[("state", Arg::Text("FENCED".into()))])
+            prepare("fed_state", &[("state", Arg::Text("fenced".into()))])
                 .unwrap()
                 .wire,
             ["FEDERATION", "STATE", "fenced"]
@@ -926,7 +1335,7 @@ mod d9_wire_tests {
                 "node_approve",
                 &[
                     ("uuid", Arg::Text(ID.into())),
-                    ("epoch", Arg::Text(i64::MAX.to_string()))
+                    ("enrollment_epoch", Arg::Text(i64::MAX.to_string()))
                 ]
             )
             .unwrap()
@@ -939,7 +1348,7 @@ mod d9_wire_tests {
                     "node_approve",
                     &[
                         ("uuid", Arg::Text(ID.into())),
-                        ("epoch", Arg::Text(epoch.into()))
+                        ("enrollment_epoch", Arg::Text(epoch.into()))
                     ]
                 )
                 .unwrap_err()

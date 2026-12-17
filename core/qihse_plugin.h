@@ -184,7 +184,8 @@ qihse_error_t qihse_plugin_unload(qihse_backend_t backend);
  *
  * @param plugin_path Path to plugin file
  * @param info Output plugin information
- * @return QIHSE_OK on success, error code otherwise
+ * @return QIHSE_ERROR_NOT_IMPLEMENTED while plugin discovery is unavailable;
+ *         QIHSE_ERROR_INVALID_ARGUMENT for null path or output.
  */
 qihse_error_t qihse_plugin_get_info(
     const char* plugin_path,
@@ -197,7 +198,8 @@ qihse_error_t qihse_plugin_get_info(
  * @param plugin_dir Directory to scan
  * @param plugins Array to fill with plugin info
  * @param num_plugins Input: max plugins, Output: actual plugins
- * @return QIHSE_OK on success, error code otherwise
+ * @return QIHSE_ERROR_NOT_IMPLEMENTED while plugin discovery is unavailable;
+ *         QIHSE_ERROR_INVALID_ARGUMENT for null directory or count output.
  */
 qihse_error_t qihse_plugin_list_directory(
     const char* plugin_dir,

@@ -479,6 +479,12 @@ PyMODINIT_FUNC PyInit_qihse(void) {
         Py_DECREF(m);
         return NULL;
     }
+    Py_INCREF(&QihseDBType);
+    if (PyModule_AddObject(m, "Database", (PyObject *)&QihseDBType) < 0) {
+        Py_DECREF(&QihseDBType);
+        Py_DECREF(m);
+        return NULL;
+    }
 
     return m;
 }

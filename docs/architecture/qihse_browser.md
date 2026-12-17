@@ -192,20 +192,21 @@ the operator and comes back typed (never a gate error).
 
 ## Rust port (`qihse-browser`)
 
-`rust/qihse-rs/src/python_browser/` ports the bridge package module for
-module; `cargo build --manifest-path rust/qihse-rs/Cargo.toml --features
-python-port --bin qihse-browser` produces `qihse-browser` with the same flags
-and exit codes as `python -m qihse.browser`. The security model above is
-preserved: loopback-only bind, no ambient credentials in login mode, one KDF
-per login attempt, bounded threads and bodies, CSRF on POST, allowlist +
-command-bound WebAuthn for mutations, typed server refusals relayed verbatim.
-The credential file layout is shared with the Python bridge, so both can be
-run against the same enrolled keys. Deliberate differences (and the Python
-bugs they correct — `CLUSTER NODES` column indices, `MOVED` retarget parsing,
-enum-value case, cross-user enrollment) are listed in
-`rust/qihse-rs/README.md`; the not-ported surfaces answer explicitly rather
-than silently (`/api/thermal` → `501 UNSUPPORTED`; QKP transport flags are
-refused at startup).
+`rust/qihse-rs/src/python_browser/` contains an opt-in legacy-shaped bridge;
+`cargo build --locked --manifest-path rust/qihse-rs/Cargo.toml --features
+python-port --bin qihse-browser` produces a separate binary, not a replacement
+for `qihse_launcher.py` or a byte-for-byte CLI/HTTP parity claim. Its login-mode
+reads use session credentials; the listener remains loopback-only with bounded
+requests, CSRF on POST and command-bound WebAuthn for mutations. The credential
+file layout is shared with the Python bridge. Differences (including `CLUSTER
+NODES` parsing, `MOVED` retargets and legacy action validation) are recorded in
+`rust/qihse-rs/README.md` and `docs/PYTHON_RUST_SERVING_API_PARITY.md`.
+Legacy login-mode `/api/thermal` and `/api/fleet/thermal` now read explicitly
+mapped publisher keys as the requesting principal; absent/hidden values remain
+indistinguishable (`docs/RUST_THERMAL_LEGACY_MIGRATION.md`). Configured QKP1
+uses authenticated sealed transport without plaintext fallback. Frozen `/api/v1`
+still refuses thermal and all unapproved collection reads; experimental v2 GETs
+are not v1 additions. None of these paths authorizes a launcher switch.
 
 ## D9 opt-in operations/display delivery
 

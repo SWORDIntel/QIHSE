@@ -355,8 +355,12 @@ class BridgeHandler(BaseHTTPRequestHandler):
                 snap["topology"] = fleet.topology()
                 return self._json(200, snap)
             if path == "/api/cluster":
-                return self._json(200, {"topology": fleet.topology(),
-                                        "owners": fleet.slot_owners()})
+                topology = fleet.topology()
+                owners = {}
+                for run in topology["slots"]:
+                    addr = run["owner_addr"].lower()
+                    owners[addr] = owners.get(addr, 0) + run["count"]
+                return self._json(200, {"topology": topology, "owners": owners})
             if path in ("/api/thermal", "/api/fleet/thermal"):
                 from ..thermal import get_fleet_telemetry
                 return self._json(200, get_fleet_telemetry())

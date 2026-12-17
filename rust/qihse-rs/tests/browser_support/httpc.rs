@@ -28,7 +28,12 @@ pub struct Http {
 
 impl Http {
     pub fn new(port: u16) -> Self {
-        Self { base: format!("http://127.0.0.1:{port}"), cookie: None, csrf: None, origin: false }
+        Self {
+            base: format!("http://127.0.0.1:{port}"),
+            cookie: None,
+            csrf: None,
+            origin: false,
+        }
     }
 
     pub fn get(&self, path: &str) -> Reply {
@@ -48,9 +53,16 @@ impl Http {
         let (host, port) = authority.rsplit_once(':').expect("host:port");
         let port: u16 = port.parse().expect("port");
         let mut stream = TcpStream::connect((host, port)).expect("bridge reachable");
-        stream.set_read_timeout(Some(Duration::from_secs(120))).expect("timeout");
-        stream.set_write_timeout(Some(Duration::from_secs(120))).expect("timeout");
-        let payload = body.as_ref().map(|b| b.to_string().into_bytes()).unwrap_or_default();
+        stream
+            .set_read_timeout(Some(Duration::from_secs(120)))
+            .expect("timeout");
+        stream
+            .set_write_timeout(Some(Duration::from_secs(120)))
+            .expect("timeout");
+        let payload = body
+            .as_ref()
+            .map(|b| b.to_string().into_bytes())
+            .unwrap_or_default();
         let mut request = format!(
             "{method} {path} HTTP/1.1\r\nHost: {host}:{port}\r\nConnection: close\r\nContent-Type: application/json\r\nContent-Length: {}\r\n",
             payload.len()
@@ -92,7 +104,11 @@ impl Http {
 fn parse_reply(raw: &[u8]) -> Reply {
     let text = String::from_utf8_lossy(raw).into_owned();
     let Some((head, body)) = text.split_once("\r\n\r\n") else {
-        return Reply { status: 0, body: Value::Null, headers: Vec::new() };
+        return Reply {
+            status: 0,
+            body: Value::Null,
+            headers: Vec::new(),
+        };
     };
     let mut lines = head.lines();
     let status = lines
@@ -109,7 +125,11 @@ fn parse_reply(raw: &[u8]) -> Reply {
     } else {
         Value::String(body.to_owned())
     };
-    Reply { status, body, headers }
+    Reply {
+        status,
+        body,
+        headers,
+    }
 }
 
 /// Assertion helper: prints `[PASS] name` or exits with `[FAIL]`.

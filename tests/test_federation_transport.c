@@ -562,6 +562,7 @@ static void test_replication_over_real_tcp(const char* dir, const char* ca_key_p
     printf("PASS replication over TCP: verified fingerprint matches the enrolled record\n");
 }
 
+#ifndef QIHSE_MESH_NATIVE_FIXTURE
 int main(void) {
     char data_root[] = "build/fed_transport_XXXXXX";
     assert(mkdtemp(data_root));
@@ -605,3 +606,4 @@ int main(void) {
     printf("federation transport tests passed\n");
     return 0;
 }
+#endif

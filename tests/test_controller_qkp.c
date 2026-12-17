@@ -8,12 +8,15 @@
  *      refused — the sealed path is the only path
  *   3. a rogue client identity (not in the server's trust set) is
  *      rejected at the handshake
+ *   4. a correct server peer pin (node label + ML-DSA pub) is accepted
+ *   5. a wrong server node label is refused after the handshake
  *
  * Modeled on tests/test_pqc_handshake.c's daemon-spawn harness.
  */
 
 #include "persistence/qihse_pqc_crypto.h"
 #include "qihse_controller.h"
+#include "qihse_qkp.h"
 
 #include <assert.h>
 #include <errno.h>
@@ -37,6 +40,13 @@ static char g_root[64];
 static char g_srv_dir[128], g_cli_dir[128], g_rogue_dir[128];
 static char g_srv_pub[192];
 static pid_t g_daemon = -1;
+static unsigned g_controller_session_frees;
+
+void __real_qihse_qkp_session_free(qihse_qkp_session_t* session);
+void __wrap_qihse_qkp_session_free(qihse_qkp_session_t* session) {
+    if (session) g_controller_session_frees++;
+    __real_qihse_qkp_session_free(session);
+}
 
 static void rmrf(void) {
     char cmd[256];
@@ -197,6 +207,49 @@ int main(void) {
         qihse_controller_t* c = qihse_controller_connect(&cfg);
         assert(c == NULL);
         printf("[PASS] rogue client identity rejected at the handshake\n");
+    }
+
+    /* ── 4. correct server peer pin is accepted ───────────────────── */
+    {
+        const char* pubs[1] = { g_srv_pub };
+        qihse_controller_config_t cfg;
+        memset(&cfg, 0, sizeof(cfg));
+        cfg.host = "127.0.0.1";
+        cfg.port = PORT;
+        cfg.username = "GODMODE_OP";
+        cfg.password = PW;
+        cfg.timeout_ms = 20000;
+        cfg.qkp_identity_dir = g_cli_dir;
+        cfg.qkp_trusted_pubs = pubs;
+        cfg.qkp_trusted_count = 1;
+        cfg.qkp_expected_peer_node_id = "127.0.0.1";
+        cfg.qkp_expected_peer_dsa_pub_path = g_srv_pub;
+        qihse_controller_t* c = qihse_controller_connect(&cfg);
+        assert(c != NULL);
+        qihse_controller_destroy(c);
+        printf("[PASS] sealed controller: correct server node+key pin accepted\n");
+    }
+
+    /* ── 5. wrong server node label is refused after the handshake ── */
+    {
+        const char* pubs[1] = { g_srv_pub };
+        qihse_controller_config_t cfg;
+        memset(&cfg, 0, sizeof(cfg));
+        cfg.host = "127.0.0.1";
+        cfg.port = PORT;
+        cfg.username = "GODMODE_OP";
+        cfg.password = PW;
+        cfg.timeout_ms = 20000;
+        cfg.qkp_identity_dir = g_cli_dir;
+        cfg.qkp_trusted_pubs = pubs;
+        cfg.qkp_trusted_count = 1;
+        cfg.qkp_expected_peer_node_id = "wrong-node-label";
+        cfg.qkp_expected_peer_dsa_pub_path = g_srv_pub;
+        unsigned frees_before = g_controller_session_frees;
+        qihse_controller_t* c = qihse_controller_connect(&cfg);
+        assert(c == NULL);
+        assert(g_controller_session_frees == frees_before + 1);
+        printf("[PASS] sealed controller: wrong server node pin refused and session freed\n");
     }
     stop_daemon_safe();
 

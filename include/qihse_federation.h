@@ -292,6 +292,59 @@ uint64_t qihse_federation_journal_append(qihse_federation_journal_t* journal,
                                         const uint8_t* payload, size_t payload_len,
                                         qihse_federation_event_t* out_event);
 
+/* Durable, authenticated, explicit-ID append for at-least-once producers.
+ * Uses the scoped V2 event-stream topic "federation-idempotent" (NOT the legacy
+ * federation topic). Readers must use the scoped read API below with
+ * the authenticated user and (classification,sci) scope; legacy replay does not
+ * see these records. The record body uses the legacy serialized envelope
+ * layout with previous_hash zero; this separate topic is not a hash chain.
+ * Requires FEDERATION_WRITE and an active user authorized for the scope.
+ * request_id must be non-nil. principal_id must encode the authenticated
+ * qihse_user_get_id(user) in bytes 0..3, little-endian, bytes 4..15 zero.
+ * Strings must fit their fixed record fields without truncation. HLC is
+ * supplied verbatim, never minted by this API, so identical retries have
+ * identical bytes. A repeated ID with identical content returns the same
+ * stream_offset and duplicate=true; differing content is refused. Returns
+ * false (receipt untouched) on errors, conflicting IDs, or durability NONE.
+ * FDATASYNC/FULL use the V2 two-sync commit and directory fsync; callers
+ * must not interpret a failed write as proof of absence (retry the same ID).
+ * The offset may be zero; only the boolean return denotes success. */
+bool qihse_federation_journal_append_idempotent(
+    qihse_federation_journal_t* journal, const qihse_user_t* user,
+    uint16_t classification, uint16_t sci,
+    const qihse_federation_mutation_t* mutation,
+    const char* event_type, const char* resource_id,
+    const uint8_t* payload, size_t payload_len,
+    qihse_es_batch_result_t* receipt);
+
+/* Reserved object ACL grant for one system-domain HAX routing producer.
+ * Only an operator grants/revokes QIHSE_ACL_WRITE on this exact pair; it is
+ * not a general Federation write permission or a table-store object. */
+#define QIHSE_HAX_APPEND_ACL_NAMESPACE 0x48415831u /* HAX1 */
+#define QIHSE_HAX_APPEND_ACL_RESOURCE  0x41545231u /* ATR1 */
+
+/* Restricted append: same V2 receipt as above, but only routing decision or
+ * observation event types, resource hax/atr/<canonical request UUID>, and a
+ * system-domain principal holding TELEMETRY_WRITE plus this object ACL grant.
+ * Revocation is checked authoritatively on every append. */
+bool qihse_federation_journal_append_hax_idempotent(
+    qihse_federation_journal_t* journal, const qihse_user_t* user,
+    uint16_t classification, uint16_t sci,
+    const qihse_federation_mutation_t* mutation,
+    const char* event_type, const char* resource_id,
+    const uint8_t* payload, size_t payload_len,
+    qihse_es_batch_result_t* receipt);
+
+/* Read only the authenticated tenant's V2 explicit-ID records at this label.
+ * Requires FEDERATION_READ, active principal, clearance and SCI. Cursor is a
+ * physical byte offset; records are owned by the caller and must be freed
+ * with qihse_event_stream_batch_free(). Failure leaves cursor unchanged. */
+bool qihse_federation_journal_read_idempotent(
+    qihse_federation_journal_t* journal, const qihse_user_t* user,
+    uint16_t classification, uint16_t sci, uint64_t* cursor,
+    qihse_es_read_record_t* records, size_t capacity,
+    size_t max_payload_bytes, size_t* out_count);
+
 /* Replay events from a cursor (0 = beginning). Returns the number of events
  * replayed. cb returns false to stop. */
 typedef bool (*qihse_federation_journal_cb)(const qihse_federation_event_t* event,

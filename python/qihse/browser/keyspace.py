@@ -143,47 +143,62 @@ def _fetch_on(fleet: SessionFleet, idx: int, key: str) -> dict:
               "preview_kind": None, "truncated": False}
     if type_name == "string":
         raw = fleet.call(idx, "GETRANGE", key, "0", str(PREVIEW_BYTES - 1))
-        if raw.kind == "bulk":
-            result["preview_kind"] = "text"
-            result["preview"] = raw.value.decode("utf-8", "replace")
-            result["truncated"] = len(raw.value) >= PREVIEW_BYTES
-            # raw hex of the first 256 bytes: every record is inspectable
-            # even when it is binary (fingerprints, signatures, envelopes)
-            hexhead = fleet.call(idx, "GETRANGE", key, "0", "255")
-            if hexhead.kind == "bulk":
-                result["hex"] = hexhead.value.hex()
-                result["hex_len"] = len(hexhead.value)
+        if raw.kind != "bulk" or len(raw.value) > PREVIEW_BYTES:
+            raise ControllerError("invalid or oversized GETRANGE preview")
+        result["preview_kind"] = "text"
+        result["preview"] = raw.value.decode("utf-8", "replace")
+        result["truncated"] = len(raw.value) >= PREVIEW_BYTES
+        # Raw hex head preserves binary fingerprints and envelopes.
+        hexhead = fleet.call(idx, "GETRANGE", key, "0", "255")
+        if hexhead.kind != "bulk" or len(hexhead.value) > 256:
+            raise ControllerError("invalid or oversized GETRANGE hex head")
+        result["hex"] = hexhead.value.hex()
+        result["hex_len"] = len(hexhead.value)
     elif type_name == "list":
         reply = fleet.call(idx, "LRANGE", key, "0", str(PREVIEW_ELEMENTS - 1))
-        items = [_bulk_text(i) for i in reply.items] if reply.kind == "array" else []
+        items = [_bulk_text(i) for i in _preview_items(reply)]
         result["preview_kind"] = "list"
         result["preview"] = items
         result["truncated"] = len(items) >= PREVIEW_ELEMENTS
     elif type_name == "hash":
         reply = fleet.call(idx, "HGETALL", key)
         pairs = []
-        if reply.kind == "array":
-            it = reply.items
-            for i in range(0, len(it) - 1, 2):
-                pairs.append([_bulk_text(it[i]), _bulk_text(it[i + 1])])
-                if len(pairs) >= PREVIEW_ELEMENTS:
-                    break
+        it = _preview_items(reply, pairs=True)
+        for i in range(0, len(it), 2):
+            pairs.append([_bulk_text(it[i]), _bulk_text(it[i + 1])])
+            if len(pairs) >= PREVIEW_ELEMENTS:
+                break
         result["preview_kind"] = "hash"
         result["preview"] = pairs
         result["truncated"] = len(pairs) >= PREVIEW_ELEMENTS
     elif type_name == "set":
         reply = fleet.call(idx, "SMEMBERS", key)
-        items = [_bulk_text(i) for i in reply.items[:PREVIEW_ELEMENTS]] if reply.kind == "array" else []
+        items = [_bulk_text(i) for i in _preview_items(reply)[:PREVIEW_ELEMENTS]]
         result["preview_kind"] = "set"
         result["preview"] = items
         result["truncated"] = len(items) >= PREVIEW_ELEMENTS
     elif type_name == "zset":
         reply = fleet.call(idx, "ZRANGE", key, "0", str(PREVIEW_ELEMENTS - 1), "WITHSCORES")
-        items = [_bulk_text(i) for i in reply.items] if reply.kind == "array" else []
+        items = [_bulk_text(i) for i in _preview_items(reply)]
         result["preview_kind"] = "zset"
         result["preview"] = [items[i:i + 2] for i in range(0, len(items) - 1, 2)]
         result["truncated"] = len(result["preview"]) >= PREVIEW_ELEMENTS
     return result
+
+
+def _preview_items(reply, *, pairs: bool = False):
+    if reply.kind != "array" or len(reply.items) > (2048 if pairs else 1024):
+        raise ControllerError("invalid or oversized collection preview")
+    if pairs and len(reply.items) % 2:
+        raise ControllerError("incomplete collection preview pair")
+    total = 0
+    for item in reply.items:
+        if item.kind != "bulk":
+            raise ControllerError("invalid collection preview member")
+        total += len(item.value)
+        if total > 1024 * 1024:
+            raise ControllerError("oversized collection preview")
+    return reply.items
 
 
 def _bulk_text(reply) -> str:

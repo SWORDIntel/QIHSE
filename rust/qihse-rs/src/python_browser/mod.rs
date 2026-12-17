@@ -22,6 +22,8 @@ pub mod contract;
 pub mod fleet;
 pub mod http;
 pub mod keyspace;
+pub mod thermal;
+pub mod v2;
 pub mod webauthn;
 
 use std::time::{SystemTime, UNIX_EPOCH};

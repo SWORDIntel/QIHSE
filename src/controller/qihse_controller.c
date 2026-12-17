@@ -315,7 +315,17 @@ qihse_controller_t* qihse_controller_connect(const qihse_controller_config_t* co
             qihse_controller_destroy(c);    /* sealed connect refused */
             return NULL;
         }
-        c->qkp = s;
+        c->qkp = s;  /* destructor also owns the session on pin rejection */
+        if (config->qkp_expected_peer_node_id &&
+            config->qkp_expected_peer_node_id[0]) {
+            if (!config->qkp_expected_peer_dsa_pub_path ||
+                !qihse_qkp_client_session_is_replication_peer(
+                    s, config->qkp_expected_peer_node_id,
+                    config->qkp_expected_peer_dsa_pub_path)) {
+                qihse_controller_destroy(c);  /* sealed server pin mismatch */
+                return NULL;
+            }
+        }
     }
 
     if (config->username) {

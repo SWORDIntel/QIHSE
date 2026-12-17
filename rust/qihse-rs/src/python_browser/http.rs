@@ -6,7 +6,7 @@
 //! request can never be parsed from leftover bytes.
 
 use std::collections::BTreeMap;
-use std::io::{BufReader, Read, Write};
+use std::io::{self, BufReader, Read, Write};
 use std::net::TcpStream;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -14,6 +14,7 @@ pub const MAX_HEADER_BYTES: usize = 32 * 1024;
 pub const MAX_LINE_BYTES: usize = 8 * 1024;
 pub const MAX_HEADERS: usize = 64;
 pub const MAX_BODY_BYTES: usize = 1 << 20;
+const MAX_JSON_BODY_BYTES: usize = 16 * 1024 * 1024;
 pub const MAX_REQUESTS_PER_CONNECTION: usize = 1000;
 pub const IO_TIMEOUT: Duration = Duration::from_secs(30);
 /// How long a keep-alive connection may idle between requests before the
@@ -31,6 +32,8 @@ pub struct Request {
     pub path: String,
     /// First value per key, empty values dropped (`parse_qs` semantics).
     pub query: BTreeMap<String, String>,
+    /// Original query string, before legacy lossy decoding drops duplicates and empty values.
+    pub raw_query: String,
     pub headers: Vec<(String, String)>,
     pub body: Vec<u8>,
     pub keep_alive: bool,
@@ -53,12 +56,37 @@ pub struct Response {
     pub extra_headers: Vec<(String, String)>,
 }
 
+struct CappedJson(Vec<u8>);
+
+impl Write for CappedJson {
+    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+        if bytes.len() > MAX_JSON_BODY_BYTES - self.0.len() {
+            return Err(io::Error::other("JSON response exceeds 16 MiB"));
+        }
+        self.0.extend_from_slice(bytes);
+        Ok(bytes.len())
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
 impl Response {
     pub fn json(status: u16, value: &serde_json::Value) -> Self {
+        let mut body = CappedJson(Vec::new());
+        let status = if serde_json::to_writer(&mut body, value).is_ok() {
+            status
+        } else {
+            body.0 =
+                br#"{"error_class":"RESPONSE_TOO_LARGE","message":"JSON response exceeds 16 MiB"}"#
+                    .to_vec();
+            503
+        };
         Self {
             status,
             content_type: "application/json".into(),
-            body: serde_json::to_vec(value).unwrap_or_else(|_| b"{}".to_vec()),
+            body: body.0,
             extra_headers: Vec::new(),
         }
     }
@@ -265,13 +293,16 @@ fn parse_from(
     if method.is_empty()
         || target.is_empty()
         || !method.bytes().all(|b| b.is_ascii_alphabetic())
-        || !version.starts_with("HTTP/1.")
+        || (version != "HTTP/1.0" && version != "HTTP/1.1")
     {
         return Err(ReadError::new(
             505,
             "BAD_REQUEST",
-            "only HTTP/1.x is supported",
+            "only HTTP/1.0 and HTTP/1.1 are supported",
         ));
+    }
+    if parts.next().is_some() {
+        return Err(bad("malformed request line"));
     }
 
     let mut headers: Vec<(String, String)> = Vec::new();
@@ -304,16 +335,22 @@ fn parse_from(
             .map(|(_, value)| value.as_str())
     };
     // Reject ambiguous framing instead of choosing one of several lengths.
-    if ["Content-Length", "Transfer-Encoding", "Host", "Origin"]
-        .iter()
-        .any(|name| {
-            headers
-                .iter()
-                .filter(|(key, _)| key.eq_ignore_ascii_case(name))
-                .count()
-                > 1
-        })
-    {
+    if [
+        "Content-Length",
+        "Transfer-Encoding",
+        "Host",
+        "Origin",
+        "Cookie",
+        "X-QIHSE-CSRF",
+    ]
+    .iter()
+    .any(|name| {
+        headers
+            .iter()
+            .filter(|(key, _)| key.eq_ignore_ascii_case(name))
+            .count()
+            > 1
+    }) {
         return Err(bad("ambiguous body framing"));
     }
     let connection = request_header("Connection")
@@ -403,6 +440,7 @@ fn parse_from(
         method,
         path: decoded_path,
         query: parsed_query,
+        raw_query: query.to_owned(),
         headers,
         body,
         keep_alive,
@@ -489,6 +527,28 @@ mod tests {
     use super::*;
 
     #[test]
+    fn json_response_caps_serialization_without_partial_payload() {
+        let exact = Response::json(
+            200,
+            &serde_json::Value::String("x".repeat(MAX_JSON_BODY_BYTES - 2)),
+        );
+        assert_eq!(exact.status, 200);
+        assert_eq!(exact.body.len(), MAX_JSON_BODY_BYTES);
+        let protected = format!("SENTINEL-{}", "\0".repeat(MAX_JSON_BODY_BYTES / 6 + 1));
+        let denied = Response::json(200, &serde_json::Value::String(protected));
+        assert_eq!(denied.status, 503);
+        assert!(denied.body.len() < 256);
+        assert!(!denied
+            .body
+            .windows(b"SENTINEL".len())
+            .any(|w| w == b"SENTINEL"));
+        assert_eq!(
+            serde_json::from_slice::<serde_json::Value>(&denied.body).unwrap()["error_class"],
+            "RESPONSE_TOO_LARGE"
+        );
+    }
+
+    #[test]
     fn query_parsing_matches_parse_qs_first_value_and_drops_empty() {
         let query = parse_query("pattern=pub%3A*&node=&node=1&x=a+b&flag&y=");
         assert_eq!(query.get("pattern").map(String::as_str), Some("pub:*"));
@@ -515,6 +575,10 @@ mod tests {
             ("POST /api/v1/keys HTTP/1.1\r\nTransfer-Encoding: chunked\r\nContent-Length: 0\r\n\r\n", 501),
             ("GET /api/v1/keys HTTP/1.1\r\nBroken", 400),
             ("GET /api/v1/key?node=0&node=1 HTTP/1.1\r\n\r\n", 400),
+            ("GET /api/whoami HTTP/1.1 extra\r\n\r\n", 400),
+            ("GET /api/whoami HTTP/1.1EVIL\r\n\r\n", 505),
+            ("POST /api/logout HTTP/1.1\r\nCookie: qihse_browse=a\r\nCookie: qihse_browse=b\r\nContent-Length: 0\r\n\r\n", 400),
+            ("POST /api/logout HTTP/1.1\r\nX-QIHSE-CSRF: a\r\nX-QIHSE-CSRF: b\r\nContent-Length: 0\r\n\r\n", 400),
         ] {
             let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
             let addr = listener.local_addr().unwrap();
@@ -543,6 +607,23 @@ mod tests {
         let request = read_request(&mut reader, &mut stream).unwrap().unwrap();
         assert_eq!(request.query.get("node").map(String::as_str), Some(""));
         assert_eq!(request.query.get("name").map(String::as_str), Some("pub:x"));
+    }
+
+    #[test]
+    fn v2_preserves_ambiguous_raw_query_without_changing_legacy_parse() {
+        use std::net::TcpListener;
+        let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let mut client = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+        let (mut stream, _) = listener.accept().unwrap();
+        client
+            .write_all(b"GET /api/v2/keys?node=0&%6eode=1&count=&pattern=%ZZ HTTP/1.1\r\n\r\n")
+            .unwrap();
+        let mut reader = BufReader::new(stream.try_clone().unwrap());
+        let request = read_request(&mut reader, &mut stream).unwrap().unwrap();
+        assert_eq!(request.raw_query, "node=0&%6eode=1&count=&pattern=%ZZ");
+        assert_eq!(request.query.get("node").map(String::as_str), Some("0"));
+        assert!(!request.query.contains_key("count"));
+        assert!(super::super::v2::KeysQuery::parse(&request.raw_query, 2).is_err());
     }
 
     #[test]

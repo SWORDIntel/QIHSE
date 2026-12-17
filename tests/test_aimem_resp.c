@@ -230,6 +230,683 @@ static char* fd_read_bulk_id(int fd) {
     return strdup(id);
 }
 
+/* Exercise the persistent authenticated SCAN path, including >4096 keys. */
+static void scan_read_bulk(int fd, char* out, size_t capacity) {
+    char line[64];
+    assert(fd_read_line(fd, line, sizeof line) && line[0] == '$');
+    size_t len = 0;
+    assert(sscanf(line + 1, "%zu", &len) == 1 && len + 1u < capacity);
+    for (size_t i = 0; i < len; i++) assert(read(fd, &out[i], 1u) == 1);
+    out[len] = '\0';
+    char crlf[2];
+    assert(read(fd, crlf, 2u) == 2 && memcmp(crlf, "\r\n", 2u) == 0);
+}
+
+static void scan_read_page(int fd, char* cursor, size_t* offset, size_t total) {
+    char line[64], key[128], expected[128];
+    assert(fd_read_line(fd, line, sizeof line) && strcmp(line, "*2\r\n") == 0);
+    scan_read_bulk(fd, cursor, 64u);
+    assert(fd_read_line(fd, line, sizeof line) && line[0] == '*');
+    size_t count = 0u;
+    assert(sscanf(line + 1, "%zu", &count) == 1 && count <= 4096u);
+    for (size_t i = 0; i < count; i++) {
+        scan_read_bulk(fd, key, sizeof(key));
+        snprintf(expected, sizeof(expected), "scan-page:%04zu", *offset);
+        assert(strcmp(key, expected) == 0);
+        (*offset)++;
+    }
+    assert(*offset <= total);
+    assert((strcmp(cursor, "0") == 0) == (*offset == total));
+}
+
+static void test_scan_pagination(qihse_kv_store_t* store, qihse_user_t* op,
+                                 qihse_user_t* low, uint16_t port) {
+    char key[64];
+    for (size_t i = 0; i < 4100u; i++) {
+        snprintf(key, sizeof(key), "scan-page:%04zu", i);
+        assert(qihse_kv_set_user(store, key, "public", 0u, 0u, op));
+    }
+    assert(qihse_kv_set_user(store, "scan-page:secret", "classified", 2u, 0u, op));
+    assert(qihse_kv_set_user(store, "scan-page:sci", "compartmented", 0u, 2u, op));
+    assert(qihse_kv_get_user(store, "scan-page:secret", low) == NULL);
+    assert(qihse_kv_get_user(store, "scan-page:sci", low) == NULL);
+    const char* direct[] = { "GET", "scan-page:secret" };
+    const char* keys[] = { "KEYS", "scan-page:secret" };
+    expect_contains(low, 2u, direct, "$-1\r\n");
+    expect_contains(low, 2u, keys, "*0\r\n");
+    const char* sci_direct[] = { "GET", "scan-page:sci" };
+    const char* sci_keys[] = { "KEYS", "scan-page:sci" };
+    expect_contains(low, 2u, sci_direct, "$-1\r\n");
+    expect_contains(low, 2u, sci_keys, "*0\r\n");
+    int fd = socket(AF_INET, SOCK_STREAM, 0);
+    assert(fd >= 0);
+    struct sockaddr_in addr = {.sin_family = AF_INET, .sin_port = htons(port),
+        .sin_addr.s_addr = htonl(INADDR_LOOPBACK)};
+    assert(connect(fd, (struct sockaddr*)&addr, sizeof(addr)) == 0);
+    const char* authctx[] = {"CLIENT", "AUTHCTX"};
+    assert(fd_send_args(fd, 2u, authctx));
+    char line[128];
+    assert(fd_read_line(fd, line, sizeof line) && strstr(line, "NOAUTH"));
+    const char* auth[] = {"AUTH", qihse_user_get_username(low), "SystemLowReader123!"};
+    assert(fd_send_args(fd, 3u, auth));
+    assert(fd_read_line(fd, line, sizeof line) && strcmp(line, "+OK\r\n") == 0);
+    /* Protected class/SCI records above exist; AUTHCTX may reveal only the
+     * principal on this socket, never the operator or another user's context. */
+    assert(fd_send_args(fd, 2u, authctx));
+    assert(fd_read_line(fd, line, sizeof line) && strcmp(line, "*6\r\n") == 0);
+    unsigned long long ctx[6];
+    for (size_t i = 0; i < 6u; i++) {
+        assert(fd_read_line(fd, line, sizeof line) && line[0] == ':');
+        assert(sscanf(line + 1, "%llu", &ctx[i]) == 1);
+    }
+    assert(ctx[0] == qihse_user_get_id(low) && ctx[0] != qihse_user_get_id(op));
+    assert(ctx[1] == qihse_user_get_tenant_id(low));
+    assert(ctx[2] == qihse_user_get_role(low));
+    assert(ctx[3] == qihse_user_get_classification(low) && ctx[3] < 2u);
+    assert(ctx[4] == qihse_user_get_sci(low) && (ctx[4] & 2u) == 0u);
+    assert(ctx[5] != 0u);
+    const char* duplicate_count[] = {"SCAN", "0", "COUNT", "1", "COUNT", "2"};
+    assert(fd_send_args(fd, 6u, duplicate_count));
+    assert(fd_read_line(fd, line, sizeof line) && strstr(line, "duplicate SCAN option"));
+    const char* duplicate_match[] = {"SCAN", "0", "MATCH", "scan-page:*", "MATCH", "sec:*"};
+    assert(fd_send_args(fd, 6u, duplicate_match));
+    assert(fd_read_line(fd, line, sizeof line) && strstr(line, "duplicate SCAN option"));
+    const char* begin[] = {"SCAN", "0", "MATCH", "scan-page:*", "COUNT", "4096"};
+    assert(fd_send_args(fd, 6u, begin));
+    char cursor[64]; size_t offset = 0u;
+    scan_read_page(fd, cursor, &offset, 4100u);
+    assert(offset == 4096u && strcmp(cursor, "0") != 0);
+    char first[64]; strcpy(first, cursor);
+    int other = socket(AF_INET, SOCK_STREAM, 0);
+    assert(other >= 0 && connect(other, (struct sockaddr*)&addr, sizeof(addr)) == 0);
+    assert(fd_send_args(other, 3u, auth));
+    assert(fd_read_line(other, line, sizeof line) && strcmp(line, "+OK\r\n") == 0);
+    const char* next[] = {"SCAN", cursor};
+    assert(fd_send_args(other, 2u, next));
+    assert(fd_read_line(other, line, sizeof line) && strstr(line, "cursor invalid"));
+    close(other);
+    assert(fd_send_args(fd, 2u, next));
+    scan_read_page(fd, cursor, &offset, 4100u);
+    assert(offset == 4100u && strcmp(cursor, "0") == 0);
+    next[1] = first;
+    assert(fd_send_args(fd, 2u, next));
+    assert(fd_read_line(fd, line, sizeof line) && strstr(line, "cursor invalid"));
+    const char* smaller[] = {"SCAN", "0", "MATCH", "scan-page:*", "COUNT", "128"};
+    assert(fd_send_args(fd, 6u, smaller));
+    size_t smaller_offset = 0u;
+    scan_read_page(fd, cursor, &smaller_offset, 4100u);
+    assert(smaller_offset == 128u && strcmp(cursor, "0") != 0);
+    const char* wrong_count[] = {"SCAN", cursor, "COUNT", "4096"};
+    assert(fd_send_args(fd, 4u, wrong_count));
+    assert(fd_read_line(fd, line, sizeof line) && strstr(line, "cursor invalid"));
+    assert(fd_send_args(fd, 6u, begin));
+    size_t restart_offset = 0u;
+    scan_read_page(fd, cursor, &restart_offset, 4100u);
+    assert(qihse_kv_set_user(store, "scan-page:mutation", "public", 0u, 0u, op));
+    next[1] = cursor;
+    assert(fd_send_args(fd, 2u, next));
+    assert(fd_read_line(fd, line, sizeof line));
+    if (!strstr(line, "invalidated")) fprintf(stderr, "SCAN mutation reply: %s", line);
+    assert(strstr(line, "invalidated"));
+    close(fd);
+}
+
+/* Native list page: whole-list authorization precedes any bounded value copy. */
+static void list_read_page(int fd, char* cursor, size_t* offset, size_t total) {
+    char line[128], element[128], expected[128];
+    assert(fd_read_line(fd, line, sizeof line) && strcmp(line, "*2\r\n") == 0);
+    scan_read_bulk(fd, cursor, 64u);
+    assert(fd_read_line(fd, line, sizeof line) && line[0] == '*');
+    size_t count = 0u;
+    assert(sscanf(line + 1, "%zu", &count) == 1 && count <= 64u);
+    for (size_t i = 0; i < count; i++) {
+        scan_read_bulk(fd, element, sizeof element);
+        snprintf(expected, sizeof expected, "item%03zu", *offset);
+        assert(strcmp(element, expected) == 0);
+        (*offset)++;
+    }
+    assert(*offset <= total);
+    assert((strcmp(cursor, "0") == 0) == (*offset == total));
+}
+
+static void test_list_pagination(qihse_kv_store_t* store, qihse_user_t* op,
+    qihse_user_t* low, qihse_user_t* tenant7, uint16_t port) {
+    char value[700] = {0}, item[16], line[256], cursor[64], first[64];
+    for (size_t i = 0; i < 70u; i++) {
+        snprintf(item, sizeof item, "item%03zu", i);
+        if (i) strcat(value, "\x01");
+        strcat(value, item);
+    }
+    assert(qihse_kv_set_user(store, "__list__:list-page", value, 0u, 0u, op));
+    assert(qihse_kv_set_user(store, "__list__:list-hidden", "HIGH-LIST-SENTINEL", 4u, 0u, op));
+    assert(qihse_kv_set_user(store, "__list__:list-sci", "SCI-LIST-SENTINEL", 0u, 4u, op));
+    assert(qihse_kv_set_user(store, "__list__:t:8/foreign", "FOREIGN-LIST-SENTINEL", 0u, 0u, op));
+    assert(qihse_kv_set_user(store, "__list__:t:7/own", "visible", 0u, 0u, op));
+    const char* high[] = {"LSCAN", "list-hidden", "0"};
+    const char* sci[] = {"LSCAN", "list-sci", "0"};
+    const char* foreign[] = {"LSCAN", "t:8/foreign", "0"};
+    const char* own[] = {"LSCAN", "t:7/own", "0"};
+    expect_contains(low, 3u, high, "*0\r\n");
+    expect_contains(low, 3u, sci, "*0\r\n");
+    expect_contains(tenant7, 3u, foreign, "NOPERM");
+    expect_contains(tenant7, 3u, own, "visible");
+    int fd = socket(AF_INET, SOCK_STREAM, 0), other = socket(AF_INET, SOCK_STREAM, 0);
+    assert(fd >= 0 && other >= 0);
+    struct sockaddr_in addr = {.sin_family = AF_INET, .sin_port = htons(port),
+        .sin_addr.s_addr = htonl(INADDR_LOOPBACK)};
+    assert(connect(fd, (struct sockaddr*)&addr, sizeof addr) == 0);
+    assert(connect(other, (struct sockaddr*)&addr, sizeof addr) == 0);
+    const char* auth[] = {"AUTH", qihse_user_get_username(low), "SystemLowReader123!"};
+    assert(fd_send_args(fd, 3u, auth) && fd_read_line(fd, line, sizeof line) && strcmp(line, "+OK\r\n") == 0);
+    assert(fd_send_args(other, 3u, auth) && fd_read_line(other, line, sizeof line) && strcmp(line, "+OK\r\n") == 0);
+    assert(fd_send_args(fd, 3u, high) && fd_read_line(fd, line, sizeof line) && strcmp(line, "*2\r\n") == 0);
+    scan_read_bulk(fd, cursor, sizeof cursor); assert(strcmp(cursor, "0") == 0);
+    assert(fd_read_line(fd, line, sizeof line) && strcmp(line, "*0\r\n") == 0);
+    assert(fd_send_args(fd, 3u, sci) && fd_read_line(fd, line, sizeof line) && strcmp(line, "*2\r\n") == 0);
+    scan_read_bulk(fd, cursor, sizeof cursor); assert(strcmp(cursor, "0") == 0);
+    assert(fd_read_line(fd, line, sizeof line) && strcmp(line, "*0\r\n") == 0);
+    const char* bad_count[] = {"LSCAN", "list-page", "0", "COUNT", "0"};
+    assert(fd_send_args(fd, 5u, bad_count));
+    assert(fd_read_line(fd, line, sizeof line) && strstr(line, "invalid LSCAN COUNT"));
+    const char* start[] = {"LSCAN", "list-page", "0", "COUNT", "64"};
+    const char* next[] = {"LSCAN", "list-page", cursor};
+    assert(fd_send_args(fd, 5u, start));
+    size_t offset = 0u;
+    list_read_page(fd, cursor, &offset, 70u);
+    assert(offset == 64u && strcmp(cursor, "0") != 0);
+    strcpy(first, cursor); next[2] = first;
+    assert(fd_send_args(other, 3u, next));
+    assert(fd_read_line(other, line, sizeof line) && strstr(line, "cursor invalid"));
+    const char* cross_op[] = {"SSCAN", "list-page", first};
+    assert(fd_send_args(fd, 3u, cross_op));
+    assert(fd_read_line(fd, line, sizeof line) && strstr(line, "cursor invalid"));
+    assert(fd_send_args(fd, 5u, start));
+    offset = 0u; list_read_page(fd, cursor, &offset, 70u);
+    const char* wrong_key[] = {"LSCAN", "list-hidden", cursor};
+    assert(fd_send_args(fd, 3u, wrong_key));
+    assert(fd_read_line(fd, line, sizeof line) && strstr(line, "cursor invalid"));
+    assert(fd_send_args(fd, 5u, start));
+    offset = 0u; list_read_page(fd, cursor, &offset, 70u);
+    const char* wrong_count[] = {"LSCAN", "list-page", cursor, "COUNT", "1"};
+    assert(fd_send_args(fd, 5u, wrong_count));
+    assert(fd_read_line(fd, line, sizeof line) && strstr(line, "cursor invalid"));
+    assert(fd_send_args(fd, 5u, start));
+    offset = 0u; list_read_page(fd, cursor, &offset, 70u);
+    next[2] = cursor;
+    assert(fd_send_args(fd, 3u, next));
+    list_read_page(fd, cursor, &offset, 70u);
+    assert(offset == 70u && strcmp(cursor, "0") == 0);
+    next[2] = first;
+    assert(fd_send_args(fd, 3u, next));
+    assert(fd_read_line(fd, line, sizeof line) && strstr(line, "cursor invalid"));
+    assert(fd_send_args(fd, 5u, start));
+    offset = 0u; list_read_page(fd, cursor, &offset, 70u);
+    const char* tenant_auth[] = {"AUTH", qihse_user_get_username(tenant7), "Tenant7Pass123!"};
+    assert(fd_send_args(fd, 3u, tenant_auth) && fd_read_line(fd, line, sizeof line) && strcmp(line, "+OK\r\n") == 0);
+    assert(fd_send_args(fd, 3u, foreign));
+    assert(fd_read_line(fd, line, sizeof line) && strstr(line, "NOPERM") && !strstr(line, "FOREIGN-LIST"));
+    assert(fd_send_args(fd, 3u, own));
+    assert(fd_read_line(fd, line, sizeof line) && strcmp(line, "*2\r\n") == 0);
+    scan_read_bulk(fd, first, sizeof first); assert(strcmp(first, "0") == 0);
+    assert(fd_read_line(fd, line, sizeof line) && strcmp(line, "*1\r\n") == 0);
+    scan_read_bulk(fd, first, sizeof first); assert(strcmp(first, "visible") == 0);
+    next[2] = cursor;
+    assert(fd_send_args(fd, 3u, next));
+    assert(fd_read_line(fd, line, sizeof line) && strstr(line, "NOPERM"));
+    assert(fd_send_args(fd, 3u, auth) && fd_read_line(fd, line, sizeof line) && strcmp(line, "+OK\r\n") == 0);
+    assert(fd_send_args(fd, 3u, next));
+    assert(fd_read_line(fd, line, sizeof line) && strstr(line, "cursor invalid"));
+    assert(fd_send_args(fd, 5u, start));
+    offset = 0u; list_read_page(fd, cursor, &offset, 70u);
+    assert(qihse_kv_set_user(store, "__list__:list-page", "modified", 0u, 0u, op));
+    next[2] = cursor;
+    assert(fd_send_args(fd, 3u, next));
+    assert(fd_read_line(fd, line, sizeof line) && strstr(line, "unavailable"));
+    assert(!strstr(line, "HIGH-LIST") && !strstr(line, "SCI-LIST"));
+    assert(qihse_kv_set_user(store, "__list__:list-expiring", value, 0u, 0u, op));
+    assert(qihse_kv_expire(store, "__list__:list-expiring", 1500u, op));
+    const char* expiring[] = {"LSCAN", "list-expiring", "0"};
+    assert(fd_send_args(fd, 3u, expiring));
+    offset = 0u; list_read_page(fd, cursor, &offset, 70u);
+    struct timespec elapsed = {.tv_sec = 1, .tv_nsec = 600000000};
+    assert(nanosleep(&elapsed, NULL) == 0);
+    const char* expired[] = {"LSCAN", "list-expiring", cursor};
+    assert(fd_send_args(fd, 3u, expired));
+    assert(fd_read_line(fd, line, sizeof line) && strstr(line, "unavailable"));
+    close(other); close(fd);
+    char* huge = malloc(1024u * 1024u + 2u);
+    assert(huge);
+    memset(huge, 'x', 1024u * 1024u + 1u);
+    huge[1024u * 1024u + 1u] = '\0';
+    assert(qihse_kv_set_user(store, "__list__:list-huge", huge, 0u, 0u, op));
+    free(huge);
+    const char* too_big[] = {"LSCAN", "list-huge", "0"};
+    expect_contains(low, 3u, too_big, "-ERR LSCAN list too large\r\n");
+    char* many = malloc(2050u);
+    assert(many);
+    for (size_t i = 0; i < 1025u; i++) {
+        many[2u * i] = 'a';
+        if (i < 1024u) many[2u * i + 1u] = '\x01';
+    }
+    many[2049u] = '\0';
+    assert(qihse_kv_set_user(store, "__list__:list-many", many, 0u, 0u, op));
+    free(many);
+    const char* too_many[] = {"LSCAN", "list-many", "0"};
+    expect_contains(low, 3u, too_many, "-ERR LSCAN list too large\r\n");
+    char* giant = malloc(65540u);
+    assert(giant);
+    memcpy(giant, "visible\x01", 8u);
+    memset(giant + 8u, 'x', 65530u);
+    giant[65538u] = '\0';
+    assert(qihse_kv_set_user(store, "__list__:list-element", giant, 0u, 0u, op));
+    free(giant);
+    const char* too_long[] = {"LSCAN", "list-element", "0"};
+    expect_contains(low, 3u, too_long, "-ERR LSCAN element too large\r\n");
+    fd = socket(AF_INET, SOCK_STREAM, 0);
+    assert(fd >= 0 && connect(fd, (struct sockaddr*)&addr, sizeof addr) == 0);
+    assert(fd_send_args(fd, 3u, auth) && fd_read_line(fd, line, sizeof line) && strcmp(line, "+OK\r\n") == 0);
+    assert(fd_send_args(fd, 3u, too_big));
+    assert(fd_read_line(fd, line, sizeof line) && strcmp(line, "-ERR LSCAN list too large\r\n") == 0);
+    assert(fd_send_args(fd, 3u, too_many));
+    assert(fd_read_line(fd, line, sizeof line) && strcmp(line, "-ERR LSCAN list too large\r\n") == 0);
+    assert(fd_send_args(fd, 3u, too_long));
+    assert(fd_read_line(fd, line, sizeof line) && strcmp(line, "-ERR LSCAN element too large\r\n") == 0);
+    const char* ping[] = {"PING"};
+    assert(fd_send_args(fd, 1u, ping));
+    assert(fd_read_line(fd, line, sizeof line) && strcmp(line, "+PONG\r\n") == 0);
+    char* two = malloc(66002u);
+    assert(two);
+    memset(two, 'a', 33000u); two[33000u] = '\x01';
+    memset(two + 33001u, 'b', 33000u); two[66001u] = '\0';
+    assert(qihse_kv_set_user(store, "__list__:list-bytes", two, 0u, 0u, op));
+    free(two);
+    const char* bytes_start[] = {"LSCAN", "list-bytes", "0"};
+    assert(fd_send_args(fd, 3u, bytes_start));
+    assert(fd_read_line(fd, line, sizeof line) && strcmp(line, "*2\r\n") == 0);
+    scan_read_bulk(fd, cursor, sizeof cursor); assert(strcmp(cursor, "0") != 0);
+    assert(fd_read_line(fd, line, sizeof line) && strcmp(line, "*1\r\n") == 0);
+    char* payload = malloc(33002u);
+    assert(payload);
+    scan_read_bulk(fd, payload, 33002u); assert(strlen(payload) == 33000u && payload[0] == 'a');
+    const char* bytes_next[] = {"LSCAN", "list-bytes", cursor};
+    assert(fd_send_args(fd, 3u, bytes_next));
+    assert(fd_read_line(fd, line, sizeof line) && strcmp(line, "*2\r\n") == 0);
+    scan_read_bulk(fd, cursor, sizeof cursor); assert(strcmp(cursor, "0") == 0);
+    assert(fd_read_line(fd, line, sizeof line) && strcmp(line, "*1\r\n") == 0);
+    scan_read_bulk(fd, payload, 33002u); assert(strlen(payload) == 33000u && payload[0] == 'b');
+    free(payload); close(fd);
+}
+
+/* Real RESP socket: per-field authorization, bounded pages and one-use tokens. */
+static void hash_read_page(int fd, char* cursor, size_t* offset, size_t total) {
+    char line[128], field[128], value[128], expected[128];
+    assert(fd_read_line(fd, line, sizeof line) && strcmp(line, "*2\r\n") == 0);
+    scan_read_bulk(fd, cursor, 64u);
+    assert(fd_read_line(fd, line, sizeof line) && line[0] == '*');
+    size_t elements = 0u;
+    assert(sscanf(line + 1, "%zu", &elements) == 1 && elements <= 128u && elements % 2u == 0u);
+    for (size_t i = 0; i < elements / 2u; i++) {
+        scan_read_bulk(fd, field, sizeof field);
+        scan_read_bulk(fd, value, sizeof value);
+        snprintf(expected, sizeof expected, "item%03zu", *offset);
+        assert(strcmp(field, expected) == 0 && strcmp(value, "v") == 0);
+        (*offset)++;
+    }
+    assert(*offset <= total);
+    assert((strcmp(cursor, "0") == 0) == (*offset == total));
+}
+
+static void test_hash_pagination(qihse_kv_store_t* store, qihse_user_t* op,
+    qihse_user_t* low, qihse_user_t* tenant7, uint16_t port) {
+    char key[128], line[256];
+    for (size_t i = 0; i < 68u; i++) {
+        snprintf(key, sizeof key, "__h__:hash-page:item%03zu", i);
+        assert(qihse_kv_set_user(store, key, "v", 0u, 0u, op));
+    }
+    assert(qihse_kv_set_user(store, "__h__:hash-page:classified-field", "CLASSIFIED-PAGE-SENTINEL", 4u, 0u, op));
+    assert(qihse_kv_set_user(store, "__h__:hash-page:sci-field", "SCI-PAGE-SENTINEL", 0u, 4u, op));
+    assert(qihse_kv_set_user(store, "__h__:classified-only:hidden", "CLASSIFIED-PAGE-SENTINEL", 4u, 0u, op));
+    assert(qihse_kv_set_user(store, "__h__:t:8/foreign:secret", "FOREIGN-PAGE-SENTINEL", 0u, 0u, op));
+    assert(qihse_kv_set_user(store, "__h__:t:7/own:visible", "v", 0u, 0u, op));
+    const char* hidden[] = {"HSCAN", "classified-only", "0"};
+    const char* foreign[] = {"HSCAN", "t:8/foreign", "0"};
+    const char* own[] = {"HSCAN", "t:7/own", "0"};
+    expect_contains(low, 3u, hidden, "*0\r\n");
+    expect_contains(tenant7, 3u, foreign, "NOPERM");
+    expect_contains(tenant7, 3u, own, "visible");
+    int fd = socket(AF_INET, SOCK_STREAM, 0);
+    int other = socket(AF_INET, SOCK_STREAM, 0);
+    assert(fd >= 0 && other >= 0);
+    struct sockaddr_in addr = {.sin_family = AF_INET, .sin_port = htons(port),
+        .sin_addr.s_addr = htonl(INADDR_LOOPBACK)};
+    assert(connect(fd, (struct sockaddr*)&addr, sizeof addr) == 0);
+    assert(connect(other, (struct sockaddr*)&addr, sizeof addr) == 0);
+    const char* auth[] = {"AUTH", qihse_user_get_username(low), "SystemLowReader123!"};
+    assert(fd_send_args(fd, 3u, auth));
+    assert(fd_read_line(fd, line, sizeof line) && strcmp(line, "+OK\r\n") == 0);
+    assert(fd_send_args(other, 3u, auth));
+    assert(fd_read_line(other, line, sizeof line) && strcmp(line, "+OK\r\n") == 0);
+    const char* start[] = {"HSCAN", "hash-page", "0", "COUNT", "64"};
+    assert(fd_send_args(fd, 5u, start));
+    char cursor[64], first[64]; size_t offset = 0u;
+    hash_read_page(fd, cursor, &offset, 68u);
+    assert(offset == 64u && strcmp(cursor, "0") != 0);
+    strcpy(first, cursor);
+    const char* next[] = {"HSCAN", "hash-page", first};
+    assert(fd_send_args(other, 3u, next));
+    assert(fd_read_line(other, line, sizeof line) && strstr(line, "cursor invalid"));
+    const char* wrong_hash[] = {"HSCAN", "classified-only", first};
+    assert(fd_send_args(fd, 3u, wrong_hash));
+    assert(fd_read_line(fd, line, sizeof line) && strstr(line, "cursor invalid"));
+    assert(fd_send_args(fd, 5u, start));
+    offset = 0u; hash_read_page(fd, cursor, &offset, 68u);
+    const char* wrong_count[] = {"HSCAN", "hash-page", cursor, "COUNT", "1"};
+    assert(fd_send_args(fd, 5u, wrong_count));
+    assert(fd_read_line(fd, line, sizeof line) && strstr(line, "cursor invalid"));
+    assert(fd_send_args(fd, 5u, start));
+    offset = 0u; hash_read_page(fd, cursor, &offset, 68u);
+    next[2] = cursor;
+    assert(fd_send_args(fd, 3u, next));
+    hash_read_page(fd, cursor, &offset, 68u);
+    assert(offset == 68u && strcmp(cursor, "0") == 0);
+    next[2] = first;
+    assert(fd_send_args(fd, 3u, next));
+    assert(fd_read_line(fd, line, sizeof line) && strstr(line, "cursor invalid"));
+    assert(fd_send_args(fd, 5u, start));
+    offset = 0u; hash_read_page(fd, cursor, &offset, 68u);
+    const char* tenant_auth[] = {"AUTH", qihse_user_get_username(tenant7), "Tenant7Pass123!"};
+    assert(fd_send_args(fd, 3u, tenant_auth));
+    assert(fd_read_line(fd, line, sizeof line) && strcmp(line, "+OK\r\n") == 0);
+    next[2] = cursor;
+    assert(fd_send_args(fd, 3u, next));
+    assert(fd_read_line(fd, line, sizeof line) && strstr(line, "NOPERM"));
+    assert(fd_send_args(fd, 3u, auth));
+    assert(fd_read_line(fd, line, sizeof line) && strcmp(line, "+OK\r\n") == 0);
+    assert(fd_send_args(fd, 3u, next));
+    assert(fd_read_line(fd, line, sizeof line) && strstr(line, "cursor invalid"));
+    assert(fd_send_args(fd, 5u, start));
+    offset = 0u; hash_read_page(fd, cursor, &offset, 68u);
+    assert(qihse_kv_set_user(store, "__h__:hash-page:item003", "changed", 0u, 0u, op));
+    next[2] = cursor;
+    assert(fd_send_args(fd, 3u, next));
+    assert(fd_read_line(fd, line, sizeof line) && strstr(line, "unavailable"));
+    assert(!strstr(line, "CLASSIFIED") && !strstr(line, "SCI"));
+    close(other); close(fd);
+    char* oversize = malloc(65538u);
+    assert(oversize);
+    memset(oversize, 'x', 65537u); oversize[65537u] = '\0';
+    assert(qihse_kv_set_user(store, "__h__:big-hash:field", oversize, 0u, 0u, op));
+    free(oversize);
+    const char* big[] = {"HSCAN", "big-hash", "0"};
+    expect_contains(low, 3u, big, "ERR HSCAN field too large");
+    char* half = malloc(33001u);
+    assert(half);
+    memset(half, 'a', 33000u); half[33000u] = '\0';
+    assert(qihse_kv_set_user(store, "__h__:bytes-page:one", half, 0u, 0u, op));
+    assert(qihse_kv_set_user(store, "__h__:bytes-page:two", half, 0u, 0u, op));
+    free(half);
+    fd = socket(AF_INET, SOCK_STREAM, 0);
+    assert(fd >= 0 && connect(fd, (struct sockaddr*)&addr, sizeof addr) == 0);
+    assert(fd_send_args(fd, 3u, auth));
+    assert(fd_read_line(fd, line, sizeof line) && strcmp(line, "+OK\r\n") == 0);
+    const char* bytes_start[] = {"HSCAN", "bytes-page", "0"};
+    assert(fd_send_args(fd, 3u, bytes_start));
+    assert(fd_read_line(fd, line, sizeof line) && strcmp(line, "*2\r\n") == 0);
+    scan_read_bulk(fd, cursor, sizeof cursor);
+    assert(strcmp(cursor, "0") != 0);
+    assert(fd_read_line(fd, line, sizeof line) && strcmp(line, "*2\r\n") == 0);
+    scan_read_bulk(fd, key, sizeof key); assert(strcmp(key, "one") == 0);
+    char* payload = malloc(33002u);
+    assert(payload);
+    scan_read_bulk(fd, payload, 33002u); assert(strlen(payload) == 33000u);
+    const char* bytes_next[] = {"HSCAN", "bytes-page", cursor};
+    assert(fd_send_args(fd, 3u, bytes_next));
+    assert(fd_read_line(fd, line, sizeof line) && strcmp(line, "*2\r\n") == 0);
+    scan_read_bulk(fd, cursor, sizeof cursor); assert(strcmp(cursor, "0") == 0);
+    assert(fd_read_line(fd, line, sizeof line) && strcmp(line, "*2\r\n") == 0);
+    scan_read_bulk(fd, key, sizeof key); assert(strcmp(key, "two") == 0);
+    scan_read_bulk(fd, payload, 33002u); assert(strlen(payload) == 33000u);
+    free(payload); close(fd);
+}
+
+/* SSCAN is a key-only authenticated page, not a materialized SMEMBERS reply. */
+static void set_read_page(int fd, char* cursor, size_t* offset, size_t total) {
+    char line[128], member[128], expected[128];
+    assert(fd_read_line(fd, line, sizeof line) && strcmp(line, "*2\r\n") == 0);
+    scan_read_bulk(fd, cursor, 64u);
+    assert(fd_read_line(fd, line, sizeof line) && line[0] == '*');
+    size_t count = 0u;
+    assert(sscanf(line + 1, "%zu", &count) == 1 && count <= 64u);
+    for (size_t i = 0u; i < count; i++) {
+        scan_read_bulk(fd, member, sizeof member);
+        snprintf(expected, sizeof expected, "item%03zu", *offset);
+        assert(strcmp(member, expected) == 0);
+        (*offset)++;
+    }
+    assert(*offset <= total);
+    assert((strcmp(cursor, "0") == 0) == (*offset == total));
+}
+
+static void test_set_pagination(qihse_kv_store_t* store, qihse_user_t* op,
+    qihse_user_t* low, qihse_user_t* tenant7, uint16_t port) {
+    char key[128], line[256];
+    for (size_t i = 0u; i < 68u; i++) {
+        snprintf(key, sizeof key, "__s__:set-page:item%03zu", i);
+        assert(qihse_kv_set_user(store, key, "1", 0u, 0u, op));
+    }
+    assert(qihse_kv_set_user(store, "__s__:set-page:classified", "CLASSIFIED-SET-SENTINEL", 4u, 0u, op));
+    assert(qihse_kv_set_user(store, "__s__:set-page:sci", "SCI-SET-SENTINEL", 0u, 4u, op));
+    assert(qihse_kv_set_user(store, "__s__:classified-set:hidden", "CLASSIFIED-SET-SENTINEL", 4u, 0u, op));
+    assert(qihse_kv_set_user(store, "__s__:t:8/foreign:hidden", "FOREIGN-SET-SENTINEL", 0u, 0u, op));
+    assert(qihse_kv_set_user(store, "__s__:t:7/own:visible", "1", 0u, 0u, op));
+    const char* hidden[] = {"SSCAN", "classified-set", "0"};
+    const char* foreign[] = {"SSCAN", "t:8/foreign", "0"};
+    const char* own[] = {"SSCAN", "t:7/own", "0"};
+    expect_contains(low, 3u, hidden, "*0\r\n");
+    expect_contains(tenant7, 3u, foreign, "NOPERM");
+    expect_contains(tenant7, 3u, own, "visible");
+    int fd = socket(AF_INET, SOCK_STREAM, 0), other = socket(AF_INET, SOCK_STREAM, 0);
+    assert(fd >= 0 && other >= 0);
+    struct sockaddr_in addr = {.sin_family = AF_INET, .sin_port = htons(port),
+        .sin_addr.s_addr = htonl(INADDR_LOOPBACK)};
+    assert(connect(fd, (struct sockaddr*)&addr, sizeof addr) == 0);
+    assert(connect(other, (struct sockaddr*)&addr, sizeof addr) == 0);
+    const char* auth[] = {"AUTH", qihse_user_get_username(low), "SystemLowReader123!"};
+    assert(fd_send_args(fd, 3u, auth) && fd_read_line(fd, line, sizeof line) && strcmp(line, "+OK\r\n") == 0);
+    assert(fd_send_args(other, 3u, auth) && fd_read_line(other, line, sizeof line) && strcmp(line, "+OK\r\n") == 0);
+    const char* start[] = {"SSCAN", "set-page", "0", "COUNT", "64"};
+    const char* bad_count[] = {"SSCAN", "set-page", "0", "COUNT", "0"};
+    assert(fd_send_args(fd, 5u, bad_count));
+    assert(fd_read_line(fd, line, sizeof line) && strstr(line, "invalid SSCAN COUNT"));
+    assert(fd_send_args(fd, 5u, start));
+    char cursor[64], first[64]; size_t offset = 0u;
+    set_read_page(fd, cursor, &offset, 68u);
+    assert(offset == 64u && strcmp(cursor, "0") != 0);
+    strcpy(first, cursor);
+    const char* next[] = {"SSCAN", "set-page", first};
+    assert(fd_send_args(other, 3u, next));
+    assert(fd_read_line(other, line, sizeof line) && strstr(line, "cursor invalid"));
+    const char* cross_hash[] = {"HSCAN", "set-page", first};
+    assert(fd_send_args(fd, 3u, cross_hash));
+    assert(fd_read_line(fd, line, sizeof line) && strstr(line, "cursor invalid"));
+    assert(fd_send_args(fd, 5u, start));
+    offset = 0u; set_read_page(fd, cursor, &offset, 68u);
+    const char* wrong_key[] = {"SSCAN", "classified-set", cursor};
+    assert(fd_send_args(fd, 3u, wrong_key));
+    assert(fd_read_line(fd, line, sizeof line) && strstr(line, "cursor invalid"));
+    assert(fd_send_args(fd, 5u, start));
+    offset = 0u; set_read_page(fd, cursor, &offset, 68u);
+    const char* wrong_count[] = {"SSCAN", "set-page", cursor, "COUNT", "1"};
+    assert(fd_send_args(fd, 5u, wrong_count));
+    assert(fd_read_line(fd, line, sizeof line) && strstr(line, "cursor invalid"));
+    assert(fd_send_args(fd, 5u, start));
+    offset = 0u; set_read_page(fd, cursor, &offset, 68u);
+    next[2] = cursor;
+    assert(fd_send_args(fd, 3u, next));
+    set_read_page(fd, cursor, &offset, 68u);
+    assert(offset == 68u && strcmp(cursor, "0") == 0);
+    next[2] = first;
+    assert(fd_send_args(fd, 3u, next));
+    assert(fd_read_line(fd, line, sizeof line) && strstr(line, "cursor invalid"));
+    assert(fd_send_args(fd, 5u, start));
+    offset = 0u; set_read_page(fd, cursor, &offset, 68u);
+    const char* tenant_auth[] = {"AUTH", qihse_user_get_username(tenant7), "Tenant7Pass123!"};
+    assert(fd_send_args(fd, 3u, tenant_auth) && fd_read_line(fd, line, sizeof line) && strcmp(line, "+OK\r\n") == 0);
+    next[2] = cursor;
+    assert(fd_send_args(fd, 3u, next));
+    assert(fd_read_line(fd, line, sizeof line) && strstr(line, "NOPERM"));
+    assert(fd_send_args(fd, 3u, auth) && fd_read_line(fd, line, sizeof line) && strcmp(line, "+OK\r\n") == 0);
+    assert(fd_send_args(fd, 3u, next));
+    assert(fd_read_line(fd, line, sizeof line) && strstr(line, "cursor invalid"));
+    assert(fd_send_args(fd, 5u, start));
+    offset = 0u; set_read_page(fd, cursor, &offset, 68u);
+    assert(qihse_kv_set_user(store, "__s__:set-page:item003", "changed", 0u, 0u, op));
+    next[2] = cursor;
+    assert(fd_send_args(fd, 3u, next));
+    assert(fd_read_line(fd, line, sizeof line) && strstr(line, "unavailable"));
+    assert(!strstr(line, "CLASSIFIED") && !strstr(line, "SCI") && !strstr(line, "FOREIGN"));
+    close(other); close(fd);
+    char* oversize = malloc(1026u);
+    assert(oversize);
+    memset(oversize, 'x', 1025u); oversize[1025u] = '\0';
+    snprintf(key, sizeof key, "__s__:big-set:");
+    char* big_key = malloc(strlen(key) + strlen(oversize) + 1u);
+    assert(big_key);
+    sprintf(big_key, "%s%s", key, oversize);
+    assert(qihse_kv_set_user(store, big_key, "1", 0u, 0u, op));
+    free(big_key); free(oversize);
+    const char* big[] = {"SSCAN", "big-set", "0"};
+    expect_contains(low, 3u, big, "ERR SSCAN member too large");
+}
+
+/* ZSCAN pages by member name, never by score rank or unguarded value scan. */
+static void zset_read_page(int fd, char* cursor, size_t* offset, size_t total) {
+    char line[128], member[128], score[128], expected[128];
+    assert(fd_read_line(fd, line, sizeof line) && strcmp(line, "*2\r\n") == 0);
+    scan_read_bulk(fd, cursor, 64u);
+    assert(fd_read_line(fd, line, sizeof line) && line[0] == '*');
+    size_t elements = 0u;
+    assert(sscanf(line + 1, "%zu", &elements) == 1 && elements <= 128u && elements % 2u == 0u);
+    for (size_t i = 0u; i < elements / 2u; i++) {
+        scan_read_bulk(fd, member, sizeof member);
+        scan_read_bulk(fd, score, sizeof score);
+        snprintf(expected, sizeof expected, "item%03zu", *offset);
+        assert(strcmp(member, expected) == 0);
+        snprintf(expected, sizeof expected, "%zu", total - *offset);
+        assert(strcmp(score, expected) == 0);
+        (*offset)++;
+    }
+    assert(*offset <= total);
+    assert((strcmp(cursor, "0") == 0) == (*offset == total));
+}
+
+static void test_zset_pagination(qihse_kv_store_t* store, qihse_user_t* op,
+    qihse_user_t* low, qihse_user_t* tenant7, uint16_t port) {
+    char key[128], score[64], line[256];
+    for (size_t i = 0u; i < 70u; i++) {
+        snprintf(key, sizeof key, "__z__:zset-page:item%03zu", i);
+        snprintf(score, sizeof score, "%zu", 70u - i);
+        assert(qihse_kv_set_user(store, key, score, 0u, 0u, op));
+    }
+    assert(qihse_kv_set_user(store, "__z__:zset-page:classified", "9174", 4u, 0u, op));
+    assert(qihse_kv_set_user(store, "__z__:zset-page:sci", "6248", 0u, 4u, op));
+    assert(qihse_kv_set_user(store, "__z__:classified-zset:hidden", "9174", 4u, 0u, op));
+    assert(qihse_kv_set_user(store, "__z__:t:8/foreign:hidden", "6248", 0u, 0u, op));
+    assert(qihse_kv_set_user(store, "__z__:t:7/own:visible", "1", 0u, 0u, op));
+    char* protected_score = qihse_kv_get_user(store, "__z__:zset-page:classified", op);
+    assert(protected_score && strcmp(protected_score, "9174") == 0);
+    free(protected_score);
+    protected_score = qihse_kv_get_user(store, "__z__:zset-page:sci", op);
+    assert(protected_score && strcmp(protected_score, "6248") == 0);
+    free(protected_score);
+    assert(qihse_kv_get_user(store, "__z__:zset-page:classified", low) == NULL);
+    assert(qihse_kv_get_user(store, "__z__:zset-page:sci", low) == NULL);
+    const char* hidden[] = {"ZSCAN", "classified-zset", "0"};
+    const char* foreign[] = {"ZSCAN", "t:8/foreign", "0"};
+    const char* own[] = {"ZSCAN", "t:7/own", "0"};
+    expect_contains(low, 3u, hidden, "*0\r\n");
+    expect_contains(tenant7, 3u, foreign, "NOPERM");
+    expect_contains(tenant7, 3u, own, "visible");
+    int fd = socket(AF_INET, SOCK_STREAM, 0), other = socket(AF_INET, SOCK_STREAM, 0);
+    assert(fd >= 0 && other >= 0);
+    struct sockaddr_in addr = {.sin_family = AF_INET, .sin_port = htons(port),
+        .sin_addr.s_addr = htonl(INADDR_LOOPBACK)};
+    assert(connect(fd, (struct sockaddr*)&addr, sizeof addr) == 0);
+    assert(connect(other, (struct sockaddr*)&addr, sizeof addr) == 0);
+    const char* auth[] = {"AUTH", qihse_user_get_username(low), "SystemLowReader123!"};
+    assert(fd_send_args(fd, 3u, auth) && fd_read_line(fd, line, sizeof line) && strcmp(line, "+OK\r\n") == 0);
+    assert(fd_send_args(other, 3u, auth) && fd_read_line(other, line, sizeof line) && strcmp(line, "+OK\r\n") == 0);
+    const char* start[] = {"ZSCAN", "zset-page", "0", "COUNT", "64"};
+    const char* bad_count[] = {"ZSCAN", "zset-page", "0", "COUNT", "0"};
+    assert(fd_send_args(fd, 5u, bad_count));
+    assert(fd_read_line(fd, line, sizeof line) && strstr(line, "invalid ZSCAN COUNT"));
+    assert(fd_send_args(fd, 5u, start));
+    char cursor[64], first[64]; size_t offset = 0u;
+    zset_read_page(fd, cursor, &offset, 70u);
+    assert(offset == 64u && strcmp(cursor, "0") != 0);
+    strcpy(first, cursor);
+    const char* next[] = {"ZSCAN", "zset-page", first};
+    assert(fd_send_args(other, 3u, next));
+    assert(fd_read_line(other, line, sizeof line) && strstr(line, "cursor invalid"));
+    const char* cross_set[] = {"SSCAN", "zset-page", first};
+    assert(fd_send_args(fd, 3u, cross_set));
+    assert(fd_read_line(fd, line, sizeof line) && strstr(line, "cursor invalid"));
+    assert(fd_send_args(fd, 5u, start));
+    offset = 0u; zset_read_page(fd, cursor, &offset, 70u);
+    const char* wrong_key[] = {"ZSCAN", "classified-zset", cursor};
+    assert(fd_send_args(fd, 3u, wrong_key));
+    assert(fd_read_line(fd, line, sizeof line) && strstr(line, "cursor invalid"));
+    assert(fd_send_args(fd, 5u, start));
+    offset = 0u; zset_read_page(fd, cursor, &offset, 70u);
+    const char* wrong_count[] = {"ZSCAN", "zset-page", cursor, "COUNT", "1"};
+    assert(fd_send_args(fd, 5u, wrong_count));
+    assert(fd_read_line(fd, line, sizeof line) && strstr(line, "cursor invalid"));
+    assert(fd_send_args(fd, 5u, start));
+    offset = 0u; zset_read_page(fd, cursor, &offset, 70u);
+    next[2] = cursor;
+    assert(fd_send_args(fd, 3u, next));
+    zset_read_page(fd, cursor, &offset, 70u);
+    assert(offset == 70u && strcmp(cursor, "0") == 0);
+    next[2] = first;
+    assert(fd_send_args(fd, 3u, next));
+    assert(fd_read_line(fd, line, sizeof line) && strstr(line, "cursor invalid"));
+    assert(fd_send_args(fd, 5u, start));
+    offset = 0u; zset_read_page(fd, cursor, &offset, 70u);
+    assert(fd_send_args(fd, 3u, auth) && fd_read_line(fd, line, sizeof line) && strcmp(line, "+OK\r\n") == 0);
+    next[2] = cursor;
+    assert(fd_send_args(fd, 3u, next));
+    assert(fd_read_line(fd, line, sizeof line) && strstr(line, "cursor invalid"));
+    assert(fd_send_args(fd, 5u, start));
+    offset = 0u; zset_read_page(fd, cursor, &offset, 70u);
+    assert(qihse_kv_set_user(store, "__z__:zset-page:item003", "changed", 0u, 0u, op));
+    next[2] = cursor;
+    assert(fd_send_args(fd, 3u, next));
+    assert(fd_read_line(fd, line, sizeof line) && strstr(line, "unavailable"));
+    assert(!strstr(line, "9174") && !strstr(line, "6248"));
+    close(other); close(fd);
+    char* oversized = malloc(1026u);
+    assert(oversized);
+    memset(oversized, 'x', 1025u); oversized[1025u] = '\0';
+    char* big_key = malloc(strlen("__z__:big-zset:") + strlen(oversized) + 1u);
+    assert(big_key);
+    sprintf(big_key, "__z__:big-zset:%s", oversized);
+    assert(qihse_kv_set_user(store, big_key, "1", 0u, 0u, op));
+    free(big_key); free(oversized);
+    const char* big[] = {"ZSCAN", "big-zset", "0"};
+    expect_contains(low, 3u, big, "ERR ZSCAN member or score too large");
+    assert(qihse_kv_set_user(store, "__z__:big-score:first", "12345678901234567890123456789012345678901234567890123456789012345", 0u, 0u, op));
+    const char* big_score[] = {"ZSCAN", "big-score", "0"};
+    expect_contains(low, 3u, big_score, "ERR ZSCAN member or score too large");
+    assert(qihse_kv_set_user(store, "__z__:bad-score:first", "1", 0u, 0u, op));
+    assert(qihse_kv_set_user(store, "__z__:bad-score:second", "NaN", 0u, 0u, op));
+    const char* bad_score[] = {"ZSCAN", "bad-score", "0"};
+    uint8_t* reply = NULL;
+    size_t len = run(low, 3u, bad_score, &reply);
+    assert(len == strlen("-ERR ZSCAN invalid score\r\n") &&
+           memcmp(reply, "-ERR ZSCAN invalid score\r\n", len) == 0);
+    free(reply);
+}
+
 static int network_claim_child(uint16_t port, const char* username,
         const char* password, const char* handoff_id, bool recipient) {
     int fd = socket(AF_INET, SOCK_STREAM, 0);
@@ -1324,6 +2001,14 @@ int main(void) {
     free(scoped_id);
     free(high_scoped_id);
     free(worktree_id);
+    assert(qihse_resp_server_start(server));
+    uint16_t listener_port = qihse_resp_server_port(server);
+    assert(listener_port != 0u);
+    test_scan_pagination(store, op, system_low_reader, listener_port);
+    test_hash_pagination(store, op, system_low_reader, tenant7, listener_port);
+    test_set_pagination(store, op, system_low_reader, tenant7, listener_port);
+    test_zset_pagination(store, op, system_low_reader, tenant7, listener_port);
+    test_list_pagination(store, op, system_low_reader, tenant7, listener_port);
     const char* process_offer[] = { "AIMEM", "HANDOFF", "OFFER", "9044", "60000",
         "project-events", "checkout-a", "stream-a", "session-1", "fork race evidence", "placeholder" };
     process_offer[10] = event_doc_id;
@@ -1332,9 +2017,6 @@ int main(void) {
     char* process_handoff_id = extract_bulk_id(reply, reply_len);
     free(reply);
     free(event_doc_id);
-    assert(qihse_resp_server_start(server));
-    uint16_t listener_port = qihse_resp_server_port(server);
-    assert(listener_port != 0u);
     pid_t recipient_child = fork();
     assert(recipient_child >= 0);
     if (recipient_child == 0) _exit(network_claim_child(listener_port,

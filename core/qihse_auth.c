@@ -2456,6 +2456,28 @@ bool qihse_auth_actor_identity(const qihse_user_t *actor, uint32_t *uid,
  if (valid && generation) *generation = state.principal_generation;
  auth_unlock(); return valid;
 }
+bool qihse_auth_identity_snapshot(const qihse_user_t *user,
+                                  qihse_auth_identity_snapshot_t *out) {
+  if (!user || !out)
+    return false;
+  pthread_rwlock_rdlock(&auth_rwlock);
+  uint32_t uid;
+  authz_state_t state;
+  bool valid = resolve_authoritative_user_locked(user, &uid, &state) &&
+               state.principal_generation != 0;
+  if (valid) {
+    *out = (qihse_auth_identity_snapshot_t){
+      .user_id = uid,
+      .tenant_id = state.tenant_id,
+      .role = state.role,
+      .classification = state.classification_level,
+      .sci = state.sci_compartments,
+      .generation = state.principal_generation
+    };
+  }
+  auth_unlock();
+  return valid;
+}
 bool qihse_auth_maintenance_actor_valid(const qihse_user_t *actor) {
  pthread_rwlock_rdlock(&auth_rwlock);
  authz_state_t state;

@@ -24,8 +24,19 @@ If you are new to the project, start with the [root README](../README.md), then 
 | Read the current technical treatment | [Technical Whitepaper v1.1](architecture/qihse_whitepaper_v1.1.md) |
 | See what is being built and in what order | [Roadmap](../ROADMAP.md) |
 | Read the federation design and acceptance criteria | [Federation upgrade design](plans/qihse_federation_upgrade_plan.md) |
+| Inspect Rust browser routes, CLI/dump options, security and migration gaps | [Rust Serving API Reference](RUST_SERVING_API_REFERENCE.md) |
+| Review the unapproved typed-v2 serving route proposal | [Proposed Rust serving API v2](PROPOSED_RUST_SERVING_API_V2.md) |
+| Review test-only QIHSE/KEYSTONE session proof and its production blockers | [Session-proof proposal](QIHSE_KEYSTONE_SESSION_PROOF_PROPOSAL.md) |
+
+For the source-only versus deployed boundary and T320's current operational status, see the [2026-12-17 checkpoint](../ROADMAP.md#source-and-operational-checkpoint-2026-12-17).
 
 The original [whitepaper v1.0](architecture/qihse_whitepaper_v1.0.md) is retained as a historical design snapshot. Use v1.1 for technical treatment and claim discipline. [ROADMAP.md](../ROADMAP.md) is the sole authority for delivery status, remaining work, sequencing and acceptance.
+
+## Latest source-checkpoint validation
+
+[2026-12-17 precommit record](validation/PRECOMMIT_20261217.md): 292 targets
+observed, with one unresolved CT1 gold workload timeout. This is not release
+acceptance or a t320 QIHSE deployment.
 
 ## Documentation status labels
 

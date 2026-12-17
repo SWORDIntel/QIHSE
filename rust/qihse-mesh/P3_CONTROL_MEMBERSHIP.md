@@ -1,6 +1,6 @@
 # P3 — Rust authenticated control framing and membership observations
 
-> **Draft.** This PR is stacked on P2. The Rust codec and in-memory verified-peer membership view are implemented; there is **no native control-frame read/write worker or consensus mutation bridge yet**. Do not mark membership convergence operational or deploy against the live CT cluster.
+> **Local integration only.** The Rust codec and in-memory verified-peer membership view now include a disposable, loopback-only HELLO/ACK proof over the **same** real C federation mTLS session. There is **no daemon-owned control worker, native durable grant adapter or consensus mutation bridge**. Do not mark membership convergence operational or deploy against the live CT cluster.
 
 ## Added contracts
 
@@ -12,17 +12,19 @@
 
 ## Production integration required before completion
 
-Implement Rust `ControlChannel` I/O via the existing native mTLS session send/receive APIs **only after** checking their size limits and framing. Integrate the verified C identity and grant registry with an explicit principal; no synthetic operator context or plaintext fallback. The P3 `GrantRegistry` trait's implementations are a privileged trust boundary and must deny NULL, revoked, pending or stale epochs. Native QIHSE C callbacks can be wrapped using Rust FFI after the ABI/ownership/audit contract is reviewed.
+The opt-in `native-federation` bridge uses `qihse_federation_tls_control_write/read` for a single QMSC frame on the existing verified TLS session; the native owner bounds frames to 92 + 16384 bytes and each TLS frame to a 1–10000 ms deadline (synchronous trust-store rechecks may take longer), rechecks current trust, and reports closed, timeout, malformed and revoked distinctly. `native::exchange_hello` sends a fresh challenge and validates an ACK on that same session, binding the exact enrolled sender/receiver identity and cluster. This is **not** a daemon control worker or a general data channel. Integrate the verified C identity and grant registry with an explicit principal; no synthetic operator context or plaintext fallback. The P3 `GrantRegistry` trait's implementations are a privileged trust boundary and must deny NULL, revoked, pending or stale epochs. Native QIHSE C callbacks can be wrapped using Rust FFI after the ABI/ownership/audit contract is reviewed.
 
 Implement reliable, rate-limited HELLO_ACK and own-endpoint exchange after each authenticated TLS session. Negotiate version/cluster and current enrollment epoch, and wire the resulting **observations only** into the existing (non-authoritative) topology hint view. Durable voting/member changes must use the existing scoped consensus and authenticated enrollment flows, not `observe_own_endpoint`. Preserve the existing CT map/recovery gates.
 
 ## Tests and outstanding validation
 
-Rust unit tests cover control framing, invalid lengths/types/flags, wrong sender, challenge mismatch, stale enrollment epochs, current grant refusals, endpoint hijacking and order-independent membership digest. These tests were **authored but not executed** in the connected repository environment, which lacks rustc/cargo. Run:
+Rust unit tests cover control framing, invalid lengths/types/flags, wrong sender, challenge mismatch, stale enrollment epochs, current grant refusals, endpoint hijacking and order-independent membership digest. `make test-rust-mesh-native` additionally runs a disposable Rust-to-C two-node TLS fixture: enrolled positive HELLO_ACK, spoofed ACK sender, altered challenge, early peer close (explicit `Closed`, not an arbitrary socket error), silent-peer ACK timeout (explicit `Timeout`) and current-store revocation before HELLO. Fixture loopback policy exists only under `cfg(all(test,mesh_native_fixture))`; the native library and Rust executable use a matched checkout `libqihse.so` RPATH. This does not demonstrate a classified-data read path or durable membership convergence. Run:
 
 ```sh
-cargo test --manifest-path rust/qihse-mesh/Cargo.toml --all-targets
+cargo test --locked --offline --manifest-path rust/qihse-mesh/Cargo.toml --all-targets --jobs 30
+make test-rust-mesh-native
+# full suite remains a separate merge gate (not run for this scoped increment):
 make test TEST_JOBS=32
 ```
 
-Then perform a disposable two/three-node TLS integration, revocation during active connection, replay/forged endpoint tests, process restart with different source IP, mixed versions and no-operator-password default refusal. No live deployment was performed.
+Still required: daemon-owned control worker, exact principal-bound durable enrollment/grant adapter, two/three-node convergence, revocation during active ACK, replay/forged endpoint, restart/source-IP and mixed-version drills. Repository policy also blocks merging this new protocol adapter until a low-clearance/high-data negative authorization test runs in CI; the HELLO-only fixture has no classified-data read path, so it does not satisfy or waive that gate. No live deployment was performed. Upgrade instructions are in `P3_CONTROL_LOCAL_MIGRATION.md`.

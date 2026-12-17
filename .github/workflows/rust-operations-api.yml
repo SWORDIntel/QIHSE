@@ -9,10 +9,27 @@ on:
       - 'portal/src/Qihse.Studio.Client/**'
       - 'docs/architecture/operations_display_api.md'
       - 'docs/OPERATIONS_DISPLAY_API_MIGRATION.md'
+      - 'docs/PROPOSED_RUST_SERVING_API_V2.md'
+      - 'docs/RUST_SERVING_API_REFERENCE.md'
+      - 'docs/PYTHON_RUST_SERVING_API_PARITY.md'
+      - 'docs/architecture/qihse_browser.md'
+      - 'docs/architecture/rust_browser_telemetry_integration.md'
+      - 'docs/RUST_SERVING_API_V2_MIGRATION.md'
+      - 'python/qihse/browser/**'
+      - 'python/qihse/thermal.py'
+      - 'python/tests/test_browser_unit.py'
+      - 'python/tests/test_browser_negative_auth.py'
+      - 'qihse_launcher.py'
       - 'tests/qihse_browser_fixture.c'
+      - 'tests/rust_controller_qkp_fixture.c'
       - 'Makefile'
       - 'src/**'
       - 'include/**'
+      - 'docs/RUST_THERMAL_LEGACY_MIGRATION.md'
+      - 'docs/RESP_PREVIEW_BOUNDS_MIGRATION.md'
+      - 'python/tests/test_browser_preview_bounds.py'
+      - 'tests/test_resp_preview_bounds.c'
+      - 'tests/test_aimem_resp.c'
       - 'vendor/liboqs/**'
   pull_request:
     paths:
@@ -22,10 +39,27 @@ on:
       - 'portal/src/Qihse.Studio.Client/**'
       - 'docs/architecture/operations_display_api.md'
       - 'docs/OPERATIONS_DISPLAY_API_MIGRATION.md'
+      - 'docs/PROPOSED_RUST_SERVING_API_V2.md'
+      - 'docs/RUST_SERVING_API_REFERENCE.md'
+      - 'docs/PYTHON_RUST_SERVING_API_PARITY.md'
+      - 'docs/architecture/qihse_browser.md'
+      - 'docs/architecture/rust_browser_telemetry_integration.md'
+      - 'docs/RUST_SERVING_API_V2_MIGRATION.md'
+      - 'python/qihse/browser/**'
+      - 'python/qihse/thermal.py'
+      - 'python/tests/test_browser_unit.py'
+      - 'python/tests/test_browser_negative_auth.py'
+      - 'qihse_launcher.py'
       - 'tests/qihse_browser_fixture.c'
+      - 'tests/rust_controller_qkp_fixture.c'
       - 'Makefile'
       - 'src/**'
       - 'include/**'
+      - 'docs/RUST_THERMAL_LEGACY_MIGRATION.md'
+      - 'docs/RESP_PREVIEW_BOUNDS_MIGRATION.md'
+      - 'python/tests/test_browser_preview_bounds.py'
+      - 'tests/test_resp_preview_bounds.c'
+      - 'tests/test_aimem_resp.c'
       - 'vendor/liboqs/**'
   workflow_dispatch:
 
@@ -50,5 +84,19 @@ jobs:
           sudo ldconfig
       - name: Fetch locked Rust dependencies
         run: cargo fetch --locked --manifest-path rust/qihse-rs/Cargo.toml
-      - name: Real-engine v1 authorization gate
+      - name: Python browser route oracle
+        run: make test-browser-unit
+      - name: Python preview refusal oracle
+        run: PYTHONDONTWRITEBYTECODE=1 PYTHONPATH=python python3 python/tests/test_browser_preview_bounds.py
+      - name: Rust browser, HTTP and dump CLI unit boundaries
+        run: make test-rust-browser-unit
+      - name: Python real-engine browser authorization oracle
+        run: make test-browser
+      - name: Rust legacy thermal real-engine authorization gate
+        run: make test-rust-browser
+      - name: RESP SCAN cursor low-clearance and SCI authorization gate
+        run: make test-aimem-resp
+      - name: Real-engine v1 and experimental v2 authorization gate
         run: make test-rust-api
+      - name: Rust QKP1 low-clearance and pinned-peer authorization gate
+        run: make test-controller-qkp

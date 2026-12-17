@@ -50,6 +50,7 @@
 #include "qihse_af_xdp.h"
 #endif
 #include <openssl/pem.h>
+#include <openssl/rand.h>
 #include <openssl/crypto.h>
 #include <openssl/sha.h>
 #include <ctype.h>
@@ -152,7 +153,16 @@ typedef struct {
     uint64_t owner_snapshot_size;
     uint64_t owner_snapshot_seq;
     qihse_user_t* user;
-    qihse_resp_auth_kind_t auth_kind;
+    /* One bounded SCAN continuation per authenticated connection. */
+    char* scan_after;
+    char* scan_pattern;
+    qihse_user_t* scan_owner;
+    uint64_t scan_token, scan_seq, scan_epoch, scan_instance, scan_deadline, scan_expiry_ms;
+    size_t scan_cap;
+    uint32_t scan_owner_id, scan_tenant;
+    uint16_t scan_classification, scan_sci, scan_role;
+    qihse_resp_auth_kind_t scan_auth_kind, auth_kind;
+    unsigned scan_kind; /* 0 = SCAN, 1 = HSCAN, 2 = SSCAN, 3 = ZSCAN, 4 = LSCAN */
     uint32_t user_id;            /* numeric user id for federation attribution */
     uint64_t id;
     int protocol_version;
@@ -226,6 +236,8 @@ typedef struct {
     qihse_user_t peer_claims;
     bool peer_claims_valid;
 } qihse_resp_session_t;
+
+static void qihse_resp_scan_clear(qihse_resp_session_t* session);
 
 /* ── R5 WATCH streams (predesign §13) ───────────────────────────────────────
  * Per-session key-prefix event watches.  The registry lives on the server;
@@ -1375,6 +1387,7 @@ static bool qihse_resp_authenticate(qihse_resp_session_t* session, const qihse_r
 }
 
 static bool qihse_resp_handle_auth(qihse_resp_session_t* session, const qihse_resp_request_t* request) {
+    qihse_resp_scan_clear(session);
     bool authenticated = false;
     bool response;
     if (request->argc == 2) {
@@ -2040,6 +2053,23 @@ static bool qihse_resp_handle_client_command(qihse_resp_session_t* session, cons
         return session->name[0] ? qihse_resp_bulk_text(session, session->name) : qihse_resp_null(session);
     }
     if (qihse_resp_arg_equal(&request->argv[1], "ID")) return request->argc == 2 ? qihse_resp_integer(session, (int64_t)session->id) : qihse_resp_wrong_arity(session, "client|id");
+    if (qihse_resp_arg_equal(&request->argv[1], "AUTHCTX")) {
+        if (request->argc != 2) return qihse_resp_wrong_arity(session, "client|authctx");
+        if (!session->server->auth_required || !session->user ||
+            session->auth_kind != QIHSE_RESP_AUTH_LOCAL_PRINCIPAL)
+            return qihse_resp_error(session, "NOAUTH local authenticated principal required");
+        qihse_auth_identity_snapshot_t identity;
+        if (!qihse_auth_identity_snapshot(session->user, &identity) ||
+            identity.user_id != session->user_id || identity.generation > INT64_MAX)
+            return qihse_resp_error(session, "NOAUTH active principal required");
+        return qihse_resp_array(session, 6u) &&
+            qihse_resp_integer(session, identity.user_id) &&
+            qihse_resp_integer(session, identity.tenant_id) &&
+            qihse_resp_integer(session, identity.role) &&
+            qihse_resp_integer(session, identity.classification) &&
+            qihse_resp_integer(session, identity.sci) &&
+            qihse_resp_integer(session, (int64_t)identity.generation);
+    }
     if (qihse_resp_arg_equal(&request->argv[1], "SETINFO")) return request->argc == 4 ? qihse_resp_simple(session, "OK") : qihse_resp_wrong_arity(session, "client|setinfo");
     return qihse_resp_error(session, "ERR unknown subcommand or wrong number of arguments for 'CLIENT'");
 }
@@ -2263,7 +2293,7 @@ static bool qihse_resp_handle_get(qihse_resp_session_t* session, const qihse_res
             "TRYAGAIN slot ownership is transferring; value is temporarily unavailable");
     if (!value && read_error == EIO)
         return qihse_resp_error(session,
-            "TRYAGAIN key-value store recovery is pending; value is temporarily unavailable");
+            "TRYAGAIN key-value store read is temporarily unavailable");
     bool result = value ? qihse_resp_bulk_text(session, value) : qihse_resp_null(session);
     free(value);
     return result;
@@ -2845,7 +2875,8 @@ typedef struct {
 typedef struct {
     const char* prefix;
     qihse_resp_members_t* out;
-    bool oom;
+    size_t max_count, max_bytes, collected_bytes;
+    bool oom, too_large;
 } qihse_resp_collect_ctx_t;
 
 typedef struct {
@@ -2884,20 +2915,38 @@ static bool qihse_resp_collect_cb(const char* key, const char* value, void* user
     qihse_resp_collect_ctx_t* ctx = (qihse_resp_collect_ctx_t*)user_data;
     size_t prefix_len = strlen(ctx->prefix);
     const char* member = key ? key + prefix_len : "";
+    if (ctx->max_count && ctx->out->count >= ctx->max_count) {
+        ctx->too_large = true;
+        return false;
+    }
+    size_t member_bytes = strlen(member), value_bytes = value ? strlen(value) : 0u;
+    if (ctx->max_bytes && (member_bytes > ctx->max_bytes - ctx->collected_bytes ||
+        value_bytes > ctx->max_bytes - ctx->collected_bytes - member_bytes)) {
+        ctx->too_large = true;
+        return false;
+    }
     if (!qihse_resp_members_push(ctx->out, member, value)) {
         ctx->oom = true;
         return false;   /* stop iterating; the caller frees what it has */
     }
+    ctx->collected_bytes += member_bytes + value_bytes;
     return true;
+}
+
+static bool qihse_resp_collect_limited(qihse_resp_session_t* session, const char* prefix,
+    qihse_resp_members_t* out, size_t max_count, size_t max_bytes, bool* too_large) {
+    if (!session->server->store || !prefix) return false;
+    qihse_resp_collect_ctx_t ctx = { .prefix = prefix, .out = out,
+        .max_count = max_count, .max_bytes = max_bytes };
+    bool ok = qihse_kv_foreach_prefix_user(session->server->store, prefix, session->user,
+                                           qihse_resp_collect_cb, &ctx);
+    if (too_large) *too_large = ctx.too_large;
+    return ok && !ctx.oom && !ctx.too_large;
 }
 
 static bool qihse_resp_collect(qihse_resp_session_t* session, const char* prefix,
                                qihse_resp_members_t* out) {
-    if (!session->server->store || !prefix) return false;
-    qihse_resp_collect_ctx_t ctx = { .prefix = prefix, .out = out, .oom = false };
-    qihse_kv_foreach_prefix_user(session->server->store, prefix, session->user,
-                                 qihse_resp_collect_cb, &ctx);
-    return !ctx.oom;
+    return qihse_resp_collect_limited(session, prefix, out, 0u, 0u, NULL);
 }
 
 /* "__h__:KEY:" / "__s__:KEY:" / "__z__:KEY:" — caller frees. */
@@ -2917,13 +2966,14 @@ static int qihse_resp_zitem_cmp(const void* a, const void* b) {
 }
 
 /* Collect one sorted set ordered by (score, member). Caller frees items->member. */
-static bool qihse_resp_collect_zset(qihse_resp_session_t* session, const char* key,
-                                    qihse_resp_zitem_t** out_items, size_t* out_count) {
+static bool qihse_resp_collect_zset_limited(qihse_resp_session_t* session, const char* key,
+    qihse_resp_zitem_t** out_items, size_t* out_count, size_t max_count, size_t max_bytes,
+    bool* too_large) {
     *out_items = NULL; *out_count = 0;
     char* prefix = qihse_resp_coll_prefix('z', key);
     if (!prefix) return false;
     qihse_resp_members_t members = {0};
-    bool ok = qihse_resp_collect(session, prefix, &members);
+    bool ok = qihse_resp_collect_limited(session, prefix, &members, max_count, max_bytes, too_large);
     free(prefix);
     if (!ok) { qihse_resp_members_free(&members); return false; }
     qihse_resp_zitem_t* items = members.count ? (qihse_resp_zitem_t*)calloc(members.count, sizeof(*items)) : NULL;
@@ -2937,6 +2987,11 @@ static bool qihse_resp_collect_zset(qihse_resp_session_t* session, const char* k
     qsort(items, members.count, sizeof(*items), qihse_resp_zitem_cmp);
     *out_items = items; *out_count = members.count;
     return true;
+}
+
+static bool qihse_resp_collect_zset(qihse_resp_session_t* session, const char* key,
+    qihse_resp_zitem_t** out_items, size_t* out_count) {
+    return qihse_resp_collect_zset_limited(session, key, out_items, out_count, 0u, 0u, NULL);
 }
 
 static void qihse_resp_zitems_free(qihse_resp_zitem_t* items, size_t count) {
@@ -4653,14 +4708,6 @@ __attribute__((unused)) static char* qihse_resp_zset_meta(const char* key) {
     return out;
 }
 
-/* Helper: build a hash meta key "__hmeta__:KEY". Caller frees. */
-static char* qihse_resp_hash_meta(const char* key) {
-    size_t klen = strlen(key);
-    char* out = malloc(9 + klen + 1);
-    if (out) snprintf(out, 9 + klen + 1, "__hmeta__:%s", key);
-    return out;
-}
-
 /* Helper: build a set meta key "__smeta__:KEY". Caller frees. */
 __attribute__((unused)) static char* qihse_resp_set_meta(const char* key) {
     size_t klen = strlen(key);
@@ -4744,13 +4791,15 @@ static bool qihse_resp_handle_lpush(qihse_resp_session_t* session, const qihse_r
     }
     size_t val_len;
     char* joined = qihse_resp_list_join(new_parts, new_count, &val_len);
-    qihse_kv_set_user(session->server->store, lk, joined, 0, 0, session->user);
+    bool allocation_failed = joined == NULL;
+    bool stored = joined && qihse_kv_set_user(session->server->store, lk, joined, 0, 0, session->user);
     pthread_rwlock_unlock(&session->server->kv_lock);
     free(joined);
     for (size_t i = 0; i < new_count; i++) free(new_parts[i]);
     free(new_parts);
     free(parts);
     free(lk);
+    if (!stored) return qihse_resp_error(session, allocation_failed ? "ERR out of memory" : "ERR write denied or failed");
     return qihse_resp_integer(session, (int64_t)new_count);
 }
 
@@ -4762,7 +4811,7 @@ static bool qihse_resp_handle_lpush(qihse_resp_session_t* session, const qihse_r
 #define QIHSE_RESP_BLOCK_POLL_NS (20L * 1000L * 1000L)
 #define QIHSE_RESP_BLOCK_MAX_SECONDS 30.0
 
-static char* qihse_resp_list_pop_locked(qihse_resp_session_t* session, const char* key, bool left) {
+static char* qihse_resp_list_pop_locked(qihse_resp_session_t* session, const char* key, bool left, bool* failed) {
     if (!session->server->store || !key) return NULL;
     char* lk = qihse_resp_list_key(key);
     if (!lk) return NULL;
@@ -4774,20 +4823,22 @@ static char* qihse_resp_list_pop_locked(qihse_resp_session_t* session, const cha
         if (parts && count) {
             size_t index = left ? 0u : count - 1u;
             popped = strdup(parts[index]);
-            free(parts[index]);
             size_t remaining = count - 1u;
-            if (remaining == 0u) {
-                qihse_kv_del_user(session->server->store, lk, session->user);
-            } else {
+            bool written = false;
+            if (popped && remaining == 0u) {
+                written = qihse_kv_del_user(session->server->store, lk, session->user);
+            } else if (popped) {
+                char* saved = parts[index];
+                if (index == 0u) memmove(parts, parts + 1u, remaining * sizeof(*parts));
                 size_t value_len = 0;
                 char* joined = qihse_resp_list_join(parts, remaining, &value_len);
-                if (joined) {
-                    qihse_kv_set_user(session->server->store, lk, joined, 0, 0, session->user);
-                    free(joined);
-                }
+                written = joined && qihse_kv_set_user(session->server->store, lk, joined, 0, 0, session->user);
+                free(joined);
+                if (index == 0u) memmove(parts + 1u, parts, remaining * sizeof(*parts));
+                parts[index] = saved;
             }
-            for (size_t i = 0; i < count; i++)
-                if (i != index) free(parts[i]);
+            if (!written) { free(popped); popped = NULL; *failed = true; }
+            for (size_t i = 0; i < count; i++) free(parts[i]);
             free(parts);
         } else {
             free(parts);
@@ -4798,46 +4849,11 @@ static char* qihse_resp_list_pop_locked(qihse_resp_session_t* session, const cha
     return popped;
 }
 
-static char* qihse_resp_list_pop(qihse_resp_session_t* session, const char* key, bool left) {
+static char* qihse_resp_list_pop(qihse_resp_session_t* session, const char* key, bool left, bool* failed) {
     pthread_rwlock_wrlock(&session->server->kv_lock);
-    char* popped = qihse_resp_list_pop_locked(session, key, left);
+    char* popped = qihse_resp_list_pop_locked(session, key, left, failed);
     pthread_rwlock_unlock(&session->server->kv_lock);
     return popped;
-}
-
-static void qihse_resp_list_push_value(qihse_resp_session_t* session, const char* key,
-                                       const char* value, bool left) {
-    if (!session->server->store || !key || !value) return;
-    char* lk = qihse_resp_list_key(key);
-    if (!lk) return;
-    pthread_rwlock_wrlock(&session->server->kv_lock);
-    char* existing = qihse_kv_get_user(session->server->store, lk, session->user);
-    size_t count = 0;
-    char** parts = existing ? qihse_resp_list_split(existing, &count) : NULL;
-    size_t new_count = count + 1u;
-    char** merged = (char**)calloc(new_count, sizeof(*merged));
-    if (merged) {
-        size_t idx = 0;
-        if (left) {
-            merged[idx++] = (char*)value;
-            for (size_t i = 0; i < count; i++) merged[idx++] = parts[i];
-        } else {
-            for (size_t i = 0; i < count; i++) merged[idx++] = parts[i];
-            merged[idx++] = (char*)value;
-        }
-        size_t value_len = 0;
-        char* joined = qihse_resp_list_join(merged, new_count, &value_len);
-        if (joined) {
-            qihse_kv_set_user(session->server->store, lk, joined, 0, 0, session->user);
-            free(joined);
-        }
-        free(merged);
-    }
-    for (size_t i = 0; i < count; i++) free(parts[i]);
-    free(parts);
-    free(existing);
-    pthread_rwlock_unlock(&session->server->kv_lock);
-    free(lk);
 }
 
 static bool qihse_resp_handle_blpop(qihse_resp_session_t* session, const qihse_resp_request_t* request, bool left) {
@@ -4855,7 +4871,9 @@ static bool qihse_resp_handle_blpop(qihse_resp_session_t* session, const qihse_r
         for (size_t i = 0; i < key_count; i++) {
             char* key = qihse_resp_arg_text(&request->argv[1u + i]);
             if (!key) continue;
-            char* value = qihse_resp_list_pop(session, key, left);
+            bool failed = false;
+            char* value = qihse_resp_list_pop(session, key, left, &failed);
+            if (failed) { free(key); return qihse_resp_error(session, "ERR write denied or failed"); }
             if (value) {
                 bool emitted = qihse_resp_array(session, 2);
                 emitted = emitted && qihse_resp_bulk_text(session, key);
@@ -4876,6 +4894,75 @@ static bool qihse_resp_handle_blpop(qihse_resp_session_t* session, const qihse_r
     return qihse_resp_null(session);
 }
 
+/* Destination-first move under one server lock. A failed destination leaves the
+ * source unchanged; a subsequent source failure is reported as partial. */
+static char* qihse_resp_list_move(qihse_resp_session_t* session, const char* src_key,
+    const char* dst_key, bool* failed, bool* partial) {
+    char* src_lk = qihse_resp_list_key(src_key);
+    char* dst_lk = qihse_resp_list_key(dst_key);
+    if (!src_lk || !dst_lk) {
+        free(src_lk); free(dst_lk);
+        *failed = true;
+        return NULL;
+    }
+    pthread_rwlock_wrlock(&session->server->kv_lock);
+    char* src_val = qihse_kv_get_user(session->server->store, src_lk, session->user);
+    if (!src_val) {
+        pthread_rwlock_unlock(&session->server->kv_lock);
+        free(src_lk); free(dst_lk);
+        return NULL;
+    }
+    size_t count = 0;
+    char** parts = qihse_resp_list_split(src_val, &count);
+    bool split_failed = src_val[0] != '\0' && !parts;
+    free(src_val);
+    if (!count || !parts) {
+        pthread_rwlock_unlock(&session->server->kv_lock);
+        free(src_lk); free(dst_lk); free(parts);
+        *failed = split_failed;
+        return NULL;
+    }
+    char* elem = parts[count - 1u];
+    char* result = strdup(elem);
+    bool same = strcmp(src_lk, dst_lk) == 0;
+    char* dst_val = same ? NULL : qihse_kv_get_user(session->server->store, dst_lk, session->user);
+    size_t dst_count = 0;
+    char** dst_parts = dst_val ? qihse_resp_list_split(dst_val, &dst_count) : NULL;
+    bool dst_split_ok = !dst_val || dst_parts;
+    free(dst_val);
+    char** new_dst = result && dst_split_ok ? malloc((same ? count : dst_count + 1u) * sizeof(*new_dst)) : NULL;
+    bool written = false, removed = true;
+    if (new_dst) {
+        new_dst[0] = elem;
+        for (size_t i = 0; i < (same ? count - 1u : dst_count); i++)
+            new_dst[i + 1u] = same ? parts[i] : dst_parts[i];
+        size_t len;
+        char* joined = qihse_resp_list_join(new_dst, same ? count : dst_count + 1u, &len);
+        written = joined && qihse_kv_set_user(session->server->store, dst_lk, joined, 0, 0, session->user);
+        free(joined);
+    }
+    if (written && !same) {
+        if (count == 1u) removed = qihse_kv_del_user(session->server->store, src_lk, session->user);
+        else {
+            size_t len;
+            char* joined = qihse_resp_list_join(parts, count - 1u, &len);
+            removed = joined && qihse_kv_set_user(session->server->store, src_lk, joined, 0, 0, session->user);
+            free(joined);
+        }
+    }
+    pthread_rwlock_unlock(&session->server->kv_lock);
+    for (size_t i = 0; i < count; i++) free(parts[i]);
+    for (size_t i = 0; i < dst_count; i++) free(dst_parts[i]);
+    free(parts); free(dst_parts); free(new_dst); free(src_lk); free(dst_lk);
+    if (!written || !removed) {
+        free(result);
+        *failed = !written;
+        *partial = written && !removed;
+        return NULL;
+    }
+    return result;
+}
+
 static bool qihse_resp_handle_brpoplpush(qihse_resp_session_t* session, const qihse_resp_request_t* request) {
     if (request->argc != 4) return qihse_resp_wrong_arity(session, "brpoplpush");
     double timeout = 0.0;
@@ -4889,9 +4976,11 @@ static bool qihse_resp_handle_brpoplpush(qihse_resp_session_t* session, const qi
         char* src = qihse_resp_arg_text(&request->argv[1]);
         char* dst = qihse_resp_arg_text(&request->argv[2]);
         if (!src || !dst) { free(src); free(dst); return qihse_resp_error(session, "ERR invalid key"); }
-        char* value = qihse_resp_list_pop(session, src, false);
+        bool failed = false, partial = false;
+        char* value = qihse_resp_list_move(session, src, dst, &failed, &partial);
+        if (partial) { free(src); free(dst); return qihse_resp_error(session, "ERR move partially applied: source write denied or failed"); }
+        if (failed) { free(src); free(dst); return qihse_resp_error(session, "ERR write denied or failed"); }
         if (value) {
-            qihse_resp_list_push_value(session, dst, value, true);
             bool emitted = qihse_resp_bulk_text(session, value);
             free(src); free(dst); free(value);
             return emitted;
@@ -4917,68 +5006,48 @@ static bool qihse_resp_handle_lpop(qihse_resp_session_t* session, const qihse_re
             return qihse_resp_error(session, "ERR value is out of range");
     }
     char* key = qihse_resp_arg_text(&request->argv[1]);
-    char* lk = qihse_resp_list_key(key);
+    char* lk = key ? qihse_resp_list_key(key) : NULL;
     free(key);
+    if (!lk) return qihse_resp_error(session, "ERR out of memory");
     pthread_rwlock_wrlock(&session->server->kv_lock);
     char* existing = qihse_kv_get_user(session->server->store, lk, session->user);
     if (!existing) { pthread_rwlock_unlock(&session->server->kv_lock); free(lk); return qihse_resp_null(session); }
     size_t count = 0;
     char** parts = qihse_resp_list_split(existing, &count);
     free(existing);
-    if (pop_count == 0) {
-        pthread_rwlock_unlock(&session->server->kv_lock);
-        qihse_resp_array(session, 0);
-        for (size_t i = 0; i < count; i++) free(parts[i]);
-        free(parts); free(lk);
-        return true;
-    }
+    bool ok = true, emitted;
     if (pop_count > (int64_t)count) pop_count = (int64_t)count;
-    if (request->argc < 3) {
-        /* Single element pop */
-        char* elem = left ? strdup(parts[0]) : strdup(parts[count - 1]);
-        /* Remove element */
-        char** remaining = malloc((count - 1) * sizeof(char*));
-        if (left) { for (size_t i = 1; i < count; i++) remaining[i-1] = parts[i]; }
-        else { for (size_t i = 0; i < count - 1; i++) remaining[i] = parts[i]; }
-        if (count > 1) {
-            size_t rl; char* joined = qihse_resp_list_join(remaining, count - 1, &rl);
-            qihse_kv_set_user(session->server->store, lk, joined, 0, 0, session->user);
-            free(joined);
-        } else {
-            qihse_kv_del_user(session->server->store, lk, session->user);
-        }
+    if (!count || !parts) {
         pthread_rwlock_unlock(&session->server->kv_lock);
-        qihse_resp_bulk_text(session, elem);
-        free(elem);
-        if (left) free(parts[0]); else free(parts[count-1]);
-        free(remaining); free(parts); free(lk);
-        return true;
+        free(parts); free(lk);
+        return request->argc >= 3 && pop_count == 0 ? qihse_resp_array(session, 0) : qihse_resp_null(session);
     }
-    /* Multi-element pop */
-    qihse_resp_array(session, (size_t)pop_count);
-    if (left) {
-        for (int64_t i = 0; i < pop_count; i++) qihse_resp_bulk_text(session, parts[i]);
-        size_t rc = count - (size_t)pop_count;
-        char** remaining = rc > 0 ? malloc(rc * sizeof(char*)) : NULL;
-        for (size_t i = 0; i < rc; i++) remaining[i] = parts[(size_t)pop_count + i];
-        if (rc > 0) { size_t rl; char* joined = qihse_resp_list_join(remaining, rc, &rl);
-            qihse_kv_set_user(session->server->store, lk, joined, 0, 0, session->user); free(joined); }
-        else qihse_kv_del_user(session->server->store, lk, session->user);
-        free(remaining);
-    } else {
-        for (int64_t i = 0; i < pop_count; i++) qihse_resp_bulk_text(session, parts[count - 1 - (size_t)i]);
-        size_t rc = count - (size_t)pop_count;
-        char** remaining = rc > 0 ? malloc(rc * sizeof(char*)) : NULL;
-        for (size_t i = 0; i < rc; i++) remaining[i] = parts[i];
-        if (rc > 0) { size_t rl; char* joined = qihse_resp_list_join(remaining, rc, &rl);
-            qihse_kv_set_user(session->server->store, lk, joined, 0, 0, session->user); free(joined); }
-        else qihse_kv_del_user(session->server->store, lk, session->user);
-        free(remaining);
+    if (ok && pop_count > 0) {
+        size_t remaining = count - (size_t)pop_count;
+        if (!remaining) {
+            ok = qihse_kv_del_user(session->server->store, lk, session->user);
+        } else {
+            size_t len;
+            char* joined = qihse_resp_list_join(left ? parts + pop_count : parts, remaining, &len);
+            ok = joined && qihse_kv_set_user(session->server->store, lk, joined, 0, 0, session->user);
+            free(joined);
+        }
     }
     pthread_rwlock_unlock(&session->server->kv_lock);
+    free(lk);
+    if (!ok) {
+        for (size_t i = 0; i < count; i++) free(parts[i]);
+        free(parts);
+        return qihse_resp_error(session, "ERR write denied or failed");
+    }
+    emitted = request->argc < 3 ? qihse_resp_bulk_text(session, parts[left ? 0 : count - 1])
+                                : qihse_resp_array(session, (size_t)pop_count);
+    if (request->argc >= 3)
+        for (int64_t i = 0; emitted && i < pop_count; i++)
+            emitted = qihse_resp_bulk_text(session, parts[left ? (size_t)i : count - 1u - (size_t)i]);
     for (size_t i = 0; i < count; i++) free(parts[i]);
-    free(parts); free(lk);
-    return true;
+    free(parts);
+    return emitted;
 }
 
 static bool qihse_resp_handle_llen(qihse_resp_session_t* session, const qihse_resp_request_t* request) {
@@ -5008,29 +5077,43 @@ static bool qihse_resp_handle_lrange(qihse_resp_session_t* session, const qihse_
     char* lk = qihse_resp_list_key(key);
     free(key);
     pthread_rwlock_wrlock(&session->server->kv_lock);
-    char* existing = qihse_kv_get_user(session->server->store, lk, session->user);
+    char* existing = NULL;
+    qihse_kv_bounded_result_t read_result = qihse_kv_get_bounded_user(
+        session->server->store, lk, session->user, 1024u * 1024u, &existing);
     pthread_rwlock_unlock(&session->server->kv_lock);
     free(lk);
-    if (!existing) return qihse_resp_array(session, 0);
-    size_t count = 0;
-    char** parts = qihse_resp_list_split(existing, &count);
-    free(existing);
+    if (read_result == QIHSE_KV_BOUNDED_OVERSIZE)
+        return qihse_resp_error(session, "ERR preview too large");
+    if (read_result == QIHSE_KV_BOUNDED_ERROR)
+        return qihse_resp_error(session, "ERR read failed");
+    if (read_result == QIHSE_KV_BOUNDED_MISS) return qihse_resp_array(session, 0);
+    size_t serialized_len = strlen(existing), elements = 1u;
+    for (size_t i = 0; i < serialized_len; i++) elements += existing[i] == '\x01';
+    if (elements > 1024u) {
+        free(existing);
+        return qihse_resp_error(session, "ERR preview too large");
+    }
+    size_t count = serialized_len ? elements : 0u;
     if (start < 0) start += (int64_t)count;
     if (stop < 0) stop += (int64_t)count;
     if (start < 0) start = 0;
     if (stop >= (int64_t)count) stop = (int64_t)count - 1;
     if (start > stop || start >= (int64_t)count) {
-        qihse_resp_array(session, 0);
-        for (size_t i = 0; i < count; i++) free(parts[i]);
-        free(parts);
-        return true;
+        free(existing);
+        return qihse_resp_array(session, 0);
     }
     size_t result_count = (size_t)(stop - start + 1);
-    qihse_resp_array(session, result_count);
-    for (int64_t i = start; i <= stop; i++) qihse_resp_bulk_text(session, parts[i]);
-    for (size_t i = 0; i < count; i++) free(parts[i]);
-    free(parts);
-    return true;
+    bool emitted = qihse_resp_array(session, result_count);
+    const char* part = existing;
+    for (size_t i = 0; emitted && i < count; i++) {
+        const char* end = strchr(part, '\x01');
+        if (i >= (size_t)start && i <= (size_t)stop)
+            emitted = qihse_resp_bulk(session, part, end ? (size_t)(end - part) : strlen(part));
+        if (!end || i == (size_t)stop) break;
+        part = end + 1;
+    }
+    free(existing);
+    return emitted;
 }
 
 static bool qihse_resp_handle_lindex(qihse_resp_session_t* session, const qihse_resp_request_t* request) {
@@ -5149,8 +5232,9 @@ static bool qihse_resp_handle_ltrim(qihse_resp_session_t* session, const qihse_r
     if (!qihse_resp_parse_i64_arg(&request->argv[2], &start) || !qihse_resp_parse_i64_arg(&request->argv[3], &stop))
         return qihse_resp_error(session, "ERR value is not an integer or out of range");
     char* key = qihse_resp_arg_text(&request->argv[1]);
-    char* lk = qihse_resp_list_key(key);
+    char* lk = key ? qihse_resp_list_key(key) : NULL;
     free(key);
+    if (!lk) return qihse_resp_error(session, "ERR out of memory");
     pthread_rwlock_wrlock(&session->server->kv_lock);
     char* existing = qihse_kv_get_user(session->server->store, lk, session->user);
     if (!existing) { pthread_rwlock_unlock(&session->server->kv_lock); free(lk); return qihse_resp_simple(session, "OK"); }
@@ -5161,20 +5245,19 @@ static bool qihse_resp_handle_ltrim(qihse_resp_session_t* session, const qihse_r
     if (stop < 0) stop += (int64_t)count;
     if (start < 0) start = 0;
     if (stop >= (int64_t)count) stop = (int64_t)count - 1;
-    if (start > stop || start >= (int64_t)count) {
-        qihse_kv_del_user(session->server->store, lk, session->user);
-    } else {
+    bool stored = false;
+    if (parts && count && (start > stop || start >= (int64_t)count)) {
+        stored = qihse_kv_del_user(session->server->store, lk, session->user);
+    } else if (parts && count) {
         size_t new_count = (size_t)(stop - start + 1);
-        char** new_parts = malloc(new_count * sizeof(char*));
-        for (size_t i = 0; i < new_count; i++) new_parts[i] = parts[start + i];
-        size_t rl; char* joined = qihse_resp_list_join(new_parts, new_count, &rl);
-        qihse_kv_set_user(session->server->store, lk, joined, 0, 0, session->user);
-        free(joined); free(new_parts);
+        size_t rl; char* joined = qihse_resp_list_join(parts + start, new_count, &rl);
+        stored = joined && qihse_kv_set_user(session->server->store, lk, joined, 0, 0, session->user);
+        free(joined);
     }
     pthread_rwlock_unlock(&session->server->kv_lock);
     for (size_t i = 0; i < count; i++) free(parts[i]);
     free(parts); free(lk);
-    return qihse_resp_simple(session, "OK");
+    return stored ? qihse_resp_simple(session, "OK") : qihse_resp_error(session, "ERR write denied or failed");
 }
 
 static bool qihse_resp_handle_linsert(qihse_resp_session_t* session, const qihse_resp_request_t* request) {
@@ -5220,49 +5303,18 @@ static bool qihse_resp_handle_linsert(qihse_resp_session_t* session, const qihse
 static bool qihse_resp_handle_rpoplpush(qihse_resp_session_t* session, const qihse_resp_request_t* request) {
     if (request->argc != 3) return qihse_resp_wrong_arity(session, "rpoplpush");
     if (!session->server->store) return qihse_resp_error(session, "ERR store not configured");
-    char* src_key = qihse_resp_arg_text(&request->argv[1]);
-    char* dst_key = qihse_resp_arg_text(&request->argv[2]);
-    char* src_lk = qihse_resp_list_key(src_key);
-    char* dst_lk = qihse_resp_list_key(dst_key);
-    free(src_key); free(dst_key);
-    pthread_rwlock_wrlock(&session->server->kv_lock);
-    char* src_val = qihse_kv_get_user(session->server->store, src_lk, session->user);
-    if (!src_val) { pthread_rwlock_unlock(&session->server->kv_lock); free(src_lk); free(dst_lk); return qihse_resp_null(session); }
-    size_t count = 0;
-    char** parts = qihse_resp_list_split(src_val, &count);
-    free(src_val);
-    if (count == 0) {
-        pthread_rwlock_unlock(&session->server->kv_lock);
-        free(src_lk); free(dst_lk); free(parts);
-        return qihse_resp_null(session);
-    }
-    char* elem = parts[count - 1];
-    /* Remove from source */
-    if (count > 1) {
-        size_t rl; char* joined = qihse_resp_list_join(parts, count - 1, &rl);
-        qihse_kv_set_user(session->server->store, src_lk, joined, 0, 0, session->user);
-        free(joined);
-    } else {
-        qihse_kv_del_user(session->server->store, src_lk, session->user);
-    }
-    /* Prepend to dest */
-    char* dst_val = qihse_kv_get_user(session->server->store, dst_lk, session->user);
-    size_t dst_count = 0;
-    char** dst_parts = dst_val ? qihse_resp_list_split(dst_val, &dst_count) : NULL;
-    free(dst_val);
-    char** new_dst = malloc((dst_count + 1) * sizeof(char*));
-    new_dst[0] = strdup(elem);
-    for (size_t i = 0; i < dst_count; i++) new_dst[i + 1] = dst_parts[i];
-    size_t rl; char* joined = qihse_resp_list_join(new_dst, dst_count + 1, &rl);
-    qihse_kv_set_user(session->server->store, dst_lk, joined, 0, 0, session->user);
-    free(joined);
-    pthread_rwlock_unlock(&session->server->kv_lock);
-    qihse_resp_bulk_text(session, elem);
-    for (size_t i = 0; i < count; i++) free(parts[i]);
-    free(parts);
-    for (size_t i = 0; i < dst_count; i++) free(dst_parts[i]);
-    free(dst_parts); free(new_dst); free(src_lk); free(dst_lk);
-    return true;
+    char* src = qihse_resp_arg_text(&request->argv[1]);
+    char* dst = qihse_resp_arg_text(&request->argv[2]);
+    if (!src || !dst) { free(src); free(dst); return qihse_resp_error(session, "ERR invalid key"); }
+    bool failed = false, partial = false;
+    char* value = qihse_resp_list_move(session, src, dst, &failed, &partial);
+    free(src); free(dst);
+    if (partial) return qihse_resp_error(session, "ERR move partially applied: source write denied or failed");
+    if (failed) return qihse_resp_error(session, "ERR write denied or failed");
+    if (!value) return qihse_resp_null(session);
+    bool emitted = qihse_resp_bulk_text(session, value);
+    free(value);
+    return emitted;
 }
 
 /* ---- Hash commands ---- */
@@ -5272,24 +5324,31 @@ static bool qihse_resp_handle_hset(qihse_resp_session_t* session, const qihse_re
     if (request->argc < 4 || (request->argc % 2) != 0) return qihse_resp_wrong_arity(session, "hset");
     if (!session->server->store) return qihse_resp_error(session, "ERR store not configured");
     char* key = qihse_resp_arg_text(&request->argv[1]);
+    if (!key) return qihse_resp_error(session, "ERR out of memory");
     int64_t new_fields = 0;
     pthread_rwlock_wrlock(&session->server->kv_lock);
     for (size_t i = 2; i + 1 < request->argc; i += 2) {
         char* field = qihse_resp_arg_text(&request->argv[i]);
         char* value = qihse_resp_arg_text(&request->argv[i + 1]);
-        char* hk = qihse_resp_hash_key(key, field);
+        char* hk = field && value ? qihse_resp_hash_key(key, field) : NULL;
+        if (!hk) {
+            free(field); free(value);
+            pthread_rwlock_unlock(&session->server->kv_lock);
+            free(key);
+            return qihse_resp_error(session, "ERR out of memory");
+        }
         bool existed = qihse_kv_exists_user(session->server->store, hk, session->user);
-        qihse_kv_set_user(session->server->store, hk, value, 0, 0, session->user);
-        if (!existed) new_fields++;
+        bool written = qihse_kv_set_user(session->server->store, hk, value, 0, 0, session->user);
         free(hk); free(field); free(value);
+        if (!written) {
+            pthread_rwlock_unlock(&session->server->kv_lock);
+            free(key);
+            return qihse_resp_error(session, "ERR write denied or failed");
+        }
+        if (!existed) new_fields++;
     }
-    /* Update meta */
-    char* meta = qihse_resp_hash_meta(key);
-    char meta_val[32];
-    snprintf(meta_val, sizeof(meta_val), "%" PRId64, new_fields);
-    /* Actually we need to track total. For simplicity, store count. */
     pthread_rwlock_unlock(&session->server->kv_lock);
-    free(meta); free(key);
+    free(key);
     bool is_hmset = qihse_resp_command_is(request, "HMSET");
     return is_hmset ? qihse_resp_simple(session, "OK") : qihse_resp_integer(session, new_fields);
 }
@@ -5319,11 +5378,15 @@ static bool qihse_resp_handle_hgetall(qihse_resp_session_t* session, const qihse
     free(key);
     if (!prefix) return qihse_resp_error(session, "ERR out of memory");
     qihse_resp_members_t members = {0};
+    bool too_large = false;
     pthread_rwlock_rdlock(&session->server->kv_lock);
-    bool ok = qihse_resp_collect(session, prefix, &members);
+    bool ok = qihse_resp_collect_limited(session, prefix, &members, 1024u, 1024u * 1024u, &too_large);
     pthread_rwlock_unlock(&session->server->kv_lock);
     free(prefix);
-    if (!ok) { qihse_resp_members_free(&members); return qihse_resp_error(session, "ERR out of memory"); }
+    if (!ok) {
+        qihse_resp_members_free(&members);
+        return qihse_resp_error(session, too_large ? "ERR preview too large" : "ERR out of memory");
+    }
     bool emitted = qihse_resp_array(session, members.count * 2u);
     for (size_t i = 0; emitted && i < members.count; i++) {
         emitted = qihse_resp_bulk_text(session, members.member[i]) &&
@@ -5440,11 +5503,16 @@ static bool qihse_resp_handle_hincrby(qihse_resp_session_t* session, const qihse
     int64_t val = 0;
     if (existing) val = strtoll(existing, NULL, 10);
     free(existing);
-    val += increment;
+    if (__builtin_add_overflow(val, increment, &val)) {
+        pthread_rwlock_unlock(&session->server->kv_lock);
+        free(hk);
+        return qihse_resp_error(session, "ERR increment or decrement would overflow");
+    }
     char val_str[32]; snprintf(val_str, sizeof(val_str), "%" PRId64, val);
-    qihse_kv_set_user(session->server->store, hk, val_str, 0, 0, session->user);
+    bool stored = qihse_kv_set_user(session->server->store, hk, val_str, 0, 0, session->user);
     pthread_rwlock_unlock(&session->server->kv_lock);
     free(hk);
+    if (!stored) return qihse_resp_error(session, "ERR write denied or failed");
     return qihse_resp_integer(session, val);
 }
 
@@ -5481,7 +5549,8 @@ static bool qihse_resp_handle_hsetnx(qihse_resp_session_t* session, const qihse_
     if (!exists) ok = qihse_kv_set_user(session->server->store, hk, value, 0, 0, session->user);
     pthread_rwlock_unlock(&session->server->kv_lock);
     free(hk); free(value);
-    return qihse_resp_integer(session, (!exists && ok) ? 1 : 0);
+    if (!ok) return qihse_resp_error(session, "ERR write denied or failed");
+    return qihse_resp_integer(session, !exists ? 1 : 0);
 }
 
 static bool qihse_resp_handle_hstrlen(qihse_resp_session_t* session, const qihse_resp_request_t* request) {
@@ -5512,10 +5581,17 @@ static bool qihse_resp_handle_sadd(qihse_resp_session_t* session, const qihse_re
         char* member = qihse_resp_arg_text(&request->argv[i]);
         char* sk = qihse_resp_set_key(key, member);
         if (!qihse_kv_exists_user(session->server->store, sk, session->user)) {
-            qihse_kv_set_user(session->server->store, sk, "1", 0, 0, session->user);
+            bool written = qihse_kv_set_user(session->server->store, sk, "1", 0, 0, session->user);
+            free(sk); free(member);
+            if (!written) {
+                pthread_rwlock_unlock(&session->server->kv_lock);
+                free(key);
+                return qihse_resp_error(session, "ERR write denied or failed");
+            }
             added++;
+        } else {
+            free(sk); free(member);
         }
-        free(sk); free(member);
     }
     pthread_rwlock_unlock(&session->server->kv_lock);
     free(key);
@@ -5548,11 +5624,15 @@ static bool qihse_resp_handle_smembers(qihse_resp_session_t* session, const qihs
     free(key);
     if (!prefix) return qihse_resp_error(session, "ERR out of memory");
     qihse_resp_members_t members = {0};
+    bool too_large = false;
     pthread_rwlock_rdlock(&session->server->kv_lock);
-    bool ok = qihse_resp_collect(session, prefix, &members);
+    bool ok = qihse_resp_collect_limited(session, prefix, &members, 1024u, 1024u * 1024u, &too_large);
     pthread_rwlock_unlock(&session->server->kv_lock);
     free(prefix);
-    if (!ok) { qihse_resp_members_free(&members); return qihse_resp_error(session, "ERR out of memory"); }
+    if (!ok) {
+        qihse_resp_members_free(&members);
+        return qihse_resp_error(session, too_large ? "ERR preview too large" : "ERR out of memory");
+    }
     bool emitted = qihse_resp_array(session, members.count);
     for (size_t i = 0; emitted && i < members.count; i++)
         emitted = qihse_resp_bulk_text(session, members.member[i]);
@@ -5604,17 +5684,21 @@ static bool qihse_resp_handle_smove(qihse_resp_session_t* session, const qihse_r
     char* src = qihse_resp_arg_text(&request->argv[1]);
     char* dst = qihse_resp_arg_text(&request->argv[2]);
     char* member = qihse_resp_arg_text(&request->argv[3]);
-    char* sk = qihse_resp_set_key(src, member);
-    char* dk = qihse_resp_set_key(dst, member);
+    char* sk = src && member ? qihse_resp_set_key(src, member) : NULL;
+    char* dk = dst && member ? qihse_resp_set_key(dst, member) : NULL;
     free(src); free(dst); free(member);
+    if (!sk || !dk) { free(sk); free(dk); return qihse_resp_error(session, "ERR out of memory"); }
     pthread_rwlock_wrlock(&session->server->kv_lock);
     bool exists = qihse_kv_exists_user(session->server->store, sk, session->user);
-    if (exists) {
-        qihse_kv_del_user(session->server->store, sk, session->user);
-        qihse_kv_set_user(session->server->store, dk, "1", 0, 0, session->user);
+    bool written = true, removed = true;
+    if (exists && strcmp(sk, dk) != 0) {
+        written = qihse_kv_set_user(session->server->store, dk, "1", 0, 0, session->user);
+        if (written) removed = qihse_kv_del_user(session->server->store, sk, session->user);
     }
     pthread_rwlock_unlock(&session->server->kv_lock);
     free(sk); free(dk);
+    if (!written) return qihse_resp_error(session, "ERR write denied or failed");
+    if (!removed) return qihse_resp_error(session, "ERR move partially applied: source delete denied or failed");
     return qihse_resp_integer(session, exists ? 1 : 0);
 }
 
@@ -5648,15 +5732,23 @@ static bool qihse_resp_handle_zadd(qihse_resp_session_t* session, const qihse_re
     pthread_rwlock_wrlock(&session->server->kv_lock);
     for (size_t i = 2; i + 1 < request->argc; i += 2) {
         double score;
-        if (!qihse_resp_parse_f64_arg(&request->argv[i], &score))
+        if (!qihse_resp_parse_f64_arg(&request->argv[i], &score)) {
+            pthread_rwlock_unlock(&session->server->kv_lock);
+            free(key);
             return qihse_resp_error(session, "ERR value is not a valid float");
+        }
         char* member = qihse_resp_arg_text(&request->argv[i + 1]);
         char* zk = qihse_resp_zset_key(key, member);
         char score_str[32]; snprintf(score_str, sizeof(score_str), "%.17g", score);
         bool existed = qihse_kv_exists_user(session->server->store, zk, session->user);
-        qihse_kv_set_user(session->server->store, zk, score_str, 0, 0, session->user);
-        if (!existed) added++;
+        bool written = qihse_kv_set_user(session->server->store, zk, score_str, 0, 0, session->user);
         free(zk); free(member);
+        if (!written) {
+            pthread_rwlock_unlock(&session->server->kv_lock);
+            free(key);
+            return qihse_resp_error(session, "ERR write denied or failed");
+        }
+        if (!existed) added++;
     }
     pthread_rwlock_unlock(&session->server->kv_lock);
     free(key);
@@ -5748,9 +5840,14 @@ static bool qihse_resp_handle_zrange(qihse_resp_session_t* session, const qihse_
     char* key = qihse_resp_arg_text(&request->argv[1]);
     if (!key) return qihse_resp_error(session, "ERR invalid key");
     qihse_resp_zitem_t* items = NULL; size_t count = 0;
-    bool ok = qihse_resp_collect_zset(session, key, &items, &count);
+    bool too_large = false;
+    bool ok = qihse_resp_collect_zset_limited(session, key, &items, &count,
+        1024u, 1024u * 1024u, &too_large);
     free(key);
-    if (!ok) { qihse_resp_zitems_free(items, count); return qihse_resp_error(session, "ERR out of memory"); }
+    if (!ok) {
+        qihse_resp_zitems_free(items, count);
+        return qihse_resp_error(session, too_large ? "ERR preview too large" : "ERR out of memory");
+    }
     int64_t last = (int64_t)count - 1;
     if (start < 0) start = (int64_t)count + start;
     if (stop < 0) stop = (int64_t)count + stop;
@@ -5804,17 +5901,19 @@ static bool qihse_resp_handle_zincrby(qihse_resp_session_t* session, const qihse
         return qihse_resp_error(session, "ERR value is not a valid float");
     char* key = qihse_resp_arg_text(&request->argv[1]);
     char* member = qihse_resp_arg_text(&request->argv[3]);
-    char* zk = qihse_resp_zset_key(key, member);
+    char* zk = key && member ? qihse_resp_zset_key(key, member) : NULL;
     free(key); free(member);
+    if (!zk) return qihse_resp_error(session, "ERR out of memory");
     pthread_rwlock_wrlock(&session->server->kv_lock);
     char* existing = qihse_kv_get_user(session->server->store, zk, session->user);
     double val = existing ? strtod(existing, NULL) : 0.0;
     free(existing);
     val += increment;
     char score_str[32]; snprintf(score_str, sizeof(score_str), "%.17g", val);
-    qihse_kv_set_user(session->server->store, zk, score_str, 0, 0, session->user);
+    bool stored = qihse_kv_set_user(session->server->store, zk, score_str, 0, 0, session->user);
     pthread_rwlock_unlock(&session->server->kv_lock);
     free(zk);
+    if (!stored) return qihse_resp_error(session, "ERR write denied or failed");
     return qihse_resp_bulk_text(session, score_str);
 }
 
@@ -5945,11 +6044,9 @@ static bool qihse_resp_key_is_aimem_internal(const void* data, size_t len) {
     return false;
 }
 
-/* KEYS/SCAN share one bounded collector: authorization-filtered iteration
- * (qihse_kv_foreach_user honors the session principal exactly like GET/SET),
- * glob matching via fnmatch, and a hard key cap so a large keyspace cannot
- * balloon one reply. The list is a single page; SCAN therefore always
- * reports next-cursor 0, which is the defined shape for a complete scan. */
+/* KEYS and SCAN enumerate through the principal-bound KV key iterator;
+ * SCAN keeps only a bounded lexicographic page and explicitly invalidates
+ * continuation when the store changes. */
 #define QIHSE_RESP_KEYS_MAX 4096u
 
 typedef struct {
@@ -5959,6 +6056,10 @@ typedef struct {
     size_t count;
     bool allow_aimem_internal;
     uint32_t tenant;
+    const char* after;
+    const char* prefix;
+    size_t max_key_bytes, visited;
+    bool paged, oom, too_large;
 } key_list_t;
 
 static void key_list_free(key_list_t* list) {
@@ -5972,15 +6073,52 @@ static void key_list_free(key_list_t* list) {
 static bool qihse_resp_keys_collect_cb(const char* key, const char* value, void* user_data) {
     (void)value;
     key_list_t* list = (key_list_t*)user_data;
+    /* shortcut: 1M authorized keys per page, upgrade when indexed seek exists. */
+    if (list->paged && ++list->visited > 1000000u) { list->oom = true; return false; }
     if (list->tenant != QIHSE_TENANT_SYSTEM) {
         qihse_resp_arg_t scoped_key = {.data = (const uint8_t*)key, .len = strlen(key)};
         if (!qihse_resp_tenant_key_allowed(list->tenant, &scoped_key)) return true;
     }
     if (!list->allow_aimem_internal && qihse_resp_key_is_aimem_internal(key, strlen(key))) return true;
+    if (list->prefix && strncmp(key, list->prefix, strlen(list->prefix)) != 0) return true;
     if (list->pattern && fnmatch(list->pattern, key, 0) != 0) return true;
+    if (list->paged) {
+        if (list->after && strcmp(key, list->after) <= 0) return true;
+        if (list->max_key_bytes && strlen(key + strlen(list->prefix)) > list->max_key_bytes) {
+            list->too_large = true;
+            return false;
+        }
+        /* Max-heap of the smallest cap+1 keys; extra key proves continuation. */
+        if (list->count == list->cap && strcmp(key, list->keys[0]) >= 0) return true;
+        char* copy = strdup(key);
+        if (!copy) { list->oom = true; return false; }
+        if (list->count == list->cap) {
+            free(list->keys[0]);
+            list->keys[0] = copy;
+            size_t i = 0;
+            for (;;) {
+                size_t child = 2u * i + 1u;
+                if (child >= list->count) break;
+                if (child + 1u < list->count && strcmp(list->keys[child + 1u], list->keys[child]) > 0) child++;
+                if (strcmp(list->keys[i], list->keys[child]) >= 0) break;
+                char* tmp = list->keys[i]; list->keys[i] = list->keys[child]; list->keys[child] = tmp;
+                i = child;
+            }
+        } else {
+            size_t i = list->count++;
+            list->keys[i] = copy;
+            while (i > 0u) {
+                size_t parent = (i - 1u) / 2u;
+                if (strcmp(list->keys[parent], list->keys[i]) >= 0) break;
+                char* tmp = list->keys[i]; list->keys[i] = list->keys[parent]; list->keys[parent] = tmp;
+                i = parent;
+            }
+        }
+        return true;
+    }
     if (list->count >= list->cap) return false;
     list->keys[list->count] = strdup(key);
-    if (!list->keys[list->count]) return false; /* OOM: reply with what we hold */
+    if (!list->keys[list->count]) return false; /* KEYS legacy partial response */
     list->count++;
     return true;
 }
@@ -6076,6 +6214,34 @@ static bool qihse_resp_handle_keys(qihse_resp_session_t* session, const qihse_re
     return true;
 }
 
+static void qihse_resp_scan_clear(qihse_resp_session_t* session) {
+    free(session->scan_after);
+    free(session->scan_pattern);
+    session->scan_after = session->scan_pattern = NULL;
+    session->scan_token = 0u;
+    session->scan_kind = 0u;
+}
+
+static int qihse_resp_key_compare(const void* a, const void* b) {
+    return strcmp(*(char* const*)a, *(char* const*)b);
+}
+
+static bool qihse_resp_scan_owner_valid(qihse_resp_session_t* session,
+                                        uint64_t cursor, uint64_t instance,
+                                        const struct timespec* now) {
+    return session->scan_token == cursor && session->scan_after &&
+        session->scan_owner == session->user &&
+        session->scan_owner_id == qihse_user_get_id(session->user) &&
+        session->scan_tenant == qihse_user_get_tenant_id(session->user) &&
+        session->scan_classification == qihse_user_get_classification(session->user) &&
+        session->scan_sci == qihse_user_get_sci(session->user) &&
+        session->scan_role == qihse_user_get_role(session->user) &&
+        session->scan_auth_kind == session->auth_kind &&
+        session->scan_deadline >= (uint64_t)now->tv_sec &&
+        (!session->scan_expiry_ms || qihse_resp_now_ms() < session->scan_expiry_ms) &&
+        session->scan_instance == instance;
+}
+
 static bool qihse_resp_handle_scan(qihse_resp_session_t* session, const qihse_resp_request_t* request) {
     if (request->argc < 2) return qihse_resp_wrong_arity(session, "scan");
     if (!session->server->store) return qihse_resp_error(session, "ERR store not configured");
@@ -6086,13 +6252,19 @@ static bool qihse_resp_handle_scan(qihse_resp_session_t* session, const qihse_re
     const char* pattern = NULL;
     size_t cap = QIHSE_RESP_KEYS_MAX;
     char* pattern_copy = NULL;
+    bool match_seen = false, count_seen = false;
     for (size_t i = 2u; i + 1u < request->argc; i += 2u) {
         if (qihse_resp_arg_equal(&request->argv[i], "MATCH")) {
-            free(pattern_copy);
+            if (match_seen) { free(pattern_copy); return qihse_resp_error(session, "ERR duplicate SCAN option"); }
+            match_seen = true;
+            if (memchr(request->argv[i + 1u].data, '\0', request->argv[i + 1u].len))
+                return qihse_resp_error(session, "ERR invalid MATCH pattern");
             pattern_copy = qihse_resp_arg_text(&request->argv[i + 1u]);
             if (!pattern_copy) return qihse_resp_error(session, "ERR out of memory");
             pattern = pattern_copy;
         } else if (qihse_resp_arg_equal(&request->argv[i], "COUNT")) {
+            if (count_seen) { free(pattern_copy); return qihse_resp_error(session, "ERR duplicate SCAN option"); }
+            count_seen = true;
             uint64_t count;
             if (!qihse_resp_parse_u64_arg(&request->argv[i + 1u], &count) || count == 0u) {
                 free(pattern_copy);
@@ -6104,17 +6276,502 @@ static bool qihse_resp_handle_scan(qihse_resp_session_t* session, const qihse_re
             return qihse_resp_error(session, "ERR syntax error");
         }
     }
-    key_list_t list;
-    bool ok = qihse_resp_keys_collect(session, pattern, cap, &list);
+    if (request->argc % 2u != 0u || !session->user) {
+        free(pattern_copy);
+        return qihse_resp_error(session, "ERR invalid SCAN arguments");
+    }
+    if (cursor && session->fd < 0) {
+        free(pattern_copy);
+        return qihse_resp_error(session, "ERR SCAN continuation requires a persistent session");
+    }
+    struct timespec now;
+    if (clock_gettime(CLOCK_MONOTONIC, &now) != 0) {
+        free(pattern_copy);
+        return qihse_resp_error(session, "ERR clock unavailable");
+    }
+    uint64_t seq = 0u, epoch = 0u;
+    uint64_t instance = qihse_kv_instance_id(session->server->store);
+    if (cursor) {
+        bool valid = session->scan_kind == 0u &&
+            qihse_resp_scan_owner_valid(session, cursor, instance, &now) &&
+            (!pattern_copy || (session->scan_pattern && strcmp(pattern_copy, session->scan_pattern) == 0)) &&
+            (!count_seen || cap == session->scan_cap);
+        if (!valid) {
+            free(pattern_copy);
+            qihse_resp_scan_clear(session);
+            return qihse_resp_error(session, "ERR SCAN cursor invalid or expired");
+        }
+        pattern = session->scan_pattern;
+        cap = session->scan_cap;
+    } else {
+        qihse_resp_scan_clear(session);
+    }
+    key_list_t list = {0};
+    list.pattern = pattern;
+    list.cap = cap + 1u;
+    list.after = cursor ? session->scan_after : NULL;
+    list.paged = true;
+    list.allow_aimem_internal = qihse_user_get_tenant_id(session->user) == QIHSE_TENANT_SYSTEM &&
+        qihse_user_get_role(session->user) == QIHSE_ROLE_OPERATOR;
+    list.tenant = qihse_user_get_tenant_id(session->user);
+    list.keys = calloc(list.cap, sizeof(*list.keys));
+    if (!list.keys) { free(pattern_copy); return qihse_resp_error(session, "ERR out of memory"); }
+    uint64_t earliest_expiry_ms = 0u;
+    pthread_rwlock_rdlock(&session->server->kv_lock);
+    bool ok = qihse_kv_projection_marker(session->server->store, &seq, &epoch) &&
+        (!cursor || (session->scan_seq == seq && session->scan_epoch == epoch)) &&
+        qihse_kv_foreach_key_expiry_user(session->server->store, session->user,
+            qihse_resp_keys_collect_key_cb, &list, &earliest_expiry_ms) && !list.oom;
+    uint64_t after_seq = 0u, after_epoch = 0u;
+    ok = ok && qihse_kv_projection_marker(session->server->store, &after_seq, &after_epoch) &&
+        seq == after_seq && epoch == after_epoch &&
+        (!earliest_expiry_ms || qihse_resp_now_ms() < earliest_expiry_ms);
+    pthread_rwlock_unlock(&session->server->kv_lock);
+    if (!ok) {
+        free(pattern_copy);
+        key_list_free(&list);
+        qihse_resp_scan_clear(session);
+        return qihse_resp_error(session, "ERR SCAN invalidated or work limit exceeded; restart at 0");
+    }
+    qsort(list.keys, list.count, sizeof(*list.keys), qihse_resp_key_compare);
+    bool more = list.count > cap;
+    uint64_t next = 0u;
+    if (more) {
+        if (session->fd < 0) {
+            free(pattern_copy); key_list_free(&list); qihse_resp_scan_clear(session);
+            return qihse_resp_error(session, "ERR SCAN continuation requires a persistent session");
+        }
+        uint64_t token = 0u;
+        if (RAND_bytes((unsigned char*)&token, sizeof(token)) != 1) {
+            free(pattern_copy); key_list_free(&list); qihse_resp_scan_clear(session);
+            return qihse_resp_error(session, "ERR SCAN cursor unavailable");
+        }
+        token &= INT64_MAX; /* RESP's numeric parser accepts nonnegative signed 64-bit only. */
+        if (token == 0u || token == session->scan_token) {
+            free(pattern_copy); key_list_free(&list); qihse_resp_scan_clear(session);
+            return qihse_resp_error(session, "ERR SCAN cursor unavailable");
+        }
+        if (!cursor) {
+            session->scan_pattern = pattern_copy;
+            pattern_copy = NULL;
+            session->scan_owner = session->user;
+            session->scan_owner_id = qihse_user_get_id(session->user);
+            session->scan_tenant = list.tenant;
+            session->scan_classification = qihse_user_get_classification(session->user);
+            session->scan_sci = qihse_user_get_sci(session->user);
+            session->scan_role = qihse_user_get_role(session->user);
+            session->scan_auth_kind = session->auth_kind;
+            session->scan_cap = cap;
+            session->scan_instance = instance;
+            session->scan_seq = seq;
+            session->scan_epoch = epoch;
+            session->scan_expiry_ms = earliest_expiry_ms;
+        }
+        char* after = strdup(list.keys[cap - 1u]);
+        if (!after) {
+            free(pattern_copy); key_list_free(&list); qihse_resp_scan_clear(session);
+            return qihse_resp_error(session, "ERR out of memory");
+        }
+        free(session->scan_after);
+        session->scan_after = after;
+        session->scan_token = token;
+        session->scan_deadline = (uint64_t)now.tv_sec + 60u;
+        next = session->scan_token;
+    }
     free(pattern_copy);
-    if (!ok) return qihse_resp_error(session, "ERR out of memory");
+    char next_text[32];
+    snprintf(next_text, sizeof(next_text), "%" PRIu64, next);
     bool built = qihse_resp_array(session, 2u);
-    if (built) built = qihse_resp_bulk_text(session, "0");
-    if (built) built = qihse_resp_array(session, list.count);
-    for (size_t i = 0; built && i < list.count; i++) {
+    if (built) built = qihse_resp_bulk_text(session, next_text);
+    if (built) built = qihse_resp_array(session, more ? cap : list.count);
+    for (size_t i = 0; built && i < (more ? cap : list.count); i++)
         built = qihse_resp_bulk_text(session, list.keys[i]);
+    key_list_free(&list);
+    if (!more || !built) qihse_resp_scan_clear(session);
+    return built;
+}
+
+/* Hash fields are independent KV records. Enumerate authorized keys only,
+ * then read just the selected fields through the bounded point-read gate. */
+#define QIHSE_RESP_HSCAN_ITEMS 64u
+#define QIHSE_RESP_HSCAN_BYTES (64u * 1024u)
+#define QIHSE_RESP_HSCAN_FIELD_BYTES 1024u
+
+static bool qihse_resp_handle_collection_scan(qihse_resp_session_t* session,
+                                    const qihse_resp_request_t* request, unsigned kind) {
+    bool set = kind == 2u, zset = kind == 3u;
+    const char* command = zset ? "zscan" : set ? "sscan" : "hscan";
+    const char* unavailable = zset ? "ERR ZSCAN unavailable" : set ? "ERR SSCAN unavailable" : "ERR HSCAN unavailable";
+    const char* too_large = zset ? "ERR ZSCAN member or score too large" : set ? "ERR SSCAN member too large" : "ERR HSCAN field too large";
+    const char* invalidated = zset ? "ERR ZSCAN unavailable; restart at 0" : set ? "ERR SSCAN unavailable; restart at 0" : "ERR HSCAN unavailable; restart at 0";
+    const char* cursor_error = zset ? "ERR ZSCAN cursor invalid or expired" : set ? "ERR SSCAN cursor invalid or expired" : "ERR HSCAN cursor invalid or expired";
+    const char* session_error = zset ? "ERR ZSCAN continuation requires a persistent session" : set ? "ERR SSCAN continuation requires a persistent session" : "ERR HSCAN continuation requires a persistent session";
+    const char* token_error = zset ? "ERR ZSCAN cursor unavailable" : set ? "ERR SSCAN cursor unavailable" : "ERR HSCAN cursor unavailable";
+    if (request->argc != 3u && request->argc != 5u)
+        return qihse_resp_wrong_arity(session, command);
+    if (!session->server->store || !session->user)
+        return qihse_resp_error(session, unavailable);
+    if (!request->argv[1].len || request->argv[1].len > QIHSE_RESP_HSCAN_FIELD_BYTES ||
+        memchr(request->argv[1].data, '\0', request->argv[1].len))
+        return qihse_resp_error(session, zset ? "ERR invalid sorted set key" : set ? "ERR invalid set key" : "ERR invalid hash key");
+    uint64_t cursor;
+    if (!qihse_resp_parse_u64_arg(&request->argv[2], &cursor))
+        return qihse_resp_error(session, "ERR invalid cursor");
+    size_t cap = QIHSE_RESP_HSCAN_ITEMS;
+    bool count_seen = request->argc == 5u;
+    if (count_seen) {
+        uint64_t count;
+        if (!qihse_resp_arg_equal(&request->argv[3], "COUNT") ||
+            !qihse_resp_parse_u64_arg(&request->argv[4], &count) || !count)
+            return qihse_resp_error(session, zset ? "ERR invalid ZSCAN COUNT" : set ? "ERR invalid SSCAN COUNT" : "ERR invalid HSCAN COUNT");
+        if (count < cap) cap = (size_t)count;
+    }
+    if (cursor && session->fd < 0)
+        return qihse_resp_error(session, session_error);
+    struct timespec now;
+    if (clock_gettime(CLOCK_MONOTONIC, &now) != 0)
+        return qihse_resp_error(session, "ERR clock unavailable");
+    char* key = qihse_resp_arg_text(&request->argv[1]);
+    char* prefix = key ? qihse_resp_coll_prefix(zset ? 'z' : set ? 's' : 'h', key) : NULL;
+    free(key);
+    if (!prefix) return qihse_resp_error(session, "ERR out of memory");
+    uint64_t instance = qihse_kv_instance_id(session->server->store);
+    if (cursor) {
+        bool valid = session->scan_kind == kind &&
+            qihse_resp_scan_owner_valid(session, cursor, instance, &now) &&
+            session->scan_pattern && strcmp(prefix, session->scan_pattern) == 0 &&
+            (!count_seen || cap == session->scan_cap);
+        if (!valid) {
+            free(prefix);
+            qihse_resp_scan_clear(session);
+            return qihse_resp_error(session, cursor_error);
+        }
+        cap = session->scan_cap;
+    } else {
+        qihse_resp_scan_clear(session);
+    }
+    size_t prefix_len = strlen(prefix);
+    key_list_t list = { .prefix = prefix, .cap = cap + 1u,
+        .after = cursor ? session->scan_after : NULL, .paged = true,
+        .max_key_bytes = QIHSE_RESP_HSCAN_FIELD_BYTES,
+        /* Dispatch has already scoped the requested collection key; the internal
+         * member prefix is not itself a tenant-namespace key. */
+        .tenant = QIHSE_TENANT_SYSTEM, .allow_aimem_internal = true };
+    list.keys = calloc(list.cap, sizeof(*list.keys));
+    if (!list.keys) { free(prefix); return qihse_resp_error(session, "ERR out of memory"); }
+    qihse_resp_members_t members = {0};
+    const char* error = NULL;
+    uint64_t seq = 0u, epoch = 0u, earliest_expiry_ms = 0u;
+    pthread_rwlock_rdlock(&session->server->kv_lock);
+    bool ok = qihse_kv_projection_marker(session->server->store, &seq, &epoch) &&
+        (!cursor || (seq == session->scan_seq && epoch == session->scan_epoch)) &&
+        qihse_kv_foreach_key_expiry_user(session->server->store, session->user,
+            qihse_resp_keys_collect_key_cb, &list, &earliest_expiry_ms) &&
+        !list.oom && !list.too_large;
+    if (ok) {
+        qsort(list.keys, list.count, sizeof(*list.keys), qihse_resp_key_compare);
+        /* Reserve the cursor/array headers and a conservative 32 wire bytes
+         * per field/value pair, so even the framed reply stays under 64 KiB. */
+        size_t used = 64u;
+        for (size_t i = 0u; i < list.count && i < cap; i++) {
+            const char* field = list.keys[i] + prefix_len;
+            size_t field_len = strlen(field);
+            if (field_len + (set ? 16u : 32u) > QIHSE_RESP_HSCAN_BYTES - used) {
+                if (!members.count) error = too_large;
+                break;
+            }
+            if (set) {
+                if (!qihse_resp_members_push(&members, field, "")) error = "ERR out of memory";
+                if (error) break;
+                used += field_len + 16u;
+                continue;
+            }
+            char* value = NULL;
+            size_t value_limit = QIHSE_RESP_HSCAN_BYTES - used - field_len - 32u;
+            if (zset && members.count && value_limit < 64u) break;
+            if (zset && value_limit > 64u) value_limit = 64u;
+            qihse_kv_bounded_result_t result = qihse_kv_get_bounded_user(
+                session->server->store, list.keys[i], session->user,
+                value_limit, &value);
+            if (!zset && result == QIHSE_KV_BOUNDED_OVERSIZE && members.count) {
+                free(value);
+                break;
+            }
+            if (result != QIHSE_KV_BOUNDED_OK || !value) {
+                error = result == QIHSE_KV_BOUNDED_OVERSIZE ? too_large : invalidated;
+                free(value);
+                break;
+            }
+            size_t value_len = strlen(value);
+            if (zset) {
+                double score;
+                qihse_resp_arg_t score_arg = {.data = (const uint8_t*)value, .len = value_len};
+                if (!value_len || value_len > 64u ||
+                    !qihse_resp_parse_double_arg(&score_arg, &score)) {
+                    free(value);
+                    error = "ERR ZSCAN invalid score";
+                    break;
+                }
+            }
+            ok = qihse_resp_members_push(&members, field, value);
+            free(value);
+            if (!ok) { error = "ERR out of memory"; break; }
+            used += field_len + value_len + 32u;
+        }
+    }
+    uint64_t after_seq = 0u, after_epoch = 0u;
+    ok = ok && qihse_kv_projection_marker(session->server->store, &after_seq, &after_epoch) &&
+        seq == after_seq && epoch == after_epoch &&
+        (!earliest_expiry_ms || qihse_resp_now_ms() < earliest_expiry_ms);
+    pthread_rwlock_unlock(&session->server->kv_lock);
+    if (!ok && !error) error = list.too_large ? too_large : invalidated;
+    if (error) {
+        key_list_free(&list); qihse_resp_members_free(&members);
+        free(prefix); qihse_resp_scan_clear(session);
+        return qihse_resp_error(session, error);
+    }
+    bool more = list.count > members.count;
+    uint64_t next = 0u;
+    if (more) {
+        if (session->fd < 0) error = session_error;
+        uint64_t token = 0u;
+        if (!error && RAND_bytes((unsigned char*)&token, sizeof(token)) != 1)
+            error = token_error;
+        token &= INT64_MAX;
+        if (!error && (!token || token == session->scan_token))
+            error = token_error;
+        if (!error && !cursor) {
+            session->scan_pattern = strdup(prefix);
+            if (!session->scan_pattern) error = "ERR out of memory";
+            session->scan_owner = session->user;
+            session->scan_owner_id = qihse_user_get_id(session->user);
+            session->scan_tenant = qihse_user_get_tenant_id(session->user);
+            session->scan_classification = qihse_user_get_classification(session->user);
+            session->scan_sci = qihse_user_get_sci(session->user);
+            session->scan_role = qihse_user_get_role(session->user);
+            session->scan_auth_kind = session->auth_kind;
+            session->scan_cap = cap;
+            session->scan_instance = instance;
+            session->scan_seq = seq;
+            session->scan_epoch = epoch;
+            session->scan_kind = kind;
+        }
+        char* after = !error ? strdup(list.keys[members.count - 1u]) : NULL;
+        if (!error && !after) error = "ERR out of memory";
+        if (!error) {
+            free(session->scan_after);
+            session->scan_after = after;
+            session->scan_token = token;
+            session->scan_deadline = (uint64_t)now.tv_sec + 60u;
+            session->scan_expiry_ms = earliest_expiry_ms;
+            next = token;
+        }
     }
     key_list_free(&list);
+    free(prefix);
+    if (error) {
+        qihse_resp_members_free(&members); qihse_resp_scan_clear(session);
+        return qihse_resp_error(session, error);
+    }
+    char next_text[32];
+    snprintf(next_text, sizeof(next_text), "%" PRIu64, next);
+    bool built = qihse_resp_array(session, 2u) &&
+        qihse_resp_bulk_text(session, next_text) &&
+        qihse_resp_array(session, members.count * (set ? 1u : 2u));
+    for (size_t i = 0u; built && i < members.count; i++) {
+        built = qihse_resp_bulk_text(session, members.member[i]);
+        if (built && !set) built = qihse_resp_bulk_text(session, members.value[i]);
+    }
+    qihse_resp_members_free(&members);
+    if (!more || !built) qihse_resp_scan_clear(session);
+    return built;
+}
+
+static bool qihse_resp_handle_hscan(qihse_resp_session_t* session,
+                                    const qihse_resp_request_t* request) {
+    return qihse_resp_handle_collection_scan(session, request, 1u);
+}
+
+static bool qihse_resp_handle_sscan(qihse_resp_session_t* session,
+                                    const qihse_resp_request_t* request) {
+    return qihse_resp_handle_collection_scan(session, request, 2u);
+}
+
+static bool qihse_resp_handle_zscan(qihse_resp_session_t* session,
+                                    const qihse_resp_request_t* request) {
+    return qihse_resp_handle_collection_scan(session, request, 3u);
+}
+
+/* shortcut: 1 MiB serialized / 1024 elements, upgrade trigger: larger list parity */
+static bool qihse_resp_handle_lscan(qihse_resp_session_t* session,
+                                    const qihse_resp_request_t* request) {
+    if (request->argc != 3u && request->argc != 5u)
+        return qihse_resp_wrong_arity(session, "lscan");
+    if (!session->server->store || !session->user)
+        return qihse_resp_error(session, "ERR LSCAN unavailable");
+    if (!request->argv[1].len || request->argv[1].len > 1024u ||
+        memchr(request->argv[1].data, '\0', request->argv[1].len))
+        return qihse_resp_error(session, "ERR invalid list key");
+    uint64_t cursor;
+    if (!qihse_resp_parse_u64_arg(&request->argv[2], &cursor))
+        return qihse_resp_error(session, "ERR invalid cursor");
+    size_t cap = 64u;
+    bool count_seen = request->argc == 5u;
+    if (count_seen) {
+        uint64_t count;
+        if (!qihse_resp_arg_equal(&request->argv[3], "COUNT") ||
+            !qihse_resp_parse_u64_arg(&request->argv[4], &count) || !count)
+            return qihse_resp_error(session, "ERR invalid LSCAN COUNT");
+        if (count < cap) cap = (size_t)count;
+    }
+    if (cursor && session->fd < 0)
+        return qihse_resp_error(session, "ERR LSCAN continuation requires a persistent session");
+    struct timespec now;
+    if (clock_gettime(CLOCK_MONOTONIC, &now) != 0)
+        return qihse_resp_error(session, "ERR clock unavailable");
+    char* key = qihse_resp_arg_text(&request->argv[1]);
+    char* lk = key ? qihse_resp_list_key(key) : NULL;
+    free(key);
+    if (!lk) return qihse_resp_error(session, "ERR out of memory");
+    uint64_t instance = qihse_kv_instance_id(session->server->store);
+    size_t start = 0u;
+    if (cursor) {
+        bool valid = session->scan_kind == 4u &&
+            qihse_resp_scan_owner_valid(session, cursor, instance, &now) &&
+            session->scan_pattern && strcmp(lk, session->scan_pattern) == 0 &&
+            (!count_seen || cap == session->scan_cap);
+        if (valid) {
+            char canonical[32];
+            char* end = NULL;
+            unsigned long long offset = strtoull(session->scan_after, &end, 10);
+            snprintf(canonical, sizeof canonical, "%llu", offset);
+            valid = end && !*end && strcmp(canonical, session->scan_after) == 0 &&
+                offset > 0u && offset <= 1024u;
+            if (valid) start = (size_t)offset;
+        }
+        if (!valid) {
+            free(lk); qihse_resp_scan_clear(session);
+            return qihse_resp_error(session, "ERR LSCAN cursor invalid or expired");
+        }
+        cap = session->scan_cap;
+    } else {
+        qihse_resp_scan_clear(session);
+    }
+    char* value = NULL;
+    uint64_t seq = 0u, epoch = 0u, after_seq = 0u, after_epoch = 0u;
+    pthread_rwlock_rdlock(&session->server->kv_lock);
+    bool stable = qihse_kv_projection_marker(session->server->store, &seq, &epoch) &&
+        (!cursor || (session->scan_seq == seq && session->scan_epoch == epoch));
+    qihse_kv_bounded_result_t result = QIHSE_KV_BOUNDED_ERROR;
+    if (stable) result = qihse_kv_get_bounded_user(session->server->store,
+        lk, session->user, 1024u * 1024u, &value);
+    stable = stable && qihse_kv_projection_marker(session->server->store, &after_seq, &after_epoch) &&
+        seq == after_seq && epoch == after_epoch;
+    pthread_rwlock_unlock(&session->server->kv_lock);
+    if (!stable || (cursor && result == QIHSE_KV_BOUNDED_MISS)) {
+        free(lk); free(value); qihse_resp_scan_clear(session);
+        return qihse_resp_error(session, "ERR LSCAN unavailable; restart at 0");
+    }
+    if (result == QIHSE_KV_BOUNDED_OVERSIZE) {
+        free(lk); qihse_resp_scan_clear(session);
+        return qihse_resp_error(session, "ERR LSCAN list too large");
+    }
+    if (result == QIHSE_KV_BOUNDED_ERROR) {
+        free(lk); qihse_resp_scan_clear(session);
+        return qihse_resp_error(session, "ERR LSCAN read failed");
+    }
+    size_t serialized_len = value ? strlen(value) : 0u;
+    size_t elements = serialized_len ? 1u : 0u;
+    const char* part = value;
+    bool oversized_element = false;
+    for (size_t i = 0; i < serialized_len; i++) {
+        if (value[i] == '\x01') {
+            size_t element_len = (size_t)(value + i - part);
+            if (element_len + 96u > 64u * 1024u)
+                oversized_element = true;
+            elements++;
+            part = value + i + 1u;
+        }
+    }
+    if (elements > 1024u) {
+        free(lk); free(value); qihse_resp_scan_clear(session);
+        return qihse_resp_error(session, "ERR LSCAN list too large");
+    }
+    if (oversized_element || (elements &&
+        serialized_len - (size_t)(part - value) + 96u > 64u * 1024u)) {
+        free(lk); free(value); qihse_resp_scan_clear(session);
+        return qihse_resp_error(session, "ERR LSCAN element too large");
+    }
+    if (cursor && start >= elements) {
+        free(lk); free(value); qihse_resp_scan_clear(session);
+        return qihse_resp_error(session, "ERR LSCAN unavailable; restart at 0");
+    }
+    size_t emitted = 0u, used = 64u;
+    part = value;
+    for (size_t i = 0; i < start; i++) part = strchr(part, '\x01') + 1u;
+    const char* page = part;
+    while (start + emitted < elements && emitted < cap) {
+        const char* end = strchr(part, '\x01');
+        size_t length = end ? (size_t)(end - part) : strlen(part);
+        if (length + 32u > 64u * 1024u - used) break;
+        used += length + 32u;
+        emitted++;
+        part = end ? end + 1u : NULL;
+    }
+    bool more = start + emitted < elements;
+    uint64_t next = 0u;
+    if (more) {
+        const char* error = NULL;
+        if (session->fd < 0) error = "ERR LSCAN continuation requires a persistent session";
+        uint64_t token = 0u;
+        if (!error && RAND_bytes((unsigned char*)&token, sizeof token) != 1)
+            error = "ERR LSCAN cursor unavailable";
+        token &= INT64_MAX;
+        if (!error && (!token || token == session->scan_token))
+            error = "ERR LSCAN cursor unavailable";
+        if (!error && !cursor) {
+            session->scan_pattern = strdup(lk);
+            if (!session->scan_pattern) error = "ERR out of memory";
+            session->scan_owner = session->user;
+            session->scan_owner_id = qihse_user_get_id(session->user);
+            session->scan_tenant = qihse_user_get_tenant_id(session->user);
+            session->scan_classification = qihse_user_get_classification(session->user);
+            session->scan_sci = qihse_user_get_sci(session->user);
+            session->scan_role = qihse_user_get_role(session->user);
+            session->scan_auth_kind = session->auth_kind;
+            session->scan_cap = cap;
+            session->scan_instance = instance;
+            session->scan_seq = seq;
+            session->scan_epoch = epoch;
+            session->scan_kind = 4u;
+        }
+        char after[32];
+        snprintf(after, sizeof after, "%zu", start + emitted);
+        char* saved = !error ? strdup(after) : NULL;
+        if (!error && !saved) error = "ERR out of memory";
+        if (error) {
+            free(lk); free(value); qihse_resp_scan_clear(session);
+            return qihse_resp_error(session, error);
+        }
+        free(session->scan_after);
+        session->scan_after = saved;
+        session->scan_token = next = token;
+        session->scan_deadline = (uint64_t)now.tv_sec + 60u;
+        session->scan_expiry_ms = 0u;
+    }
+    free(lk);
+    char cursor_text[32];
+    snprintf(cursor_text, sizeof cursor_text, "%" PRIu64, next);
+    bool built = qihse_resp_array(session, 2u) &&
+        qihse_resp_bulk_text(session, cursor_text) && qihse_resp_array(session, emitted);
+    part = page;
+    for (size_t i = 0; built && i < emitted; i++) {
+        const char* end = strchr(part, '\x01');
+        built = qihse_resp_bulk(session, part, end ? (size_t)(end - part) : strlen(part));
+        if (end) part = end + 1u;
+    }
+    free(value);
+    if (!more || !built) qihse_resp_scan_clear(session);
     return built;
 }
 
@@ -16832,6 +17489,10 @@ static const qihse_resp_dispatch_ent_t g_dispatch_table[] = {
     {"owner.snapshot.begin", qihse_resp_handle_owner_snapshot_begin, 0},
     {"owner.snapshot.read", qihse_resp_handle_owner_snapshot_read, 0},
     {"owner.snapshot.end", qihse_resp_handle_owner_snapshot_end, 0},
+    {"hscan", qihse_resp_handle_hscan, DSP_KEY_1KV},
+    {"sscan", qihse_resp_handle_sscan, DSP_KEY_1KV},
+    {"zscan", qihse_resp_handle_zscan, DSP_KEY_1KV},
+    {"lscan", qihse_resp_handle_lscan, DSP_KEY_1KV},
 };
 
 #define RESP_DISPATCH_MAP_CAP 256u
@@ -17718,6 +18379,162 @@ static bool qihse_fed_ns_list_cb(const qihse_federation_namespace_t* ns, void* u
     return true;
 }
 
+/* NS.PAGE is separate from the legacy NS.LIST path: authorized metadata first,
+ * then at most 64 bounded point reads, all validated before framing a reply. */
+#define QIHSE_FED_NS_PAGE_MAX 64u
+#define QIHSE_FED_NS_PAGE_KIND 5u
+static bool qihse_directeye_json_utf8_valid(const uint8_t* data, size_t length);
+
+static bool qihse_resp_fed_ns_page_decode(const char* key, const char* value,
+                                          qihse_federation_namespace_t* ns) {
+    size_t prefix_len = strlen(QIHSE_FEDERATION_NS_PREFIX);
+    const char* name = key + prefix_len;
+    size_t name_len = strlen(name), value_len = strlen(value);
+    if (!name_len || name_len > QIHSE_FEDERATION_NS_NAME_MAX ||
+        !qihse_directeye_json_utf8_valid((const uint8_t*)name, name_len)) return false;
+    for (size_t i = 0; i < name_len; i++) {
+        unsigned char c = (unsigned char)name[i];
+        if (c < 0x20u || c == 0x7fu ||
+            (c == 0xc2u && i + 1u < name_len && (unsigned char)name[i + 1u] <= 0x9fu))
+            return false;
+    }
+    /* Canonical registry encoding: one decimal enum, UUID36, one Boolean. */
+    if (value_len != 1u + 1u + QIHSE_UUID_STR_LEN + 1u + 1u ||
+        value[0] < '0' || value[0] > '0' + (int)QIHSE_CONSISTENCY_LINEARIZABLE ||
+        value[1] != '\t' || value[2u + QIHSE_UUID_STR_LEN] != '\t' ||
+        (value[value_len - 1u] != '0' && value[value_len - 1u] != '1')) return false;
+    char uuid[QIHSE_UUID_STR_LEN + 1u], canonical[QIHSE_UUID_STR_LEN + 1u];
+    memcpy(uuid, value + 2u, QIHSE_UUID_STR_LEN);
+    uuid[QIHSE_UUID_STR_LEN] = '\0';
+    if (!qihse_uuid_parse(uuid, &ns->authority_node)) return false;
+    qihse_uuid_format(&ns->authority_node, canonical);
+    if (strcmp(uuid, canonical) != 0) return false;
+    memcpy(ns->name, name, name_len + 1u);
+    ns->consistency = (qihse_consistency_class_t)(value[0] - '0');
+    ns->local_authority = value[value_len - 1u] == '1';
+    return qihse_consistency_class_name(ns->consistency) != NULL;
+}
+
+static bool qihse_resp_fed_ns_page(qihse_resp_session_t* session,
+                                   const qihse_resp_request_t* request) {
+    if (request->argc != 3u && request->argc != 5u)
+        return qihse_resp_error(session, "ERR usage: FEDERATION NS.PAGE cursor [COUNT n]");
+    if (!session->server->store || !session->user)
+        return qihse_resp_error(session, "ERR no store or principal");
+    uint64_t cursor, count = QIHSE_FED_NS_PAGE_MAX;
+    if (!qihse_resp_parse_u64_arg(&request->argv[2], &cursor))
+        return qihse_resp_error(session, "ERR invalid NS.PAGE cursor");
+    if (request->argc == 5u &&
+        (!qihse_resp_arg_equal(&request->argv[3], "COUNT") ||
+         !qihse_resp_parse_u64_arg(&request->argv[4], &count) ||
+         count == 0u || count > QIHSE_FED_NS_PAGE_MAX))
+        return qihse_resp_error(session, "ERR NS.PAGE COUNT must be 1..64");
+    if (cursor && session->fd < 0)
+        return qihse_resp_error(session, "ERR NS.PAGE requires a persistent session");
+    if (cursor && request->argc == 3u) count = session->scan_cap;
+    struct timespec now;
+    if (clock_gettime(CLOCK_MONOTONIC, &now) != 0)
+        return qihse_resp_error(session, "ERR clock unavailable");
+    uint64_t instance = qihse_kv_instance_id(session->server->store);
+    if (cursor) {
+        if (session->scan_kind != QIHSE_FED_NS_PAGE_KIND ||
+            !qihse_resp_scan_owner_valid(session, cursor, instance, &now) ||
+            session->scan_cap != (size_t)count) {
+            qihse_resp_scan_clear(session);
+            return qihse_resp_error(session, "ERR NS.PAGE cursor invalid or expired");
+        }
+        session->scan_token = 0u; /* Consume before any read: no replay, even on error. */
+    } else {
+        qihse_resp_scan_clear(session);
+    }
+    /* shortcut: 1M authorized metadata keys per page, upgrade trigger: indexed seek. */
+    key_list_t list = {.prefix = QIHSE_FEDERATION_NS_PREFIX,
+        .after = cursor ? session->scan_after : NULL,
+        .cap = (size_t)count + 1u, .max_key_bytes = QIHSE_FEDERATION_NS_NAME_MAX,
+        .paged = true, .tenant = QIHSE_TENANT_SYSTEM, .allow_aimem_internal = true};
+    list.keys = calloc(list.cap, sizeof(*list.keys));
+    qihse_federation_namespace_t* entries = calloc((size_t)count, sizeof(*entries));
+    if (!list.keys || !entries) {
+        key_list_free(&list); free(entries); qihse_resp_scan_clear(session);
+        return qihse_resp_error(session, "ERR out of memory");
+    }
+    uint64_t seq = 0u, epoch = 0u, last_seq = 0u, last_epoch = 0u;
+    uint64_t earliest_expiry_ms = 0u;
+    bool ok;
+    pthread_rwlock_rdlock(&session->server->kv_lock);
+    ok = qihse_kv_projection_marker(session->server->store, &seq, &epoch) &&
+        (!cursor || (session->scan_seq == seq && session->scan_epoch == epoch)) &&
+        qihse_kv_foreach_key_expiry_user(session->server->store, session->user,
+            qihse_resp_keys_collect_key_cb, &list, &earliest_expiry_ms) &&
+        !list.oom && !list.too_large;
+    if (ok) {
+        qsort(list.keys, list.count, sizeof(*list.keys), qihse_resp_key_compare);
+        for (size_t i = 0; i < list.count && i < (size_t)count; i++) {
+            char* value = NULL;
+            qihse_kv_bounded_result_t result = qihse_kv_get_bounded_user(
+                session->server->store, list.keys[i], session->user, 128u, &value);
+            ok = result == QIHSE_KV_BOUNDED_OK && value &&
+                qihse_resp_fed_ns_page_decode(list.keys[i], value, &entries[i]);
+            free(value);
+            if (!ok) break;
+        }
+    }
+    ok = ok && qihse_kv_projection_marker(session->server->store, &last_seq, &last_epoch) &&
+        seq == last_seq && epoch == last_epoch &&
+        (!earliest_expiry_ms || qihse_resp_now_ms() < earliest_expiry_ms);
+    pthread_rwlock_unlock(&session->server->kv_lock);
+    if (!ok) {
+        key_list_free(&list); free(entries); qihse_resp_scan_clear(session);
+        return qihse_resp_error(session, "ERR NS.PAGE invalidated, malformed, oversized or work limit exceeded; restart at 0");
+    }
+    size_t emit = list.count < (size_t)count ? list.count : (size_t)count;
+    bool more = list.count > emit;
+    uint64_t next = 0u;
+    if (more) {
+        if (session->fd < 0 || RAND_bytes((unsigned char*)&next, sizeof(next)) != 1) ok = false;
+        next &= INT64_MAX;
+        if (!next || next == cursor) ok = false;
+        char* after = ok ? strdup(list.keys[emit - 1u]) : NULL;
+        if (!after) ok = false;
+        if (ok) {
+            free(session->scan_after);
+            session->scan_after = after;
+            session->scan_token = next;
+            session->scan_owner = session->user;
+            session->scan_owner_id = qihse_user_get_id(session->user);
+            session->scan_tenant = qihse_user_get_tenant_id(session->user);
+            session->scan_classification = qihse_user_get_classification(session->user);
+            session->scan_sci = qihse_user_get_sci(session->user);
+            session->scan_role = qihse_user_get_role(session->user);
+            session->scan_auth_kind = session->auth_kind;
+            session->scan_cap = (size_t)count;
+            session->scan_instance = instance;
+            session->scan_seq = seq;
+            session->scan_epoch = epoch;
+            session->scan_expiry_ms = earliest_expiry_ms;
+            session->scan_deadline = (uint64_t)now.tv_sec + 60u;
+            session->scan_kind = QIHSE_FED_NS_PAGE_KIND;
+        }
+    }
+    key_list_free(&list);
+    if (!ok) {
+        free(entries); qihse_resp_scan_clear(session);
+        return qihse_resp_error(session, "ERR NS.PAGE cursor unavailable");
+    }
+    /* 64 * (63 name + 16 class + 36 UUID + 10 flag + 4 * 32 RESP
+     * framing reserve) + 64 headers < 17 KiB, well below the 64 KiB cap. */
+    char next_text[32];
+    snprintf(next_text, sizeof(next_text), "%" PRIu64, next);
+    bool built = qihse_resp_array(session, 2u) &&
+        qihse_resp_bulk_text(session, next_text) &&
+        qihse_resp_array(session, emit * 4u);
+    for (size_t i = 0; built && i < emit; i++)
+        built = qihse_fed_ns_list_cb(&entries[i], session);
+    free(entries);
+    if (!more || !built) qihse_resp_scan_clear(session);
+    return built;
+}
+
 /* F3: callback for FEDERATION.CONFLICT.LIST — collects unresolved conflict IDs. */
 struct qihse_resp_conflict_list_ctx {
     char ids[32][QIHSE_UUID_STR_LEN + 1u];
@@ -17985,7 +18802,7 @@ static bool qihse_directeye_json_utf8_valid(const uint8_t* data, size_t length);
 
 static bool qihse_resp_handle_federation(qihse_resp_session_t* session,
                                         const qihse_resp_request_t* request) {
-    if (request->argc < 2) return qihse_resp_error(session, "ERR usage: FEDERATION.STATUS|STATE|NS.REGISTER|NS.UNREGISTER|NS.LIST|NS.WRITABLE ...");
+    if (request->argc < 2) return qihse_resp_error(session, "ERR usage: FEDERATION.STATUS|STATE|NS.REGISTER|NS.UNREGISTER|NS.LIST|NS.PAGE|NS.WRITABLE ...");
     if (!session->user || qihse_user_get_tenant_id(session->user) != QIHSE_TENANT_SYSTEM) {
         return qihse_resp_error(session, "NOPERM FEDERATION.* is restricted to the system domain");
     }
@@ -18124,6 +18941,9 @@ static bool qihse_resp_handle_federation(qihse_resp_session_t* session,
         return true;
     }
 
+    if (qihse_resp_arg_equal(sub, "NS.PAGE"))
+        return qihse_resp_fed_ns_page(session, request);
+
     if (qihse_resp_arg_equal(sub, "NS.WRITABLE")) {
         if (request->argc != 3) return qihse_resp_wrong_arity(session, "federation.ns.writable");
         char name[QIHSE_FEDERATION_NS_NAME_MAX + 1u];
@@ -18168,6 +18988,112 @@ static bool qihse_resp_handle_federation(qihse_resp_session_t* session,
                                                       payload, payload_len, &ev);
         if (off == 0) return qihse_resp_error(session, "ERR journal append failed");
         return qihse_resp_integer(session, (int64_t)off);
+    }
+
+    if (qihse_resp_arg_equal(sub, "EVENT.APPEND.DURABLE") ||
+        qihse_resp_arg_equal(sub, "EVENT.APPEND.HAX")) {
+        bool hax_only = qihse_resp_arg_equal(sub, "EVENT.APPEND.HAX");
+        if (request->argc != 9) return qihse_resp_error(session,
+            "ERR usage: FEDERATION.EVENT.APPEND.DURABLE|EVENT.APPEND.HAX <request_uuid> <payload_sha384> <classification> <sci> <type> <resource> <payload>");
+        if (!session->server->federation_journal) return qihse_resp_error(session, "ERR federation journal not configured");
+        if (!qihse_infra_scope_check(session->user, hax_only ? QIHSE_SCOPE_TELEMETRY_WRITE : QIHSE_SCOPE_FEDERATION_WRITE) ||
+            (hax_only && (qihse_user_get_tenant_id(session->user) != QIHSE_TENANT_SYSTEM ||
+             !qihse_auth_can_access_object(session->user, QIHSE_HAX_APPEND_ACL_NAMESPACE,
+                                           QIHSE_HAX_APPEND_ACL_RESOURCE, QIHSE_ACL_WRITE))))
+            return qihse_resp_error(session, "NOPERM action scope required");
+        const qihse_resp_arg_t* id = &request->argv[2];
+        char id_text[QIHSE_UUID_STR_LEN + 1u];
+        if (id->len != QIHSE_UUID_STR_LEN) return qihse_resp_error(session, "ERR invalid request UUID");
+        for (size_t i = 0; i < id->len; i++) {
+            uint8_t c = id->data[i];
+            bool dash = i == 8u || i == 13u || i == 18u || i == 23u;
+            if (dash ? c != '-' : !((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f')))
+                return qihse_resp_error(session, "ERR invalid request UUID");
+        }
+        memcpy(id_text, id->data, id->len); id_text[id->len] = '\0';
+        qihse_federation_mutation_t m = {0};
+        if (!qihse_uuid_parse(id_text, &m.request_id) || qihse_uuid_is_nil(&m.request_id))
+            return qihse_resp_error(session, "ERR invalid request UUID");
+        uint64_t classification, sci;
+        if (!qihse_resp_federation_u64(&request->argv[4], &classification) ||
+            !qihse_resp_federation_u64(&request->argv[5], &sci) ||
+            classification > UINT16_MAX || sci > UINT16_MAX)
+            return qihse_resp_error(session, "ERR invalid security label");
+        if (!qihse_auth_can_access(session->user, (uint16_t)classification, (uint16_t)sci))
+            return qihse_resp_error(session, "NOPERM security label denied");
+        char event_type[QIHSE_FEDERATION_EVENT_TYPE_MAX + 1u];
+        char resource_id[64];
+        size_t etl = request->argv[6].len, rl = request->argv[7].len;
+        if (!etl || etl > QIHSE_FEDERATION_EVENT_TYPE_MAX ||
+            memchr(request->argv[6].data, 0, etl))
+            return qihse_resp_error(session, "ERR invalid event type");
+        if (!rl || rl >= sizeof(resource_id) || memchr(request->argv[7].data, 0, rl))
+            return qihse_resp_error(session, "ERR invalid resource id");
+        memcpy(event_type, request->argv[6].data, etl); event_type[etl] = '\0';
+        memcpy(resource_id, request->argv[7].data, rl); resource_id[rl] = '\0';
+        const qihse_resp_arg_t* digest = &request->argv[3];
+        const qihse_resp_arg_t* payload = &request->argv[8];
+        unsigned char hash[SHA384_DIGEST_LENGTH];
+        char hex[SHA384_DIGEST_LENGTH * 2u];
+        static const char digits[] = "0123456789abcdef";
+        if (digest->len != sizeof(hex) ||
+            !SHA384(payload->len ? payload->data : (const uint8_t*)"", payload->len, hash))
+            return qihse_resp_error(session, "ERR invalid payload binding");
+        for (size_t i = 0; i < sizeof(hash); i++) {
+            hex[i * 2u] = digits[hash[i] >> 4u];
+            hex[i * 2u + 1u] = digits[hash[i] & 15u];
+        }
+        if (CRYPTO_memcmp(digest->data, hex, sizeof(hex)) != 0)
+            return qihse_resp_error(session, "ERR payload binding mismatch");
+        m.origin_node = session->server->federation_node_id;
+        uint32_t uid = qihse_user_get_id(session->user);
+        for (size_t i = 0; i < 4u; i++) m.principal_id.bytes[i] = (uint8_t)(uid >> (8u * i));
+        m.consistency = QIHSE_CONSISTENCY_LOCAL;
+        qihse_es_batch_result_t receipt;
+        bool appended = hax_only ?
+            qihse_federation_journal_append_hax_idempotent(session->server->federation_journal,
+                session->user, (uint16_t)classification, (uint16_t)sci, &m,
+                event_type, resource_id, payload->data, payload->len, &receipt) :
+            qihse_federation_journal_append_idempotent(session->server->federation_journal,
+                session->user, (uint16_t)classification, (uint16_t)sci, &m,
+                event_type, resource_id, payload->data, payload->len, &receipt);
+        if (!appended)
+            return qihse_resp_error(session, "ERR durable journal append failed or request ID conflicts");
+        if (receipt.stream_offset > INT64_MAX)
+            return qihse_resp_error(session, "ERR durable stream offset exceeds RESP integer range");
+        return qihse_resp_integer(session, (int64_t)receipt.stream_offset);
+    }
+
+    if (qihse_resp_arg_equal(sub, "EVENT.REPLAY.DURABLE")) {
+        if (request->argc != 6) return qihse_resp_error(session,
+            "ERR usage: FEDERATION.EVENT.REPLAY.DURABLE <classification> <sci> <cursor> <max_records>");
+        if (!session->server->federation_journal) return qihse_resp_error(session, "ERR federation journal not configured");
+        if (!qihse_infra_scope_check(session->user, QIHSE_SCOPE_FEDERATION_READ))
+            return qihse_resp_error(session, "NOPERM action scope required");
+        uint64_t classification, sci, cursor, limit;
+        if (!qihse_resp_federation_u64(&request->argv[2], &classification) ||
+            !qihse_resp_federation_u64(&request->argv[3], &sci) ||
+            !qihse_resp_federation_u64(&request->argv[4], &cursor) ||
+            !qihse_resp_federation_u64(&request->argv[5], &limit) ||
+            classification > UINT16_MAX || sci > UINT16_MAX || !limit || limit > 16u)
+            return qihse_resp_error(session, "ERR invalid scoped cursor or limit");
+        if (!qihse_auth_can_access(session->user, (uint16_t)classification, (uint16_t)sci))
+            return qihse_resp_error(session, "NOPERM security label denied");
+        qihse_es_read_record_t records[16] = {0};
+        size_t count = 0;
+        /* shortcut: 64 KiB per page; raise only if valid telemetry exceeds it. */
+        if (!qihse_federation_journal_read_idempotent(session->server->federation_journal,
+                session->user, (uint16_t)classification, (uint16_t)sci, &cursor,
+                records, (size_t)limit, 65536u, &count))
+            return qihse_resp_error(session, "ERR scoped durable replay unavailable or invalid cursor");
+        char next[32];
+        int n = snprintf(next, sizeof(next), "%llu", (unsigned long long)cursor);
+        bool ok = n > 0 && (size_t)n < sizeof(next) && qihse_resp_array(session, 2u) &&
+                  qihse_resp_bulk(session, next, (size_t)n) && qihse_resp_array(session, count);
+        for (size_t i = 0; ok && i < count; ++i)
+            ok = qihse_resp_bulk(session, records[i].payload, records[i].payload_size);
+        qihse_event_stream_batch_free(records, count);
+        return ok;
     }
 
     if (qihse_resp_arg_equal(sub, "EVENT.REPLAY")) {
@@ -20651,7 +21577,7 @@ static const qihse_resp_qtype_ent_t g_qtype_table[] = {
     {"get", QIHSE_QUERY_TYPE_GET}, {"getrange", QIHSE_QUERY_TYPE_GET},
     {"getbit", QIHSE_QUERY_TYPE_GET}, {"strlen", QIHSE_QUERY_TYPE_GET},
     {"hget", QIHSE_QUERY_TYPE_GET}, {"hmget", QIHSE_QUERY_TYPE_GET},
-    {"hgetall", QIHSE_QUERY_TYPE_GET}, {"hkeys", QIHSE_QUERY_TYPE_GET},
+    {"hgetall", QIHSE_QUERY_TYPE_GET}, {"hscan", QIHSE_QUERY_TYPE_GET}, {"hkeys", QIHSE_QUERY_TYPE_GET},
     {"hvals", QIHSE_QUERY_TYPE_GET}, {"hlen", QIHSE_QUERY_TYPE_GET},
     {"hexists", QIHSE_QUERY_TYPE_GET}, {"hstrlen", QIHSE_QUERY_TYPE_GET},
     {"lindex", QIHSE_QUERY_TYPE_GET}, {"llen", QIHSE_QUERY_TYPE_GET},
@@ -22688,6 +23614,7 @@ static bool qihse_resp_session_loop(qihse_resp_server_t* server, int fd) {
     }
     qihse_resp_artifact_abort(&session);
     qihse_resp_aimem_query_cursors_clear_session(server, session.id);
+    qihse_resp_scan_clear(&session);
     qihse_resp_session_pubsub_cleanup(&session);
     qihse_kv_replica_snapshot_destroy(session.repl_snapshot);
     session.repl_snapshot = NULL;

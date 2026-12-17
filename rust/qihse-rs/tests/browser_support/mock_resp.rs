@@ -20,13 +20,16 @@ pub struct MockNode {
     pub seen: Arc<Mutex<Vec<Command>>>,
 }
 
-pub type Handler = dyn Fn(&[Vec<u8>], &mut Option<String>) -> Option<String> + Send + Sync + 'static;
+pub type Handler =
+    dyn Fn(&[Vec<u8>], &mut Option<String>) -> Option<String> + Send + Sync + 'static;
 
 impl MockNode {
     /// `None` from the handler closes the connection (peer-closed semantics).
     /// The `&mut Option<String>` slot is per-connection scratch (the handler
     /// stores the authenticated user there, like a real session).
-    pub fn start(handler: impl Fn(&[Vec<u8>], &mut Option<String>) -> Option<String> + Send + Sync + 'static) -> Self {
+    pub fn start(
+        handler: impl Fn(&[Vec<u8>], &mut Option<String>) -> Option<String> + Send + Sync + 'static,
+    ) -> Self {
         Self::start_with(move |_| Box::new(handler) as Box<Handler>)
     }
 
@@ -55,7 +58,11 @@ impl MockNode {
             .lock()
             .unwrap_or_else(|p| p.into_inner())
             .iter()
-            .map(|args| args.iter().map(|a| String::from_utf8_lossy(a).into_owned()).collect())
+            .map(|args| {
+                args.iter()
+                    .map(|a| String::from_utf8_lossy(a).into_owned())
+                    .collect()
+            })
             .collect()
     }
 
@@ -64,12 +71,10 @@ impl MockNode {
     }
 }
 
-fn serve(
-    mut stream: TcpStream,
-    handler: Arc<Handler>,
-    log: Arc<Mutex<Vec<Command>>>,
-) {
-    let Ok(reader_stream) = stream.try_clone() else { return };
+fn serve(mut stream: TcpStream, handler: Arc<Handler>, log: Arc<Mutex<Vec<Command>>>) {
+    let Ok(reader_stream) = stream.try_clone() else {
+        return;
+    };
     let mut reader = BufReader::new(reader_stream);
     let mut session: Option<String> = None;
     loop {
@@ -77,7 +82,11 @@ fn serve(
         if reader.read_line(&mut line).unwrap_or(0) == 0 {
             return;
         }
-        let Some(count) = line.trim().strip_prefix('*').and_then(|n| n.parse::<usize>().ok()) else {
+        let Some(count) = line
+            .trim()
+            .strip_prefix('*')
+            .and_then(|n| n.parse::<usize>().ok())
+        else {
             return;
         };
         let mut args: Vec<Vec<u8>> = Vec::with_capacity(count);
@@ -86,7 +95,11 @@ fn serve(
             if reader.read_line(&mut header).unwrap_or(0) == 0 {
                 return;
             }
-            let Some(len) = header.trim().strip_prefix('$').and_then(|n| n.parse::<usize>().ok()) else {
+            let Some(len) = header
+                .trim()
+                .strip_prefix('$')
+                .and_then(|n| n.parse::<usize>().ok())
+            else {
                 return;
             };
             let mut buffer = vec![0u8; len + 2];
@@ -96,7 +109,9 @@ fn serve(
             buffer.truncate(len);
             args.push(buffer);
         }
-        log.lock().unwrap_or_else(|p| p.into_inner()).push(args.clone());
+        log.lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .push(args.clone());
         let reply = handler(&args, &mut session);
         let Some(reply) = reply else { return };
         if stream.write_all(reply.as_bytes()).is_err() {
@@ -106,7 +121,9 @@ fn serve(
 }
 
 pub fn text(args: &[Vec<u8>], index: usize) -> String {
-    args.get(index).map(|a| String::from_utf8_lossy(a).into_owned()).unwrap_or_default()
+    args.get(index)
+        .map(|a| String::from_utf8_lossy(a).into_owned())
+        .unwrap_or_default()
 }
 
 pub fn simple(value: &str) -> String {
@@ -115,7 +132,11 @@ pub fn simple(value: &str) -> String {
 
 pub fn error(class: &str, message: impl AsRef<str>) -> String {
     let message = message.as_ref();
-    if message.is_empty() { format!("-{class}\r\n") } else { format!("-{class} {message}\r\n") }
+    if message.is_empty() {
+        format!("-{class}\r\n")
+    } else {
+        format!("-{class} {message}\r\n")
+    }
 }
 
 pub fn int(value: i64) -> String {
@@ -148,10 +169,14 @@ pub struct Replies {
 
 impl Replies {
     pub fn new(replies: Vec<String>) -> Self {
-        Self { queue: Arc::new(Mutex::new(replies.into())) }
+        Self {
+            queue: Arc::new(Mutex::new(replies.into())),
+        }
     }
 
-    pub fn handler(&self) -> impl Fn(&[Vec<u8>], &mut Option<String>) -> Option<String> + Send + Sync + 'static {
+    pub fn handler(
+        &self,
+    ) -> impl Fn(&[Vec<u8>], &mut Option<String>) -> Option<String> + Send + Sync + 'static {
         let queue = self.queue.clone();
         move |_, _| queue.lock().unwrap_or_else(|p| p.into_inner()).pop_front()
     }

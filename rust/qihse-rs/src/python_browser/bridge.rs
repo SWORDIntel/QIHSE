@@ -23,19 +23,23 @@
 //!   single-use WebAuthn UV assertion.
 
 use std::collections::{HashMap, VecDeque};
+use std::ffi::CString;
 use std::io::{BufReader, Read, Write};
 use std::net::{IpAddr, SocketAddr, TcpListener, TcpStream, ToSocketAddrs};
+use std::os::fd::{AsRawFd, FromRawFd};
+use std::os::unix::ffi::OsStrExt;
 use std::path::{Component, Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 use std::thread;
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use serde_json::{json, Value};
 
 use super::actions::{ActionArgs, ActionError, ActionRegistry, Arg};
 use super::contract::{v1_failure, V1Failure};
 use super::fleet::{
-    api_error, call_any, call_any_unchecked, federation, reply_to_json, slot_owners, snapshot,
+    api_error, call_any, call_any_unchecked, federation, reply_to_json, slot_owners_from, snapshot,
     topology, NodeSpec, SessionFleet, IDLE_TIMEOUT_S,
 };
 use super::http::{
@@ -43,9 +47,15 @@ use super::http::{
     MAX_REQUESTS_PER_CONNECTION,
 };
 use super::keyspace::{browse, census, fetch, key_meta};
+use super::thermal;
 use super::webauthn::{token_urlsafe, CredentialStore, RelyingParty, WebAuthnError};
 use super::{unix_now, BrowserError, MAX_KEYS_PER_NODE};
 use crate::controller::Reply;
+use crate::qkp::QkpClientConfig;
+
+#[cfg(test)]
+#[path = "bridge_proof_test.rs"]
+mod proof_test;
 
 pub const MAX_THREADS: usize = 16;
 pub const LOGIN_FAILURES_PER_WINDOW: usize = 5;
@@ -76,6 +86,8 @@ pub enum BridgeMode {
 #[derive(Clone, Debug)]
 pub struct BridgeConfig {
     pub seeds: Vec<NodeSpec>,
+    /// Explicit publisher label to seeded controller index; never inferred from topology.
+    pub thermal_nodes: Vec<(String, usize)>,
     pub port: u16,
     pub bind: String,
     pub require_webauthn: bool,
@@ -90,6 +102,7 @@ pub struct BridgeConfig {
     pub dashboard_dist: PathBuf,
     pub rp_id: String,
     pub timeout_ms: u64,
+    pub qkp: Option<QkpClientConfig>,
 }
 
 #[derive(Debug)]
@@ -213,6 +226,9 @@ struct Session {
     fleet: Arc<Mutex<SessionFleet>>,
     factor: u8,
     awaiting_2fa: bool,
+    factor_completed_ms: Option<u64>,
+    #[cfg(test)]
+    proof_login: Option<(usize, super::fleet::NativeAuthContext)>,
     last_seen: f64,
     /// dispatch token → (principal, canonical command, expiry).
     action_tokens: HashMap<String, (String, String, f64)>,
@@ -235,13 +251,21 @@ impl SessionHandle {
     }
 }
 
+fn same_live_session(live: &Session, handle: &SessionHandle) -> bool {
+    live.username == handle.username
+        && Arc::ptr_eq(&live.fleet, &handle.fleet)
+        && unix_now() - live.last_seen <= IDLE_TIMEOUT_S as f64
+}
+
 pub struct State {
     mode: BridgeMode,
     api_v1_only: bool,
     port: u16,
     require_webauthn: bool,
     seeds: Vec<NodeSpec>,
+    thermal_nodes: Vec<(String, usize)>,
     timeout_ms: u64,
+    qkp: Option<QkpClientConfig>,
     dashboard_dist: PathBuf,
     operator_fleet: Option<Arc<Mutex<SessionFleet>>>,
     cred_store: Mutex<CredentialStore>,
@@ -306,6 +330,8 @@ impl Bridge {
     }
 
     fn bind_with_mode(config: BridgeConfig, api_v1_only: bool) -> Result<Self, BridgeError> {
+        thermal::validate_sources(&config.thermal_nodes, config.seeds.len())
+            .map_err(BridgeError::Config)?;
         if !LOOPBACK_BINDS.contains(&config.bind.as_str()) {
             return Err(BridgeError::Config(format!(
                 "refusing non-loopback bind {:?}: the bridge serves plaintext HTTP and non-Secure cookies; use SSH port forwarding instead (ssh -L {}:127.0.0.1:{})",
@@ -320,7 +346,11 @@ impl Bridge {
             };
             let fleet =
                 SessionFleet::new(config.seeds.clone(), OPERATOR_PRINCIPAL.into(), password)
-                    .map(|fleet| fleet.with_timeout(config.timeout_ms))
+                    .map(|fleet| {
+                        fleet
+                            .with_timeout(config.timeout_ms)
+                            .with_qkp(config.qkp.clone())
+                    })
                     .map_err(|error| BridgeError::Config(error.to_string()))?;
             eprintln!(
                 "[browse] OPERATOR CONTEXT: reads run as {OPERATOR_PRINCIPAL} from the startup credential; loopback only; guarded actions still require a FIDO touch"
@@ -330,7 +360,11 @@ impl Bridge {
             None
         };
         let require_webauthn = config.require_webauthn && !config.allow_password_only;
-        let mut registry = ActionRegistry::builtins();
+        let mut registry = if api_v1_only {
+            ActionRegistry::builtins()
+        } else {
+            ActionRegistry::legacy()
+        };
         if let Some(path) = &config.extra_actions {
             let added = registry.load_extra(path, |line| eprintln!("[browse] {line}"))?;
             eprintln!(
@@ -355,7 +389,9 @@ impl Bridge {
             port,
             require_webauthn,
             seeds: config.seeds,
+            thermal_nodes: config.thermal_nodes,
             timeout_ms: config.timeout_ms,
+            qkp: config.qkp,
             dashboard_dist: config.dashboard_dist,
             operator_fleet,
             cred_store: Mutex::new(cred_store),
@@ -417,22 +453,42 @@ impl Bridge {
                 state.sweep_idle(IDLE_TIMEOUT_S as f64);
             });
         }
+        let waiting = Arc::new(AtomicBool::new(false));
         loop {
             match listener.accept() {
                 Ok((mut stream, peer)) => {
-                    // Queue briefly for a slot — idle keep-alive connections
-                    // hold theirs for at most KEEP_ALIVE_IDLE — instead of
-                    // refusing a burst of dashboard requests; shed only what
-                    // cannot be served in time.
-                    let Some(permit) = state.thread_slots.acquire_within(ACCEPT_WAIT) else {
-                        let body = br#"{"error_class":"BUSY","message":"bridge is at its connection limit"}"#;
-                        let _ = write!(
-                            stream,
-                            "HTTP/1.1 503 Service Unavailable\r\nContent-Type: application/json\r\nContent-Length: {}\r\nCache-Control: no-store\r\nConnection: close\r\n\r\n",
-                            body.len()
-                        );
-                        let _ = stream.write_all(body);
-                        state.log("error", "connection limit reached; request shed (503)");
+                    let Some(permit) = state.thread_slots.try_acquire() else {
+                        // Keep one bounded waiter for a normal dashboard burst,
+                        // but never stall the sole accept loop behind it.
+                        if waiting.swap(true, Ordering::AcqRel) {
+                            shed_connection(&mut stream);
+                            state.log("error", "connection limit reached; request shed (503)");
+                            continue;
+                        }
+                        let state = state.clone();
+                        let failed = state.clone();
+                        let waiting_worker = waiting.clone();
+                        let peer_ip = peer.ip();
+                        if thread::Builder::new()
+                            .name("qihse-browser-wait".into())
+                            .spawn(move || {
+                                let permit = state.thread_slots.acquire_within(ACCEPT_WAIT);
+                                waiting_worker.store(false, Ordering::Release);
+                                if let Some(permit) = permit {
+                                    handle_connection(&state, stream, peer_ip, permit);
+                                } else {
+                                    shed_connection(&mut stream);
+                                    state.log(
+                                        "error",
+                                        "connection wait expired; request shed (503)",
+                                    );
+                                }
+                            })
+                            .is_err()
+                        {
+                            waiting.store(false, Ordering::Release);
+                            failed.log("error", "could not spawn a connection waiter");
+                        }
                         continue;
                     };
                     let _ = stream.set_nodelay(true);
@@ -462,6 +518,17 @@ impl Bridge {
     }
 }
 
+fn shed_connection(stream: &mut TcpStream) {
+    let _ = stream.set_write_timeout(Some(IO_TIMEOUT));
+    let body = br#"{"error_class":"BUSY","message":"bridge is at its connection limit"}"#;
+    let _ = write!(
+        stream,
+        "HTTP/1.1 503 Service Unavailable\r\nContent-Type: application/json\r\nContent-Length: {}\r\nCache-Control: no-store\r\nConnection: close\r\n\r\n",
+        body.len()
+    );
+    let _ = stream.write_all(body);
+}
+
 fn handle_connection(state: &Arc<State>, mut stream: TcpStream, peer: IpAddr, permit: Permit) {
     let _permit = permit;
     let _ = stream.set_write_timeout(Some(IO_TIMEOUT));
@@ -487,9 +554,22 @@ fn handle_connection(state: &Arc<State>, mut stream: TcpStream, peer: IpAddr, pe
             }
         };
         let started = Instant::now();
-        let response = if !state.api_v1_only && request.path.starts_with("/api/v1/") {
-            V1Failure::new(404, "NOT_FOUND", "v1 requires a dedicated listener").response()
-        } else if state.api_v1_only && !request.path.starts_with("/api/v1/") {
+        let versioned =
+            request.path.starts_with("/api/v1/") || request.path.starts_with("/api/v2/");
+        let response = if !loopback_host(state, &request, !state.api_v1_only) {
+            if state.api_v1_only {
+                V1Failure::new(403, "ORIGIN", "loopback HTTP Host required").response()
+            } else {
+                err_json(403, "ORIGIN", "loopback HTTP Host required")
+            }
+        } else if !state.api_v1_only && versioned {
+            V1Failure::new(
+                404,
+                "NOT_FOUND",
+                "versioned routes require a dedicated listener",
+            )
+            .response()
+        } else if state.api_v1_only && !versioned {
             if request.method == "GET" && !request.path.starts_with("/api/") {
                 serve_v1_static(state, &request.path)
             } else {
@@ -500,6 +580,9 @@ fn handle_connection(state: &Arc<State>, mut stream: TcpStream, peer: IpAddr, pe
                 "GET" => route_get(state, peer, &request),
                 "POST" if request.path.starts_with("/api/v1/") => {
                     route_v1_post(state, peer, &request)
+                }
+                "POST" if request.path.starts_with("/api/v2/") => {
+                    V1Failure::new(501, "UNSUPPORTED", "v2 mutations are not authorized").response()
                 }
                 "POST" => route_post(state, peer, &request),
                 _ => Response::json(
@@ -555,17 +638,36 @@ impl State {
 
     fn cookie_sid(request: &Request) -> Option<String> {
         let raw = request.header("Cookie")?;
-        raw.split(';').find_map(|part| {
-            let (key, value) = part.trim().split_once('=')?;
-            (key == "qihse_browse").then(|| value.to_owned())
-        })
+        let mut sid = None;
+        for part in raw.split(';').map(str::trim) {
+            if part == "qihse_browse" {
+                return None;
+            }
+            let Some((key, value)) = part.split_once('=') else {
+                continue;
+            };
+            if key == "qihse_browse" {
+                if sid.is_some() || value.is_empty() {
+                    return None;
+                }
+                sid = Some(value.to_owned());
+            }
+        }
+        sid
     }
 
     fn get_session(&self, request: &Request) -> Option<SessionHandle> {
         let sid = Self::cookie_sid(request)?;
         let mut sessions = lock(&self.sessions);
         let session = sessions.get_mut(&sid)?;
-        session.last_seen = unix_now();
+        let now = unix_now();
+        if now - session.last_seen > IDLE_TIMEOUT_S as f64 {
+            let expired = sessions.remove(&sid)?;
+            drop(sessions);
+            lock(&expired.fleet).close();
+            return None;
+        }
+        session.last_seen = now;
         Some(SessionHandle {
             sid,
             username: session.username.clone(),
@@ -574,6 +676,34 @@ impl State {
             awaiting_2fa: session.awaiting_2fa,
             fleet: session.fleet.clone(),
         })
+    }
+
+    /// Internal prerequisite only: a factor-complete live SID and its original
+    /// authenticated RESP socket agree on the principal. This metadata is not
+    /// a KEYSTONE proof and cannot authorize a derived read.
+    #[allow(dead_code)] // No issuer call site until KEYSTONE challenge and signer contracts exist.
+    fn verified_auth_context(
+        &self,
+        sid: &str,
+        node: usize,
+    ) -> Result<super::fleet::NativeAuthContext, BrowserError> {
+        if self.mode != BridgeMode::Login || !self.require_webauthn {
+            return Err(BrowserError::BadArg(
+                "factor-complete login required".into(),
+            ));
+        }
+        let sessions = lock(&self.sessions);
+        let session = sessions
+            .get(sid)
+            .filter(|s| {
+                s.factor >= 2
+                    && !s.awaiting_2fa
+                    && s.factor_completed_ms.is_some_and(|ms| ms > 0)
+                    && unix_now() - s.last_seen <= IDLE_TIMEOUT_S as f64
+            })
+            .ok_or_else(|| BrowserError::BadArg("live factor-complete SID required".into()))?;
+        let context = lock(&session.fleet).auth_context(node, &session.username);
+        context
     }
 
     fn drop_session(&self, sid: &str) {
@@ -585,13 +715,21 @@ impl State {
 
     fn sweep_idle(&self, idle_s: f64) {
         let now = unix_now();
-        let stale: Vec<String> = lock(&self.sessions)
-            .iter()
-            .filter(|(_, session)| now - session.last_seen > idle_s)
-            .map(|(sid, _)| sid.clone())
-            .collect();
-        for sid in stale {
-            self.drop_session(&sid);
+        let stale: Vec<(String, Session)> = {
+            // Select and remove under one lock so a request cannot refresh a selected SID.
+            let mut sessions = lock(&self.sessions);
+            let expired: Vec<String> = sessions
+                .iter()
+                .filter(|(_, session)| now - session.last_seen > idle_s)
+                .map(|(sid, _)| sid.clone())
+                .collect();
+            expired
+                .into_iter()
+                .filter_map(|sid| sessions.remove(&sid).map(|session| (sid, session)))
+                .collect()
+        };
+        for (sid, session) in stale {
+            lock(&session.fleet).close();
             let head: String = sid.chars().take(8).collect();
             self.log(
                 "auth",
@@ -630,6 +768,9 @@ impl State {
                 fleet: Arc::new(Mutex::new(fleet)),
                 factor: 1,
                 awaiting_2fa: true,
+                factor_completed_ms: None,
+                #[cfg(test)]
+                proof_login: None,
                 last_seen: unix_now(),
                 action_tokens: HashMap::new(),
             },
@@ -682,6 +823,32 @@ impl State {
         }
     }
 
+    fn action_token_peek(&self, session: Option<&SessionHandle>, token: &str) -> Option<String> {
+        if token.is_empty() {
+            return None;
+        }
+        let (principal, entry) = match session {
+            None => (
+                OPERATOR_PRINCIPAL,
+                lock(&self.op_action_tokens).get(token).cloned(),
+            ),
+            Some(handle) => {
+                let sessions = lock(&self.sessions);
+                let current = sessions.get(&handle.sid)?;
+                if current.username != handle.username {
+                    return None;
+                }
+                (
+                    handle.username.as_str(),
+                    current.action_tokens.get(token).cloned(),
+                )
+            }
+        };
+        entry.and_then(|(owner, command, expires)| {
+            (owner == principal && unix_now() <= expires).then_some(command)
+        })
+    }
+
     fn action_token_take(&self, session: Option<&SessionHandle>, token: &str) -> Option<String> {
         if token.is_empty() {
             return None;
@@ -713,7 +880,7 @@ impl State {
         session: Option<&SessionHandle>,
         token: String,
         canonical: String,
-    ) {
+    ) -> bool {
         let expires = unix_now() + DISPATCH_TOKEN_TTL_S;
         match session {
             None => {
@@ -722,20 +889,21 @@ impl State {
                 tokens.insert(token, (OPERATOR_PRINCIPAL.into(), canonical, expires));
             }
             Some(handle) => {
-                if let Some(session) = lock(&self.sessions).get_mut(&handle.sid) {
-                    if session.username != handle.username {
-                        return;
-                    }
-                    let now = unix_now();
-                    session
-                        .action_tokens
-                        .retain(|_, (_, _, expiry)| *expiry >= now);
-                    session
-                        .action_tokens
-                        .insert(token, (handle.username.clone(), canonical, expires));
+                let mut sessions = lock(&self.sessions);
+                let Some(live) = sessions.get_mut(&handle.sid) else {
+                    return false;
+                };
+                if !same_live_session(live, handle) || live.factor < 2 || live.awaiting_2fa {
+                    return false;
                 }
+                let now = unix_now();
+                live.action_tokens
+                    .retain(|_, (_, _, expiry)| *expiry >= now);
+                live.action_tokens
+                    .insert(token, (handle.username.clone(), canonical, expires));
             }
         }
+        true
     }
 }
 
@@ -786,21 +954,36 @@ fn object_field<'a>(value: &'a Value, name: &str) -> Option<&'a Value> {
     value.get(name).filter(|field| field.is_object())
 }
 
-fn action_args(value: Option<&Value>) -> ActionArgs {
-    let Value::Object(map) = value.unwrap_or(&Value::Null) else {
-        return ActionArgs::new();
+fn action_args(value: Option<&Value>, legacy_state: bool) -> Result<ActionArgs, ActionError> {
+    let Some(value) = value else {
+        return Ok(ActionArgs::new());
     };
-    map.iter()
-        .filter_map(|(key, value)| {
-            let arg = match value {
-                Value::Number(number) => Arg::Int(number.as_i64()?),
-                Value::String(text) => Arg::Text(text.clone()),
-                Value::Bool(flag) => Arg::Bool(*flag),
-                _ => return None,
-            };
-            Some((key.clone(), arg))
-        })
-        .collect()
+    let Value::Object(map) = value else {
+        return Err(ActionError {
+            code: "BAD_ARG",
+            message: "args must be a JSON object".into(),
+        });
+    };
+    let mut args = ActionArgs::new();
+    for (key, value) in map {
+        let arg = match value {
+            Value::Number(number) => number.as_i64().map(Arg::Int),
+            Value::String(text) => Some(Arg::Text(text.clone())),
+            Value::Bool(flag) => Some(Arg::Bool(*flag)),
+            _ => None,
+        }
+        .ok_or_else(|| ActionError {
+            code: "BAD_ARG",
+            message: format!("invalid argument {key}"),
+        })?;
+        args.insert(key.clone(), arg);
+    }
+    if legacy_state {
+        if let Some(Arg::Text(state)) = args.get_mut("state") {
+            state.make_ascii_uppercase();
+        }
+    }
+    Ok(args)
 }
 
 fn csrf_ok(request: &Request, csrf: &str) -> bool {
@@ -856,6 +1039,9 @@ fn route_get(state: &Arc<State>, _peer: IpAddr, request: &Request) -> Response {
     if path.starts_with("/api/v1/") {
         return route_v1_get(state, request);
     }
+    if path.starts_with("/api/v2/") {
+        return route_v2_get(state, request);
+    }
     if path == "/" || !path.starts_with("/api/") {
         return serve_static(state, path);
     }
@@ -881,11 +1067,159 @@ fn route_get(state: &Arc<State>, _peer: IpAddr, request: &Request) -> Response {
     }
 }
 
+/// Additive opt-in typed reads on the dedicated, login-only listener. Other
+/// collection paths remain blocked until the server proves bounded cursors.
+fn route_v2_get(state: &Arc<State>, request: &Request) -> Response {
+    if !state.api_v1_only {
+        return V1Failure::new(404, "NOT_FOUND", "v2 requires a dedicated listener").response();
+    }
+    if state.mode != BridgeMode::Login {
+        return V1Failure::new(403, "NOPERM", "v2 requires per-principal login mode").response();
+    }
+    if !loopback_host(state, request, false) {
+        return V1Failure::new(403, "ORIGIN", "loopback HTTP Host required").response();
+    }
+    let Some(session) = state.get_session(request) else {
+        return V1Failure::new(401, "NOAUTH", "no session; log in first").response();
+    };
+    if session.awaiting_2fa && state.require_webauthn {
+        return V1Failure::new(401, "TWO_FACTOR_PENDING", "complete the WebAuthn ceremony")
+            .response();
+    }
+    if matches!(
+        request.path.as_str(),
+        "/api/v2/introspection/qkp" | "/api/v2/introspection/crl" | "/api/v2/introspection/bus"
+    ) {
+        let node = match super::v2::introspection_node(&request.raw_query, state.seeds.len()) {
+            Ok(node) => node,
+            Err(message) => return V1Failure::new(400, "BAD_ARG", message).response(),
+        };
+        let mut fleet = lock(&session.fleet);
+        return if request.path == "/api/v2/introspection/qkp" {
+            super::v2::qkp(&mut *fleet, node)
+        } else if request.path == "/api/v2/introspection/crl" {
+            super::v2::crl(&mut *fleet, node)
+        } else {
+            super::v2::bus(&mut *fleet, node)
+        };
+    }
+    if request.path == "/api/v2/key" {
+        let args = match super::v2::KeyQuery::parse(&request.raw_query, state.seeds.len()) {
+            Ok(args) => args,
+            Err(message) => return V1Failure::new(400, "BAD_ARG", message).response(),
+        };
+        let mut fleet = lock(&session.fleet);
+        return super::v2::key(&mut *fleet, args);
+    }
+    if request.path == "/api/v2/keys" {
+        let args = match super::v2::KeysQuery::parse(&request.raw_query, state.seeds.len()) {
+            Ok(args) => args,
+            Err(message) => return V1Failure::new(400, "BAD_ARG", message).response(),
+        };
+        let mut fleet = lock(&session.fleet);
+        return super::v2::keys(&mut fleet, &session.sid, &session.username, args);
+    }
+    if request.path == "/api/v2/hash/page" {
+        let args = match super::v2::HashPageQuery::parse(&request.raw_query, state.seeds.len()) {
+            Ok(args) => args,
+            Err(message) => return V1Failure::new(400, "BAD_ARG", message).response(),
+        };
+        let mut fleet = lock(&session.fleet);
+        return super::v2::hash_page(&mut fleet, &session.sid, &session.username, args);
+    }
+    if request.path == "/api/v2/set/page" {
+        let args = match super::v2::SetPageQuery::parse(&request.raw_query, state.seeds.len()) {
+            Ok(args) => args,
+            Err(message) => return V1Failure::new(400, "BAD_ARG", message).response(),
+        };
+        let mut fleet = lock(&session.fleet);
+        return super::v2::set_page(&mut fleet, &session.sid, &session.username, args);
+    }
+    if request.path == "/api/v2/zset/page" {
+        let args = match super::v2::ZsetPageQuery::parse(&request.raw_query, state.seeds.len()) {
+            Ok(args) => args,
+            Err(message) => return V1Failure::new(400, "BAD_ARG", message).response(),
+        };
+        let mut fleet = lock(&session.fleet);
+        return super::v2::zset_page(&mut fleet, &session.sid, &session.username, args);
+    }
+    if request.path == "/api/v2/federation/namespaces/page" {
+        let args = match super::v2::NamespacePageQuery::parse(&request.raw_query, state.seeds.len())
+        {
+            Ok(args) => args,
+            Err(message) => return V1Failure::new(400, "BAD_ARG", message).response(),
+        };
+        let mut fleet = lock(&session.fleet);
+        return super::v2::namespace_page(&mut fleet, &session.sid, &session.username, args);
+    }
+    if request.path == "/api/v2/list/page" {
+        let args = match super::v2::ListPageQuery::parse(&request.raw_query, state.seeds.len()) {
+            Ok(args) => args,
+            Err(message) => return V1Failure::new(400, "BAD_ARG", message).response(),
+        };
+        let mut fleet = lock(&session.fleet);
+        return super::v2::list_page(&mut fleet, &session.sid, &session.username, args);
+    }
+    if request.path == "/api/v2/federation/gossip" {
+        let (node, sender, boot) =
+            match super::v2::gossip_query(&request.raw_query, state.seeds.len()) {
+                Ok(args) => args,
+                Err(message) => return V1Failure::new(400, "BAD_ARG", message).response(),
+            };
+        let mut fleet = lock(&session.fleet);
+        return super::v2::gossip_status(&mut *fleet, node, &sender, &boot);
+    }
+    if !request.query.is_empty() || !request.raw_query.is_empty() {
+        return V1Failure::new(400, "BAD_ARG", "v2 read takes no query arguments").response();
+    }
+    match request.path.as_str() {
+        "/api/v2/whoami" => {
+            let fleet = lock(&session.fleet);
+            super::v2::whoami(&session.username, session.factor, fleet.nodes())
+        }
+        "/api/v2/federation/status" => {
+            let mut fleet = lock(&session.fleet);
+            super::v2::federation_status(&mut *fleet)
+        }
+        "/api/v2/records/census"
+        | "/api/v2/fabric"
+        | "/api/v2/pubsub"
+        | "/api/v2/overview"
+        | "/api/v2/cluster"
+        | "/api/v2/federation/trust"
+        | "/api/v2/federation/namespaces" => V1Failure::new(
+            501,
+            "UNSUPPORTED",
+            "no proven bounded principal-bound v2 read",
+        )
+        .response(),
+        _ => V1Failure::new(404, "NOT_FOUND", "unknown v2 route").response(),
+    }
+}
+
 /// Only the frozen v1 allowlist is routable; unproven retrievals are refused
 /// before touching a controller (including the legacy KEYS/census path).
+fn loopback_host(state: &State, request: &Request, legacy: bool) -> bool {
+    let allowed = [
+        format!("127.0.0.1:{}", state.port),
+        format!("localhost:{}", state.port),
+        format!("[::1]:{}", state.port),
+    ];
+    let mut hosts = request
+        .headers
+        .iter()
+        .filter(|(key, _)| key.eq_ignore_ascii_case("host"));
+    matches!(hosts.next(), Some((_, host)) if allowed.iter().any(|item| item == host)
+        || (legacy && matches!(host.as_str(), "localhost" | "127.0.0.1" | "[::1]")))
+        && hosts.next().is_none()
+}
+
 fn route_v1_get(state: &Arc<State>, request: &Request) -> Response {
     if state.mode != BridgeMode::Login {
         return V1Failure::new(403, "NOPERM", "v1 requires per-principal login mode").response();
+    }
+    if !loopback_host(state, request, false) {
+        return V1Failure::new(403, "ORIGIN", "loopback HTTP Host required").response();
     }
     let Some(session) = state.get_session(request) else {
         return V1Failure::new(401, "NOAUTH", "no session; log in first").response();
@@ -901,6 +1235,7 @@ fn route_v1_get(state: &Arc<State>, request: &Request) -> Response {
                 method: request.method.clone(),
                 path: "/api/whoami".into(),
                 query: request.query.clone(),
+                raw_query: request.raw_query.clone(),
                 headers: request.headers.clone(),
                 body: request.body.clone(),
                 keep_alive: request.keep_alive,
@@ -959,11 +1294,24 @@ fn route_v1_get(state: &Arc<State>, request: &Request) -> Response {
             .response()
         }
         "/api/v1/actions" => {
-            let actions: Vec<_> = ActionRegistry::builtins()
+            let mut actions: Vec<_> = ActionRegistry::builtins()
                 .schema()
                 .into_iter()
                 .filter(|action| action["name"] != "moveslots")
                 .collect();
+            if let Some(action) = actions
+                .iter_mut()
+                .find(|action| action["name"] == "fed_state")
+            {
+                action["args"][0]["values"] = json!([
+                    "connected",
+                    "degraded",
+                    "fenced",
+                    "isolated",
+                    "maintenance",
+                    "recovering"
+                ]);
+            }
             Response::json(200, &json!({ "actions": actions }))
         }
         "/api/v1/records/census"
@@ -1047,19 +1395,34 @@ fn route_get_api(
         return Ok(Response::json(200, &value));
     }
     if path == "/api/cluster" {
+        let current_topology = topology(fleet);
         return Ok(Response::json(
             200,
             &json!({
-                "topology": serde_json::to_value(topology(fleet)).unwrap_or_else(|_| json!({})),
-                "owners": slot_owners(fleet),
+                "owners": slot_owners_from(&current_topology),
+                "topology": current_topology,
             }),
         ));
     }
     if path == "/api/thermal" || path == "/api/fleet/thermal" {
+        if session.is_none() {
+            return Ok(err_json(
+                403,
+                "NOPERM",
+                "thermal requires a caller login session",
+            ));
+        }
+        if !request.query.is_empty() {
+            return Ok(err_json(400, "BAD_ARG", "thermal takes no query arguments"));
+        }
+        let status = if state.thermal_nodes.is_empty() {
+            503
+        } else {
+            200
+        };
         return Ok(Response::json(
-            501,
-            &json!({"error_class": "UNSUPPORTED",
-                    "message": "fleet telemetry is not part of the Rust browser port; serve /api/thermal from the Python bridge"}),
+            status,
+            &thermal::fleet(fleet, &state.thermal_nodes),
         ));
     }
     if path == "/api/federation/status" {
@@ -1080,11 +1443,8 @@ fn route_get_api(
         return Ok(Response::json(200, &json!({ "conflicts": conflicts })));
     }
     if path == "/api/federation/rejoin" {
-        let mut out = json!({});
-        match call_value(fleet, &[b"FEDERATION", b"REJOIN.STATUS"]) {
-            Ok(status) => out["status"] = status,
-            Err(error) => out["status_error"] = json!(api_error(&error)),
-        }
+        let status = call_value(fleet, &[b"FEDERATION", b"REJOIN.STATUS"])?;
+        let mut out = json!({ "status": status });
         embed(&mut out, fleet, "steps", &[b"FEDERATION", b"REJOIN.STEPS"]);
         return Ok(Response::json(200, &out));
     }
@@ -1125,30 +1485,34 @@ fn route_get_api(
         } else {
             call_value(fleet, &[b"GROUP.LIST"])?
         };
+        let Value::Array(names) = &listing else {
+            return Err(BrowserError::WrongReply("GROUP.LIST array"));
+        };
         let mut groups = Vec::new();
-        if let Value::Array(names) = &listing {
-            for name in names.iter().take(50) {
-                let name = name_arg(name);
-                let mut record = json!({ "name": name });
-                // Federation groups render GROUP.SHOW under "show"; cluster
-                // groups render GROUP.STATUS under "status".
-                let label = if federation_groups { "show" } else { "status" };
-                let args: Vec<&[u8]> = if federation_groups {
-                    vec![b"FEDERATION", b"GROUP.SHOW", name.as_bytes()]
-                } else {
-                    vec![b"GROUP.STATUS", name.as_bytes()]
-                };
-                match call_value(fleet, &args) {
-                    Ok(value) => record[label] = value,
-                    Err(error) => {
-                        let key = format!("{label}_error");
-                        record[key.as_str()] = json!(api_error(&error));
-                    }
+        for name in names.iter().take(50) {
+            let name = name_arg(name);
+            let mut record = json!({ "name": name });
+            // Federation groups render GROUP.SHOW under "show"; cluster
+            // groups render GROUP.STATUS under "status".
+            let label = if federation_groups { "show" } else { "status" };
+            let args: Vec<&[u8]> = if federation_groups {
+                vec![b"FEDERATION", b"GROUP.SHOW", name.as_bytes()]
+            } else {
+                vec![b"GROUP.STATUS", name.as_bytes()]
+            };
+            match call_value(fleet, &args) {
+                Ok(value) => record[label] = value,
+                Err(error) => {
+                    let key = format!("{label}_error");
+                    record[key.as_str()] = json!(api_error(&error));
                 }
-                groups.push(record);
             }
+            groups.push(record);
         }
-        return Ok(Response::json(200, &json!({ "groups": groups })));
+        return Ok(Response::json(
+            200,
+            &json!({ "groups": groups, "truncated": names.len() > 50 }),
+        ));
     }
     if path == "/api/fabric" {
         let caps = call_value(fleet, &[b"FABRIC.CAPS"])?;
@@ -1175,12 +1539,16 @@ fn route_get_api(
         return Ok(Response::json(200, &value));
     }
     if path == "/api/keys" {
-        let node = match qs("node") {
-            "" => None,
-            node if !node.is_empty() && node.bytes().all(|b| b.is_ascii_digit()) => {
-                node.parse::<usize>().ok()
-            }
-            _ => None,
+        let node = match request.query.get("node") {
+            None => None,
+            Some(node) => match node.parse::<usize>() {
+                Ok(index)
+                    if node.bytes().all(|b| b.is_ascii_digit()) && index < fleet.nodes().len() =>
+                {
+                    Some(index)
+                }
+                _ => return Ok(err_json(400, "BAD_ARG", "node must identify a seeded node")),
+            },
         };
         let pattern = match qs("pattern") {
             "" => "*",
@@ -1262,22 +1630,23 @@ fn route_get_api(
 
 fn fed_trust(fleet: &mut SessionFleet) -> Result<Value, BrowserError> {
     let listing = call_value(fleet, &[b"FEDERATION", b"NODE.LIST"])?;
+    let Value::Array(trips) = &listing else {
+        return Err(BrowserError::WrongReply("FEDERATION NODE.LIST array"));
+    };
     let mut details = Vec::new();
-    if let Value::Array(trips) = &listing {
-        for trip in trips.iter().take(100) {
-            let Value::Array(trip) = trip else { continue };
-            let Some(uuid) = trip.first() else { continue };
-            let mut detail = json!({ "uuid": uuid });
-            if let Some(uuid) = uuid.as_str().filter(|uuid| is_hex_dash(uuid, 64)) {
-                match call_value(fleet, &[b"FEDERATION", b"NODE.SHOW", uuid.as_bytes()]) {
-                    Ok(show) => detail["show"] = show,
-                    Err(error) => detail["show_error"] = json!(api_error(&error)),
-                }
+    for trip in trips.iter().take(100) {
+        let Value::Array(trip) = trip else { continue };
+        let Some(uuid) = trip.first() else { continue };
+        let mut detail = json!({ "uuid": uuid });
+        if let Some(uuid) = uuid.as_str().filter(|uuid| is_hex_dash(uuid, 64)) {
+            match call_value(fleet, &[b"FEDERATION", b"NODE.SHOW", uuid.as_bytes()]) {
+                Ok(show) => detail["show"] = show,
+                Err(error) => detail["show_error"] = json!(api_error(&error)),
             }
-            details.push(detail);
         }
+        details.push(detail);
     }
-    Ok(json!({ "nodes": details }))
+    Ok(json!({ "nodes": details, "truncated": trips.len() > 100 }))
 }
 
 fn fed_leases(fleet: &mut SessionFleet) -> Result<Value, BrowserError> {
@@ -1296,7 +1665,14 @@ fn fed_leases(fleet: &mut SessionFleet) -> Result<Value, BrowserError> {
         }
         leases.push(record);
     }
-    Ok(json!({ "leases": leases, "truncated": listing.truncated }))
+    let node_errors = listing
+        .node_errors
+        .iter()
+        .map(|(node, error)| json!({ "node": node, "error": api_error(error) }))
+        .collect::<Vec<_>>();
+    Ok(
+        json!({ "leases": leases, "truncated": listing.truncated || listing.keys.len() > 50, "node_errors": node_errors }),
+    )
 }
 
 /// Mark brain journal envelopes (QHBO/QHBD) in a rendered entry so the UI can
@@ -1406,6 +1782,59 @@ fn studio_target(dist: &Path, path: &str) -> Result<PathBuf, u16> {
     target.is_file().then_some(target).ok_or(404)
 }
 
+const MAX_ASSET_BYTES: u64 = 4 * 1024 * 1024;
+
+/// Open relative to the selected UI directory, not through a re-resolved path.
+/// RESOLVE_BENEATH forbids a symlink swap from escaping that directory.
+fn read_static_asset(dist: &Path, target: &Path) -> Result<Vec<u8>, u16> {
+    let root = std::fs::File::open(dist).map_err(|_| 404u16)?;
+    let root_path = dist.canonicalize().map_err(|_| 404u16)?;
+    let relative = target.strip_prefix(root_path).map_err(|_| 403u16)?;
+    let name = CString::new(relative.as_os_str().as_bytes()).map_err(|_| 403u16)?;
+    #[repr(C)]
+    struct OpenHow {
+        flags: u64,
+        mode: u64,
+        resolve: u64,
+    }
+    let how = OpenHow {
+        flags: (libc::O_RDONLY | libc::O_CLOEXEC) as u64,
+        mode: 0,
+        resolve: 0x08, // Linux RESOLVE_BENEATH
+    };
+    // SAFETY: the directory descriptor, NUL-terminated path and open_how stay live
+    // throughout the syscall; a successful result is a newly owned descriptor.
+    let fd = unsafe {
+        libc::syscall(
+            libc::SYS_openat2,
+            root.as_raw_fd(),
+            name.as_ptr(),
+            &how,
+            std::mem::size_of::<OpenHow>(),
+        )
+    };
+    if fd < 0 {
+        let error = std::io::Error::last_os_error();
+        return Err(
+            if matches!(error.raw_os_error(), Some(libc::EXDEV | libc::ELOOP)) {
+                403
+            } else {
+                404
+            },
+        );
+    }
+    // SAFETY: openat2 returned a new, valid descriptor owned by this File.
+    let file = unsafe { std::fs::File::from_raw_fd(fd as i32) };
+    let mut body = Vec::new();
+    file.take(MAX_ASSET_BYTES + 1)
+        .read_to_end(&mut body)
+        .map_err(|_| 502u16)?;
+    if body.len() as u64 > MAX_ASSET_BYTES {
+        return Err(502);
+    }
+    Ok(body)
+}
+
 fn serve_static(state: &Arc<State>, path: &str) -> Response {
     let dist = &state.dashboard_dist;
     if studio_path(path) && !dist.is_dir() {
@@ -1438,11 +1867,17 @@ fn serve_static(state: &Arc<State>, path: &str) -> Response {
         if target.is_file() {
             target
         } else {
-            dist.join("index.html")
+            let Some(index) = safe_join(dist, "index.html") else {
+                return err_json(403, "FORBIDDEN", "");
+            };
+            index
         }
     };
-    let Ok(body) = std::fs::read(&target) else {
-        return err_json(404, "NOT_FOUND", "");
+    let body = match read_static_asset(dist, &target) {
+        Ok(body) => body,
+        Err(403) => return err_json(403, "FORBIDDEN", ""),
+        Err(502) => return err_json(502, "BRIDGE_CLIENT", "asset exceeds 4 MiB"),
+        Err(_) => return err_json(404, "NOT_FOUND", ""),
     };
     let ctype = static_type(target.extension().and_then(|e| e.to_str()).unwrap_or(""));
     Response {
@@ -1456,7 +1891,6 @@ fn serve_static(state: &Arc<State>, path: &str) -> Response {
 /// Serve a selected built UI from the same loopback origin as the v1 API.
 /// The v1 service never serves an unbounded file or the legacy API.
 fn serve_v1_static(state: &Arc<State>, path: &str) -> Response {
-    const MAX_ASSET_BYTES: u64 = 4 * 1024 * 1024;
     let dist = &state.dashboard_dist;
     if !dist.is_dir() {
         return V1Failure::new(404, "NOT_FOUND", "UI build unavailable").response();
@@ -1485,18 +1919,12 @@ fn serve_v1_static(state: &Arc<State>, path: &str) -> Response {
             index
         }
     };
-    let Ok(file) = std::fs::File::open(&target) else {
-        return V1Failure::new(404, "NOT_FOUND", "asset unavailable").response();
+    let body = match read_static_asset(dist, &target) {
+        Ok(body) => body,
+        Err(403) => return V1Failure::new(403, "NOPERM", "invalid asset path").response(),
+        Err(502) => return V1Failure::new(502, "BRIDGE_CLIENT", "asset exceeds 4 MiB").response(),
+        Err(_) => return V1Failure::new(404, "NOT_FOUND", "asset unavailable").response(),
     };
-    let mut body = Vec::new();
-    if file
-        .take(MAX_ASSET_BYTES + 1)
-        .read_to_end(&mut body)
-        .is_err()
-        || body.len() as u64 > MAX_ASSET_BYTES
-    {
-        return V1Failure::new(502, "BRIDGE_CLIENT", "asset exceeds 4 MiB").response();
-    }
     let ctype = static_type(
         target
             .extension()
@@ -1560,7 +1988,7 @@ fn route_post(state: &Arc<State>, peer: IpAddr, request: &Request) -> Response {
         }
         Some(session)
     };
-    match route_post_api(state, request, session.as_ref()) {
+    match route_post_api(state, request, session.as_ref(), false) {
         Ok(response) => response,
         Err(PostError::WebAuthn(error)) => err_json(403, error.code, &error.message),
         Err(PostError::Action(error)) => err_json(400, error.code, &error.message),
@@ -1573,6 +2001,7 @@ fn route_post_api(
     state: &Arc<State>,
     request: &Request,
     session: Option<&SessionHandle>,
+    v1: bool,
 ) -> Result<Response, PostError> {
     match request.path.as_str() {
         "/api/logout" => {
@@ -1581,9 +2010,9 @@ fn route_post_api(
             }
             Ok(ok_true())
         }
-        "/api/webauthn/begin" => webauthn_begin(state, request, session),
+        "/api/webauthn/begin" => webauthn_begin(state, request, session, v1),
         "/api/webauthn/complete" => webauthn_complete(state, request, session),
-        "/api/action" => dispatch_action(state, request, session),
+        "/api/action" => dispatch_action(state, request, session, v1),
         // Explicit non-goal: no arbitrary command surface.
         "/api/keys/delete" | "/api/exec" => {
             Ok(err_json(403, "NOPERM", "the bridge is not a command proxy"))
@@ -1603,6 +2032,7 @@ fn webauthn_begin(
     state: &Arc<State>,
     request: &Request,
     session: Option<&SessionHandle>,
+    v1: bool,
 ) -> Result<Response, PostError> {
     let body = read_json(request).unwrap_or_else(|| json!({}));
     let purpose = str_field(&body, "purpose").to_owned();
@@ -1622,7 +2052,10 @@ fn webauthn_begin(
                 return Ok(sf_blocked());
             }
             let fleet = state.fleet_for(session);
-            let args = action_args(object_field(&body, "args"));
+            let args = action_args(
+                body.get("args"),
+                !v1 && str_field(&body, "action") == "fed_state",
+            )?;
             let canonical = {
                 let fleet = lock(&fleet);
                 state
@@ -1702,13 +2135,34 @@ fn webauthn_complete(
                 let mut rp = lock(&state.rp);
                 rp.verify_login(&mut store, &session.username, &session.sid, &credential)?;
             }
-            let sid = session.sid.clone();
-            let principal = session.username.clone();
-            state.update_session(&sid, |session| {
-                session.awaiting_2fa = false;
-                session.factor = 2;
-            });
-            state.log("action", format!("LOGIN 2FA ok principal={principal}"));
+            let completed_ms = SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .ok()
+                .and_then(|elapsed| u64::try_from(elapsed.as_millis()).ok())
+                .filter(|ms| *ms > 0)
+                .ok_or_else(|| WebAuthnError {
+                    code: "CLOCK",
+                    message: "factor completion clock unavailable".into(),
+                })?;
+            let mut sessions = lock(&state.sessions);
+            let Some(live) = sessions.get_mut(&session.sid) else {
+                return Ok(err_json(401, "NOAUTH", "session expired or revoked"));
+            };
+            if !same_live_session(live, session)
+                || live.factor != 1
+                || !live.awaiting_2fa
+                || live.factor_completed_ms.is_some()
+            {
+                return Ok(err_json(401, "NOAUTH", "session expired or revoked"));
+            }
+            live.factor_completed_ms = Some(completed_ms);
+            live.awaiting_2fa = false;
+            live.factor = 2;
+            drop(sessions);
+            state.log(
+                "action",
+                format!("LOGIN 2FA ok principal={}", session.username),
+            );
             Ok(Response::json(200, &json!({ "ok": true, "factor": 2 })))
         }
         "action" => {
@@ -1728,7 +2182,9 @@ fn webauthn_complete(
                     format!("TOUCH-CONFIRM (operator context) cmd={canonical:?}"),
                 );
             }
-            state.action_token_insert(session, token.clone(), canonical.clone());
+            if !state.action_token_insert(session, token.clone(), canonical.clone()) {
+                return Ok(err_json(401, "NOAUTH", "session expired or revoked"));
+            }
             Ok(Response::json(
                 200,
                 &json!({ "ok": true, "dispatch_token": token, "command": canonical }),
@@ -1770,7 +2226,17 @@ fn webauthn_complete(
             credential_record.username = target.clone();
             let credential_id = credential_record.credential_id.clone();
             let aaguid = credential_record.aaguid.clone();
+            let sessions = session.map(|_| lock(&state.sessions));
+            if let (Some(handle), Some(sessions)) = (session, sessions.as_ref()) {
+                let Some(live) = sessions.get(&handle.sid) else {
+                    return Ok(err_json(401, "NOAUTH", "session expired or revoked"));
+                };
+                if !same_live_session(live, handle) || live.factor < 2 || live.awaiting_2fa {
+                    return Ok(err_json(401, "NOAUTH", "session expired or revoked"));
+                }
+            }
             lock(&state.cred_store).put(credential_record)?;
+            drop(sessions);
             state.log(
                 "action",
                 match session {
@@ -1801,6 +2267,7 @@ fn dispatch_action(
     state: &Arc<State>,
     request: &Request,
     session: Option<&SessionHandle>,
+    v1: bool,
 ) -> Result<Response, PostError> {
     if session.is_some_and(|session| !session.require_2fa()) {
         return Ok(sf_blocked());
@@ -1809,10 +2276,10 @@ fn dispatch_action(
         return Ok(err_json(400, "BAD_REQUEST", "JSON body required"));
     };
     let action_name = str_field(&body, "action").to_owned();
-    let args = action_args(object_field(&body, "args"));
+    let args = action_args(body.get("args"), !v1 && action_name == "fed_state")?;
     let token = str_field(&body, "dispatch_token").to_owned();
     let (scope_id, username) = scope(session);
-    let Some(canonical_bound) = state.action_token_take(session, &token) else {
+    let Some(canonical_bound) = state.action_token_peek(session, &token) else {
         return Ok(err_json(
             403,
             "NO_DISPATCH_TOKEN",
@@ -1836,6 +2303,13 @@ fn dispatch_action(
             403,
             "COMMAND_MISMATCH",
             "dispatch does not match the confirmed command",
+        ));
+    }
+    if state.action_token_take(session, &token).as_deref() != Some(canonical_now.as_str()) {
+        return Ok(err_json(
+            403,
+            "NO_DISPATCH_TOKEN",
+            "missing or expired dispatch token",
         ));
     }
     // Optional second signal: re-verify the same assertion binding.
@@ -1963,6 +2437,28 @@ fn v1_action_request(request: &Request) -> Result<(), Response> {
                     .response(),
             );
         };
+        if name == "fed_state"
+            && args.get("state").is_some_and(|state| {
+                !matches!(
+                    state.as_str(),
+                    Some(
+                        "connected"
+                            | "degraded"
+                            | "fenced"
+                            | "isolated"
+                            | "maintenance"
+                            | "recovering"
+                    )
+                )
+            })
+        {
+            return Err(super::contract::V1Failure::new(
+                400,
+                "BAD_ARG",
+                "state must be a lowercase federation state",
+            )
+            .response());
+        }
         let registry = ActionRegistry::builtins();
         let schema = registry.get(name).expect("v1 action is a built-in");
         if args.iter().any(|(key, value)| {
@@ -2077,23 +2573,18 @@ pub(super) fn route_v1_post(state: &Arc<State>, peer: IpAddr, request: &Request)
         method: request.method.clone(),
         path: legacy_path.into(),
         query: request.query.clone(),
+        raw_query: request.raw_query.clone(),
         headers: request.headers.clone(),
         body: request.body.clone(),
         keep_alive: request.keep_alive,
     };
-    match route_post_api(state, &normalized, Some(&session)) {
+    match route_post_api(state, &normalized, Some(&session), true) {
         Ok(response) if legacy_path == "/api/action" && response.status == 200 => {
             let Ok(result) = serde_json::from_slice::<Value>(&response.body) else {
                 return V1Failure::new(502, "BRIDGE_CLIENT", "invalid action reply").response();
             };
             if let Some(error) = result.get("error").filter(|error| !error.is_null()) {
-                let class = str_field(error, "error_class");
-                let status = match class {
-                    "NOAUTH" => 401,
-                    "NOPERM" => 403,
-                    _ => 502,
-                };
-                return V1Failure::new(status, class, str_field(error, "message")).response();
+                return v1_action_failure(error);
             }
             response
         }
@@ -2104,6 +2595,24 @@ pub(super) fn route_v1_post(state: &Arc<State>, peer: IpAddr, request: &Request)
         Err(PostError::Action(error)) => V1Failure::new(400, error.code, error.message).response(),
         Err(PostError::Controller(error)) => super::contract::v1_failure(&error).response(),
     }
+}
+
+fn v1_action_failure(error: &Value) -> Response {
+    let class = str_field(error, "error_class");
+    if class == "UNREACHABLE" {
+        return V1Failure::new(
+            502,
+            "ACTION_OUTCOME_UNKNOWN",
+            "mutation may have reached the server; do not retry automatically",
+        )
+        .response();
+    }
+    let status = match class {
+        "NOAUTH" => 401,
+        "NOPERM" => 403,
+        _ => 502,
+    };
+    V1Failure::new(status, class, str_field(error, "message")).response()
 }
 
 // ── login ──────────────────────────────────────────────────────────────────
@@ -2138,7 +2647,11 @@ fn login_password(state: &Arc<State>, peer: IpAddr, request: &Request) -> Respon
     // Bound the KDF fan-out: at most LOGIN_SLOTS concurrent AUTH exchanges.
     let _login_permit = state.login_slots.acquire();
     let login = SessionFleet::new(state.seeds.clone(), username.clone(), password)
-        .map(|fleet| fleet.with_timeout(state.timeout_ms))
+        .map(|fleet| {
+            fleet
+                .with_timeout(state.timeout_ms)
+                .with_qkp(state.qkp.clone())
+        })
         .and_then(|mut fleet| fleet.connect_seed().map(|_| fleet));
 
     let fleet = match login {
@@ -2256,9 +2769,10 @@ mod tests {
         );
     }
 
-    fn test_config() -> BridgeConfig {
+    pub(super) fn test_config() -> BridgeConfig {
         BridgeConfig {
             seeds: vec![NodeSpec::parse("127.0.0.1:1").expect("seed")],
+            thermal_nodes: vec![],
             port: 0,
             bind: "127.0.0.1".into(),
             require_webauthn: true,
@@ -2271,7 +2785,168 @@ mod tests {
             dashboard_dist: "dashboard/dist".into(),
             rp_id: "localhost".into(),
             timeout_ms: 1_000,
+            qkp: None,
         }
+    }
+
+    #[test]
+    fn auth_context_requires_live_factor_complete_sid_and_original_principal() {
+        let mut config = test_config();
+        config.mode = BridgeMode::Login;
+        config.operator_password = None;
+        let state = Bridge::bind(config).unwrap().state;
+        let fleet =
+            SessionFleet::new(state.seeds.clone(), "analyst".into(), "password".into()).unwrap();
+        let (sid, _) = state.install_session("analyst".into(), fleet).unwrap();
+        assert_eq!(lock(&state.sessions)[&sid].factor_completed_ms, None);
+        assert!(state.verified_auth_context("unknown", 0).is_err());
+        assert!(
+            state.verified_auth_context(&sid, 0).is_err(),
+            "password alone is not a factor"
+        );
+        state.update_session(&sid, |session| {
+            session.awaiting_2fa = false;
+            session.factor = 2;
+            session.username = "other".into();
+        });
+        assert!(
+            state.verified_auth_context(&sid, 0).is_err(),
+            "not the authenticated principal"
+        );
+        state.update_session(&sid, |session| session.username = "analyst".into());
+        assert_eq!(lock(&state.sessions)[&sid].factor_completed_ms, None);
+        assert!(
+            state.verified_auth_context(&sid, 0).is_err(),
+            "factor flag without a verified ceremony has no completion time"
+        );
+        state.update_session(&sid, |session| session.factor_completed_ms = Some(1));
+        assert!(
+            state.verified_auth_context(&sid, 0).is_err(),
+            "no login socket is not proof"
+        );
+        state.update_session(&sid, |session| {
+            session.last_seen -= IDLE_TIMEOUT_S as f64 + 1.0
+        });
+        assert!(
+            state.verified_auth_context(&sid, 0).is_err(),
+            "idle SID is not live"
+        );
+        state.drop_session(&sid);
+        assert!(
+            state.verified_auth_context(&sid, 0).is_err(),
+            "logout invalidates SID"
+        );
+        let mut bypass = test_config();
+        bypass.mode = BridgeMode::Login;
+        bypass.operator_password = None;
+        bypass.allow_password_only = true;
+        let state = Bridge::bind(bypass).unwrap().state;
+        let fleet =
+            SessionFleet::new(state.seeds.clone(), "analyst".into(), "password".into()).unwrap();
+        let (sid, _) = state.install_session("analyst".into(), fleet).unwrap();
+        state.update_session(&sid, |session| {
+            session.awaiting_2fa = false;
+            session.factor = 2;
+        });
+        assert!(
+            state.verified_auth_context(&sid, 0).is_err(),
+            "password-only bridge cannot verify factor"
+        );
+    }
+
+    #[test]
+    fn v2_requires_session_factor_and_rejects_unproven_reads() {
+        let mut config = test_config();
+        config.mode = BridgeMode::Login;
+        config.operator_password = None;
+        let bridge = Bridge::bind_v1(config).unwrap();
+        let request = |path: &str, cookie: Option<&str>| Request {
+            method: "GET".into(),
+            path: path.into(),
+            query: Default::default(),
+            raw_query: String::new(),
+            headers: std::iter::once(("Host".into(), format!("127.0.0.1:{}", bridge.state.port)))
+                .chain(cookie.map(|id| ("Cookie".into(), format!("qihse_browse={id}"))))
+                .collect(),
+            body: vec![],
+            keep_alive: false,
+        };
+        assert_eq!(
+            route_v2_get(&bridge.state, &request("/api/v2/whoami", None)).status,
+            401
+        );
+        let fleet =
+            SessionFleet::new(bridge.state.seeds.clone(), "low".into(), "pw".into()).unwrap();
+        let (sid, _) = bridge.state.install_session("low".into(), fleet).unwrap();
+        assert_eq!(
+            route_v2_get(&bridge.state, &request("/api/v2/whoami", Some(&sid))).status,
+            401
+        );
+        bridge.state.update_session(&sid, |session| {
+            session.awaiting_2fa = false;
+            session.factor = 2;
+        });
+        let reply = route_v2_get(&bridge.state, &request("/api/v2/whoami", Some(&sid)));
+        let body: Value = serde_json::from_slice(&reply.body).unwrap();
+        assert_eq!(reply.status, 200);
+        assert_eq!(body["data"]["username"], "low");
+        assert_eq!(body["coverage"]["state"], "complete");
+        let mut forged = request("/api/v2/whoami", Some(&sid));
+        forged.headers[0].1 = "attacker.invalid".into();
+        let denied = route_v2_get(&bridge.state, &forged);
+        assert_eq!(denied.status, 403);
+        assert_eq!(
+            serde_json::from_slice::<Value>(&denied.body).unwrap()["error_class"],
+            "ORIGIN"
+        );
+        forged.headers.clear();
+        assert_eq!(route_v2_get(&bridge.state, &forged).status, 403);
+        assert_eq!(
+            route_v2_get(&bridge.state, &request("/api/v2/keys", Some(&sid))).status,
+            400
+        );
+        // No daemon adapter exists: guessed direct-ID and link routes remain closed.
+        for path in [
+            "/api/v2/directeye/records/id",
+            "/api/v2/directeye/records/id/links",
+        ] {
+            assert_eq!(
+                route_v2_get(&bridge.state, &request(path, None)).status,
+                401
+            );
+            assert_eq!(
+                route_v2_get(&bridge.state, &request(path, Some(&sid))).status,
+                404
+            );
+        }
+        for path in ["/api/v2/fabric", "/api/v2/pubsub"] {
+            assert_eq!(
+                route_v2_get(&bridge.state, &request(path, None)).status,
+                401
+            );
+            let refused = route_v2_get(&bridge.state, &request(path, Some(&sid)));
+            let body: Value = serde_json::from_slice(&refused.body).unwrap();
+            assert_eq!(refused.status, 501);
+            assert_eq!(body["error_class"], "UNSUPPORTED");
+            assert!(body.get("data").is_none());
+        }
+        assert_eq!(
+            route_v2_get(&bridge.state, &request("/api/v2/unknown", Some(&sid))).status,
+            404
+        );
+        let mut legacy_config = test_config();
+        legacy_config.mode = BridgeMode::Login;
+        legacy_config.operator_password = None;
+        let legacy = Bridge::bind(legacy_config).unwrap();
+        assert_eq!(
+            route_get(
+                &legacy.state,
+                "127.0.0.1".parse().unwrap(),
+                &request("/api/v2/whoami", None)
+            )
+            .status,
+            404
+        );
     }
 
     #[test]
@@ -2304,7 +2979,8 @@ mod tests {
             method: "GET".into(),
             path: "/api/v1/keys".into(),
             query: Default::default(),
-            headers: vec![],
+            raw_query: String::new(),
+            headers: vec![("Host".into(), format!("127.0.0.1:{}", bridge.state.port))],
             body: vec![],
             keep_alive: false,
         };
@@ -2328,16 +3004,50 @@ mod tests {
             "/api/v1/records/census",
             "/api/v1/cluster/moveslots",
             "/api/v1/vector/search",
+            "/api/v1/overview",
+            "/api/v1/thermal",
+            "/api/v1/fleet/thermal",
+            "/api/v1/tasks",
+            "/api/v1/metrics",
+            "/api/v1/pubsub",
+            "/api/v1/introspection/qkp",
+            "/api/v1/introspection/bus",
+            "/api/v1/introspection/crl",
+            "/api/v1/log",
         ] {
             let request = Request {
                 path: path.into(),
-                headers: vec![("Cookie".into(), format!("qihse_browse={sid}"))],
+                headers: vec![
+                    ("Host".into(), format!("127.0.0.1:{}", bridge.state.port)),
+                    ("Cookie".into(), format!("qihse_browse={sid}")),
+                ],
                 method: "GET".into(),
                 query: Default::default(),
+                raw_query: String::new(),
                 body: vec![],
                 keep_alive: false,
             };
-            assert_eq!(route_v1_get(&bridge.state, &request).status, 501, "{path}");
+            let anonymous = Request {
+                path: path.into(),
+                method: "GET".into(),
+                query: Default::default(),
+                raw_query: String::new(),
+                headers: vec![("Host".into(), format!("127.0.0.1:{}", bridge.state.port))],
+                body: vec![],
+                keep_alive: false,
+            };
+            assert_eq!(
+                route_v1_get(&bridge.state, &anonymous).status,
+                401,
+                "{path}"
+            );
+            let response = route_v1_get(&bridge.state, &request);
+            assert_eq!(response.status, 501, "{path}");
+            assert_eq!(
+                serde_json::from_slice::<Value>(&response.body).unwrap()["error_class"],
+                "UNSUPPORTED",
+                "{path}"
+            );
         }
         for path in ["/api/v1/key", "/api/v1/keys"] {
             for (node, status) in [
@@ -2356,9 +3066,13 @@ mod tests {
                 }
                 let request = Request {
                     path: path.into(),
-                    headers: vec![("Cookie".into(), format!("qihse_browse={sid}"))],
+                    headers: vec![
+                        ("Host".into(), format!("127.0.0.1:{}", bridge.state.port)),
+                        ("Cookie".into(), format!("qihse_browse={sid}")),
+                    ],
                     method: "GET".into(),
                     query,
+                    raw_query: String::new(),
                     body: vec![],
                     keep_alive: false,
                 };
@@ -2390,6 +3104,7 @@ mod tests {
             method: "POST".into(),
             path: "/api/v1/login/password".into(),
             query: Default::default(),
+            raw_query: String::new(),
             headers: vec![
                 ("Host".into(), format!("127.0.0.1:{port}")),
                 ("Origin".into(), format!("http://127.0.0.1:{port}")),
@@ -2445,6 +3160,41 @@ mod tests {
     }
 
     #[test]
+    fn expired_cookie_cannot_revive_session_before_idle_sweep() {
+        let mut config = test_config();
+        config.mode = BridgeMode::Login;
+        config.operator_password = None;
+        let bridge = Bridge::bind(config).expect("bind");
+        let state = &bridge.state;
+        let make_fleet = || {
+            SessionFleet::new(
+                vec![NodeSpec::parse("127.0.0.1:1").unwrap()],
+                "low".into(),
+                "pw".into(),
+            )
+            .unwrap()
+        };
+        let (expired, _) = state.install_session("low".into(), make_fleet()).unwrap();
+        let (active, _) = state.install_session("low".into(), make_fleet()).unwrap();
+        let expired_fleet = lock(&state.sessions)[&expired].fleet.clone();
+        lock(&state.sessions).get_mut(&expired).unwrap().last_seen =
+            unix_now() - IDLE_TIMEOUT_S as f64 - 1.0;
+        let request = |sid: &str| Request {
+            method: "GET".into(),
+            path: "/api/whoami".into(),
+            query: Default::default(),
+            raw_query: String::new(),
+            headers: vec![("Cookie".into(), format!("qihse_browse={sid}"))],
+            body: vec![],
+            keep_alive: false,
+        };
+        assert!(state.get_session(&request(&expired)).is_none());
+        assert!(!lock(&state.sessions).contains_key(&expired));
+        assert!(lock(&expired_fleet).is_closed());
+        assert!(state.get_session(&request(&active)).is_some());
+    }
+
+    #[test]
     fn idle_sweep_removes_the_session_and_closes_its_controllers() {
         // Nothing is dialed: the sweeper's job is teardown, not probing.
         let bridge = Bridge::bind(test_config()).expect("bind");
@@ -2468,11 +3218,20 @@ mod tests {
         assert!(lock(&state.sessions).contains_key(&sid));
         assert!(!lock(&fleet).is_closed());
 
-        // Past it: the session is gone and the authenticated controllers are
-        // torn down (no ambient credentials outlive the session).
+        let fresh_fleet = SessionFleet::new(
+            vec![NodeSpec::parse("127.0.0.1:1").expect("seed")],
+            "u".into(),
+            "p".into(),
+        )
+        .expect("fleet");
+        let (fresh_sid, _) = state.install_session("u".into(), fresh_fleet).unwrap();
+        let fresh = lock(&state.sessions)[&fresh_sid].fleet.clone();
+        // Past it: only the expired session is removed; the active fleet stays open.
         state.sweep_idle(IDLE_TIMEOUT_S as f64);
         assert!(!lock(&state.sessions).contains_key(&sid));
         assert!(lock(&fleet).is_closed());
+        assert!(lock(&state.sessions).contains_key(&fresh_sid));
+        assert!(!lock(&fresh).is_closed());
     }
 
     fn v1_request(
@@ -2496,6 +3255,7 @@ mod tests {
             method: "POST".into(),
             path: path.into(),
             query: Default::default(),
+            raw_query: String::new(),
             headers,
             body: body.to_string().into_bytes(),
             keep_alive: false,
@@ -2662,13 +3422,31 @@ mod tests {
 
         state.action_token_insert(
             Some(&session_for_test(state, &sid)),
+            "invalid-case".into(),
+            "FEDERATION STATE connected".into(),
+        );
+        let wrong_case = v1_request(
+            state,
+            "/api/v1/action",
+            json!({"action":"fed_state", "args":{"state":"CONNECTED"}, "dispatch_token":"invalid-case"}),
+            Some(&sid),
+            Some(&csrf),
+        );
+        let reply = route_v1_post(state, peer, &wrong_case);
+        assert_eq!(reply.status, 400);
+        assert_eq!(
+            serde_json::from_slice::<Value>(&reply.body).unwrap()["error_class"],
+            "BAD_ARG"
+        );
+        state.action_token_insert(
+            Some(&session_for_test(state, &sid)),
             "proof".into(),
-            "FEDERATION STATE CONNECTED".into(),
+            "FEDERATION STATE connected".into(),
         );
         let tampered = v1_request(
             state,
             "/api/v1/action",
-            json!({"action":"fed_state", "args":{"state":"DEGRADED"}, "dispatch_token":"proof"}),
+            json!({"action":"fed_state", "args":{"state":"degraded"}, "dispatch_token":"proof"}),
             Some(&sid),
             Some(&csrf),
         );
@@ -2680,13 +3458,20 @@ mod tests {
         let original = v1_request(
             state,
             "/api/v1/action",
-            json!({"action":"fed_state", "args":{"state":"CONNECTED"}, "dispatch_token":"proof"}),
+            json!({"action":"fed_state", "args":{"state":"connected"}, "dispatch_token":"proof"}),
             Some(&sid),
             Some(&csrf),
         );
+        // A mismatched command does not consume the confirmation. The valid
+        // command attempts the unavailable fixture seed, consuming its proof.
         let reply = route_v1_post(state, peer, &original);
         assert_eq!(
             serde_json::from_slice::<Value>(&reply.body).unwrap()["error_class"],
+            "DOWN"
+        );
+        let replay = route_v1_post(state, peer, &original);
+        assert_eq!(
+            serde_json::from_slice::<Value>(&replay.body).unwrap()["error_class"],
             "NO_DISPATCH_TOKEN"
         );
     }
@@ -2702,8 +3487,13 @@ mod tests {
             || SessionFleet::new(state.seeds.clone(), "analyst".into(), "pw".into()).unwrap();
         let (sid, _) = state.install_session("analyst".into(), fleet()).unwrap();
         let (other, _) = state.install_session("analyst".into(), fleet()).unwrap();
+        state.update_session(&sid, |session| {
+            session.factor = 2;
+            session.awaiting_2fa = false;
+            session.factor_completed_ms = Some(1);
+        });
         let first = session_for_test(state, &sid);
-        state.action_token_insert(Some(&first), "proof".into(), "BGSAVE".into());
+        assert!(state.action_token_insert(Some(&first), "proof".into(), "BGSAVE".into()));
         assert!(state
             .action_token_take(Some(&session_for_test(state, &other)), "proof")
             .is_none());
@@ -2780,6 +3570,7 @@ mod tests {
             method: "GET".into(),
             path: "/api/log".into(),
             query: Default::default(),
+            raw_query: String::new(),
             headers: vec![],
             body: vec![],
             keep_alive: false,
@@ -2790,13 +3581,68 @@ mod tests {
         assert!(!String::from_utf8_lossy(&response.body).contains("secret-argument"));
         let v1 = Request {
             path: "/api/v1/log".into(),
-            headers: vec![("Cookie".into(), format!("qihse_browse={other}"))],
+            headers: vec![
+                ("Host".into(), format!("127.0.0.1:{}", state.port)),
+                ("Cookie".into(), format!("qihse_browse={other}")),
+            ],
             ..request
         };
         let response = route_v1_get(state, &v1);
         assert_eq!(response.status, 501);
         assert!(!String::from_utf8_lossy(&response.body).contains("secret-argument"));
         assert!(lock(&state.sessions).contains_key(&owner));
+    }
+
+    #[test]
+    fn uncertain_mutation_send_is_never_a_retryable_v1_failure() {
+        let error = json!({"error_class":"UNREACHABLE", "message":"connection closed after send"});
+        let response = v1_action_failure(&error);
+        assert_eq!(response.status, 502);
+        let body: Value = serde_json::from_slice(&response.body).unwrap();
+        assert_eq!(body["error_class"], "ACTION_OUTCOME_UNKNOWN");
+        assert!(body["message"].as_str().unwrap().contains("do not retry"));
+        assert_eq!(
+            v1_action_failure(&json!({"error_class":"NOPERM", "message":"denied"})).status,
+            403
+        );
+    }
+
+    #[test]
+    fn action_json_rejects_nonscalar_values_and_separates_legacy_from_v1_state() {
+        for malformed in [
+            json!(null),
+            json!([]),
+            json!({"x": []}),
+            json!({"x": {}}),
+            json!({"x": null}),
+            json!({"x": 18446744073709551615u64}),
+        ] {
+            assert_eq!(
+                action_args(Some(&malformed), false).unwrap_err().code,
+                "BAD_ARG"
+            );
+        }
+        let state = json!({"state": "mAiNtEnAnCe"});
+        let legacy = action_args(Some(&state), true).unwrap();
+        let v1 = action_args(Some(&state), false).unwrap();
+        assert_eq!(legacy.get("state"), Some(&Arg::Text("MAINTENANCE".into())));
+        assert_eq!(v1.get("state"), Some(&Arg::Text("mAiNtEnAnCe".into())));
+        let seeds = [NodeSpec::parse("127.0.0.1:7100").unwrap()];
+        assert_eq!(
+            ActionRegistry::builtins()
+                .prepare_with_seeds(&seeds, "fed_state", &legacy)
+                .unwrap()
+                .canonical,
+            "FEDERATION STATE MAINTENANCE"
+        );
+        let frozen = action_args(Some(&json!({"state": "maintenance"})), false).unwrap();
+        assert_eq!(
+            ActionRegistry::builtins()
+                .prepare_with_seeds(&seeds, "fed_state", &frozen)
+                .unwrap()
+                .canonical,
+            "FEDERATION STATE maintenance"
+        );
     }
 
     fn session_for_test(state: &State, sid: &str) -> SessionHandle {

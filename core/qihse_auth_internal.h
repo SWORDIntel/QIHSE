@@ -45,6 +45,19 @@ struct qihse_user_s {
     uint8_t object_acl_count;
 };
 
+/* One-lock snapshot for an already authenticated native connection. This is
+ * identity metadata, not a WebAuthn or KEYSTONE authority proof. */
+typedef struct {
+    uint32_t user_id;
+    uint32_t tenant_id;
+    uint16_t role;
+    uint16_t classification;
+    uint16_t sci;
+    uint64_t generation;
+} qihse_auth_identity_snapshot_t;
+bool qihse_auth_identity_snapshot(const qihse_user_t *user,
+                                  qihse_auth_identity_snapshot_t *out);
+
 // Internal password derivation and verification primitives
 bool qihse_password_compute(const char* password, uint32_t iterations, qihse_password_verifier_t* out_verifier);
 bool qihse_password_verify(const char* password, const qihse_password_verifier_t* verifier);

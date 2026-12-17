@@ -53,6 +53,12 @@ typedef struct {
     const char* const* qkp_trusted_pubs;  /* server ML-DSA-87 PEM paths */
     size_t      qkp_trusted_count;
     const char* qkp_node_id;              /* NULL → "ctrl@host:port" */
+    /* Post-handshake server pin: when qkp_expected_peer_node_id is set, the
+     * sealed connect verifies the server's canonical node label and that its
+     * H1 was signed by exactly qkp_expected_peer_dsa_pub_path, matching the
+     * Python controller's verify_peer. Ignored for cleartext connects. */
+    const char* qkp_expected_peer_node_id;       /* NULL → no peer pin */
+    const char* qkp_expected_peer_dsa_pub_path;  /* required when node id set */
 } qihse_controller_config_t;
 
 typedef enum {

@@ -41,6 +41,12 @@ class ParallelSuiteTests(unittest.TestCase):
         self.assertIsNotNone(prerequisites)
         self.assertIn("redis-server", prerequisites.group(1).split())
 
+    def test_rust_browser_unit_builds_native_library(self):
+        makefile = (ROOT / "Makefile").read_text()
+        prerequisites = re.search(r"^test-rust-browser-unit:\s*([^\n]*)", makefile, re.M)
+        self.assertIsNotNone(prerequisites)
+        self.assertIn("lib", prerequisites.group(1).split())
+
     def test_complete_schedule_fences_standalone_service(self):
         makefile = (ROOT / "Makefile").read_text()
         prerequisites = re.search(r"^test-parallel:\s*([^\n]*)", makefile, re.M)

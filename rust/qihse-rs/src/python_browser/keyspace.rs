@@ -1,10 +1,10 @@
 //! Keyspace browsing over authenticated sessions
 //! (`python/qihse/browser/keyspace.py`).
 //!
-//! The server's SCAN is single-shot (it always returns cursor "0"), so paging
-//! happens client-side: one bounded KEYS/MATCH fetch per node, merge, sort,
-//! flag truncation. Key metadata (TYPE/TTL/size) is fetched for the VISIBLE
-//! page only — no N+1 over the whole keyspace.
+//! The server's SCAN cursor belongs to the authenticated connection and
+//! expires or invalidates when the store changes. Legacy browse consumes pages
+//! up to its per-node limit and reports incomplete results when more remain.
+//! Key metadata (TYPE/TTL/size) is fetched for the visible page only.
 //!
 //! Classification note: the server hides under-cleared keys entirely (the KV
 //! read layer filters by principal before anything is returned). The browser
@@ -25,6 +25,8 @@ use super::{BrowserError, MAX_KEYS_PER_NODE, PREVIEW_BYTES};
 use crate::controller::Reply;
 
 pub const PREVIEW_ELEMENTS: usize = 50;
+// Must match the maximum SCAN COUNT in src/spinnaker/qihse_resp_engine.c.
+const SERVER_KEYS_CAP: usize = 4096;
 
 #[derive(Debug, PartialEq, Eq)]
 pub struct KeyEntry {
@@ -80,23 +82,76 @@ pub fn browse<F: AuthenticatedFleet>(
         if node.is_some() && node != Some(idx) {
             continue;
         }
-        let reply = match fleet.call(idx, &[b"KEYS", pattern.as_bytes()]) {
-            Ok(reply) => reply,
-            Err(error) if error.is_authoritative() => return Err(error),
-            Err(error) => {
-                listing.node_errors.push((idx, error));
-                continue;
+        let count = limit.min(SERVER_KEYS_CAP).to_string();
+        let mut cursor = "0".to_owned();
+        let mut seen = 0;
+        loop {
+            let args: &[&[u8]] = &[
+                b"SCAN",
+                cursor.as_bytes(),
+                b"MATCH",
+                pattern.as_bytes(),
+                b"COUNT",
+                count.as_bytes(),
+            ];
+            let reply = if cursor == "0" {
+                fleet.call(idx, args)
+            } else {
+                fleet.scan_continuation(idx, args)
+            };
+            let reply = match reply {
+                Ok(reply) => reply,
+                Err(error) if error.is_authoritative() => return Err(error),
+                Err(error) => {
+                    listing.truncated = true;
+                    listing.node_errors.push((idx, error));
+                    break;
+                }
+            };
+            let Reply::Array(mut parts) = reply else {
+                return Err(BrowserError::WrongReply("SCAN cursor and keys"));
+            };
+            if parts.len() != 2 {
+                return Err(BrowserError::WrongReply("SCAN cursor and keys"));
             }
-        };
-        let Reply::Array(items) = reply else {
-            return Err(BrowserError::WrongReply("KEYS array"));
-        };
-        listing.truncated |= items.len() > limit;
-        for item in items.into_iter().take(limit) {
-            listing.keys.push(KeyEntry {
-                key: lossy(&item),
-                node: idx,
-            });
+            let Reply::Array(items) = parts.pop().expect("two parts") else {
+                return Err(BrowserError::WrongReply("SCAN keys array"));
+            };
+            let Reply::Bulk(next) = parts.pop().expect("two parts") else {
+                return Err(BrowserError::WrongReply("SCAN cursor bulk"));
+            };
+            let next = std::str::from_utf8(&next)
+                .ok()
+                .filter(|text| !text.is_empty() && text.bytes().all(|b| b.is_ascii_digit()))
+                .and_then(|text| text.parse::<i64>().ok())
+                .filter(|value| *value >= 0)
+                .ok_or(BrowserError::WrongReply("SCAN cursor"))?
+                .to_string();
+            if items.len() > limit.min(SERVER_KEYS_CAP) || (next != "0" && items.is_empty()) {
+                return Err(BrowserError::WrongReply("SCAN page"));
+            }
+            for item in items {
+                if !matches!(item, Reply::Bulk(_)) {
+                    return Err(BrowserError::WrongReply("SCAN key bulk"));
+                }
+                if seen < limit {
+                    listing.keys.push(KeyEntry {
+                        key: lossy(&item),
+                        node: idx,
+                    });
+                    seen += 1;
+                } else {
+                    listing.truncated = true;
+                }
+            }
+            if next == "0" {
+                break;
+            }
+            if seen == limit {
+                listing.truncated = true;
+                break;
+            }
+            cursor = next;
         }
     }
     listing.keys.sort_by(|a, b| a.key.cmp(&b.key));
@@ -122,6 +177,20 @@ pub struct KeyMeta {
     pub ttl: Option<i64>,
     pub size: Option<i64>,
     pub error: Option<ApiError>,
+}
+
+fn type_name(reply: &Reply) -> Result<String, BrowserError> {
+    let name = match reply {
+        Reply::Simple(name) => name.as_str(),
+        Reply::Bulk(bytes) => {
+            std::str::from_utf8(bytes).map_err(|_| BrowserError::WrongReply("TYPE text"))?
+        }
+        _ => return Err(BrowserError::WrongReply("TYPE text")),
+    };
+    if name.is_empty() || !name.bytes().all(|byte| byte.is_ascii_lowercase()) {
+        return Err(BrowserError::WrongReply("TYPE text"));
+    }
+    Ok(name.to_owned())
 }
 
 fn size_command(type_name: &str) -> Option<&'static [u8]> {
@@ -151,21 +220,38 @@ pub fn key_meta<F: AuthenticatedFleet>(fleet: &mut F, key: &str) -> KeyMeta {
     };
     let attempt = (|| -> Result<(), BrowserError> {
         let reply = fleet.call(idx, &[b"TYPE", key.as_bytes()])?;
-        let type_name = lossy(&reply);
+        let type_name = type_name(&reply)?;
         out.r#type = Some(type_name.clone());
         out.exists = type_name != "none";
         if !out.exists {
             return Ok(());
         }
         let ttl = fleet.call(idx, &[b"TTL", key.as_bytes()])?;
-        out.ttl = ttl.as_i64();
+        let Reply::Int(ttl) = ttl else {
+            return Err(BrowserError::WrongReply("TTL integer"));
+        };
+        if ttl < -2 {
+            return Err(BrowserError::WrongReply("TTL range"));
+        }
+        out.ttl = Some(ttl);
         if let Some(command) = size_command(&type_name) {
             let size = fleet.call(idx, &[command, key.as_bytes()])?;
-            out.size = size.as_i64();
+            let Reply::Int(size) = size else {
+                return Err(BrowserError::WrongReply("size integer"));
+            };
+            if size < 0 {
+                return Err(BrowserError::WrongReply("size range"));
+            }
+            out.size = Some(size);
         }
         Ok(())
     })();
     if let Err(error) = attempt {
+        // A later TTL/size refusal must not disclose an earlier TYPE result.
+        out.exists = false;
+        out.r#type = None;
+        out.ttl = None;
+        out.size = None;
         out.error = Some(api_error(&error));
     }
     out
@@ -201,11 +287,24 @@ struct Fetched {
     hex_len: Option<usize>,
 }
 
-fn items_text(reply: &Reply) -> Vec<Value> {
-    match reply {
-        Reply::Array(items) => items.iter().map(reply_to_json).collect(),
-        _ => Vec::new(),
+fn items_text(reply: &Reply, pairs: bool) -> Result<Vec<Value>, BrowserError> {
+    let Reply::Array(items) = reply else {
+        return Err(BrowserError::WrongReply("preview array"));
+    };
+    if items.len() > (if pairs { 2 * 1024 } else { 1024 }) || (pairs && items.len() % 2 != 0) {
+        return Err(BrowserError::WrongReply("preview size or pair count"));
     }
+    let mut bytes = 0usize;
+    for item in items {
+        let Reply::Bulk(value) = item else {
+            return Err(BrowserError::WrongReply("preview bulk item"));
+        };
+        bytes = bytes.saturating_add(value.len());
+        if bytes > 1024 * 1024 {
+            return Err(BrowserError::WrongReply("preview exceeds byte limit"));
+        }
+    }
+    Ok(items.iter().map(reply_to_json).collect())
 }
 
 fn pairs(items: Vec<Value>) -> Vec<Value> {
@@ -238,11 +337,7 @@ fn fetch_on<F: AuthenticatedFleet>(
 ) -> Result<Fetched, BrowserError> {
     let key_bytes = key.as_bytes();
     let reply = fleet.call(idx, &[b"TYPE", key_bytes])?;
-    let type_name = if matches!(reply, Reply::Simple(_) | Reply::Bulk(_)) {
-        lossy(&reply)
-    } else {
-        "?".into()
-    };
+    let type_name = type_name(&reply)?;
     let mut out = Fetched {
         node: idx,
         type_name: type_name.clone(),
@@ -257,29 +352,35 @@ fn fetch_on<F: AuthenticatedFleet>(
         "string" => {
             let preview_end = (PREVIEW_BYTES - 1).to_string();
             let raw = fleet.call(idx, &[b"GETRANGE", key_bytes, b"0", preview_end.as_bytes()])?;
-            if let Reply::Bulk(bytes) = raw {
-                out.preview_kind = Some("text");
-                out.truncated = bytes.len() >= PREVIEW_BYTES;
-                out.preview = Some(Value::String(String::from_utf8_lossy(&bytes).into_owned()));
-                // Raw hex of the first 256 bytes: every record is inspectable
-                // even when it is binary (fingerprints, signatures, envelopes).
-                let head = fleet.call(idx, &[b"GETRANGE", key_bytes, b"0", b"255"])?;
-                if let Reply::Bulk(head) = head {
-                    out.hex_len = Some(head.len());
-                    out.hex = Some(hex(&head));
-                }
+            let Reply::Bulk(bytes) = raw else {
+                return Err(BrowserError::WrongReply("GETRANGE bulk preview"));
+            };
+            if bytes.len() > PREVIEW_BYTES {
+                return Err(BrowserError::WrongReply("GETRANGE oversized preview"));
             }
+            out.preview_kind = Some("text");
+            out.truncated = bytes.len() >= PREVIEW_BYTES;
+            out.preview = Some(Value::String(String::from_utf8_lossy(&bytes).into_owned()));
+            let head = fleet.call(idx, &[b"GETRANGE", key_bytes, b"0", b"255"])?;
+            let Reply::Bulk(head) = head else {
+                return Err(BrowserError::WrongReply("GETRANGE bulk hex head"));
+            };
+            if head.len() > 256 {
+                return Err(BrowserError::WrongReply("GETRANGE oversized hex head"));
+            }
+            out.hex_len = Some(head.len());
+            out.hex = Some(hex(&head));
         }
         "list" => {
             let reply = fleet.call(idx, &[b"LRANGE", key_bytes, b"0", last.as_bytes()])?;
-            let items = items_text(&reply);
+            let items = items_text(&reply, false)?;
             out.truncated = items.len() >= PREVIEW_ELEMENTS;
             out.preview_kind = Some("list");
             out.preview = Some(Value::Array(items));
         }
         "hash" => {
             let reply = fleet.call(idx, &[b"HGETALL", key_bytes])?;
-            let mut values = pairs(items_text(&reply));
+            let mut values = pairs(items_text(&reply, true)?);
             values.truncate(PREVIEW_ELEMENTS);
             out.truncated = values.len() >= PREVIEW_ELEMENTS;
             out.preview_kind = Some("hash");
@@ -287,7 +388,7 @@ fn fetch_on<F: AuthenticatedFleet>(
         }
         "set" => {
             let reply = fleet.call(idx, &[b"SMEMBERS", key_bytes])?;
-            let mut items = items_text(&reply);
+            let mut items = items_text(&reply, false)?;
             items.truncate(PREVIEW_ELEMENTS);
             out.truncated = items.len() >= PREVIEW_ELEMENTS;
             out.preview_kind = Some("set");
@@ -298,7 +399,7 @@ fn fetch_on<F: AuthenticatedFleet>(
                 idx,
                 &[b"ZRANGE", key_bytes, b"0", last.as_bytes(), b"WITHSCORES"],
             )?;
-            let mut values = pairs(items_text(&reply));
+            let mut values = pairs(items_text(&reply, true)?);
             values.truncate(PREVIEW_ELEMENTS);
             out.truncated = values.len() >= PREVIEW_ELEMENTS;
             out.preview_kind = Some("zset");

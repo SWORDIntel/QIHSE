@@ -1057,6 +1057,21 @@ bool qihse_kv_replica_cursor_advance(qihse_kv_store_t* store, const char* peer_i
 
 char* qihse_kv_get_user(qihse_kv_store_t* store, const char* key, qihse_user_t* user);
 
+/* Authenticated bounded value read. Checks the authoritative record's ACL and
+ * key before its value size; no value payload is read/copied when oversized.
+ * NULL may read public data only. MISS includes denied, expired and absent.
+ * On OK, *out_value is caller-owned; on every other result it remains NULL.
+ * ERROR includes storage/index failure and invalid arguments, never a partial value. */
+typedef enum {
+    QIHSE_KV_BOUNDED_ERROR = -1,
+    QIHSE_KV_BOUNDED_MISS = 0,
+    QIHSE_KV_BOUNDED_OK = 1,
+    QIHSE_KV_BOUNDED_OVERSIZE = 2
+} qihse_kv_bounded_result_t;
+qihse_kv_bounded_result_t qihse_kv_get_bounded_user(
+    qihse_kv_store_t* store, const char* key, qihse_user_t* user,
+    size_t max_value_len, char** out_value);
+
 /* Authorization-aware single-key compare-and-set. expected_value == NULL
  * means the key must be absent. The comparison and replacement occur under
  * one store write lock; inaccessible existing records return FAILED rather
@@ -1273,6 +1288,11 @@ void qihse_kv_directeye_search_free(char** ids, size_t count);
  * callback runs under the store read lock and must not mutate this store. */
 bool qihse_kv_foreach_key_user(qihse_kv_store_t* store, qihse_user_t* user,
                                qihse_kv_key_iter_cb cb, void* user_data);
+/* Same authorized key-only iterator; reports the earliest live authorized TTL
+ * in Unix milliseconds (zero when no TTL). A caller can invalidate a cursor
+ * at that deadline rather than silently skipping an expired key next page. */
+bool qihse_kv_foreach_key_expiry_user(qihse_kv_store_t* store, qihse_user_t* user,
+    qihse_kv_key_iter_cb cb, void* user_data, uint64_t* earliest_expiry_ms);
 void qihse_kv_foreach(qihse_kv_store_t* store, qihse_kv_iter_cb cb, void* user_data);
 
 /* Metadata-carrying enumeration.  The classification and SCI are read from

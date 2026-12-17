@@ -31,9 +31,39 @@ from cryptography.hazmat.primitives import hashes         # noqa: E402
 from qihse.browser.slots import keyslot, crc16, hash_tag  # noqa: E402
 from qihse.browser import actions as actions_mod          # noqa: E402
 from qihse.browser.fleet import NodeSpec, SessionFleet    # noqa: E402
+from qihse.browser.bridge import BridgeHandler            # noqa: E402
 from qihse.browser.webauthn import (                      # noqa: E402
     RelyingParty, CredentialStore, WebAuthnError, b64u,
 )
+
+
+def test_cluster_owners_use_the_returned_topology():
+    from types import SimpleNamespace
+
+    class Fleet:
+        def __init__(self):
+            self.reads = 0
+
+        def topology(self):
+            self.reads += 1
+            return {"nodes_text": [], "error": None, "slots": [
+                {"owner_addr": "HOST:7000", "count": 2},
+                {"owner_addr": "host:7000", "count": 3},
+            ]}
+
+        def slot_owners(self):
+            raise AssertionError("second native SLOTS read")
+
+    fleet = Fleet()
+    handler = object.__new__(BridgeHandler)
+    handler.path = "/api/cluster"
+    handler.state = SimpleNamespace(mode="operator", operator_fleet=fleet)
+    handler._json = lambda code, value: (code, value)
+    status, body = handler._route_get()
+    assert status == 200
+    assert body["owners"] == {"host:7000": 5}
+    assert fleet.reads == 1
+
 
 PASS = 0
 

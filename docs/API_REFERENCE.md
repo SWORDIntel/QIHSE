@@ -68,15 +68,15 @@ above):
 
 | Header | Declared | Exported |
 |---|---|---|
-| `include/qihse_federation.h` | 125 | 125 |
+| `include/qihse_federation.h` | 128 | 128 |
 | `include/qihse_federation_mtls.h` | 11 | 11 |
 | `include/qihse_federation_repl.h` | 13 | 13 |
-| `include/qihse_federation_transport.h` | 16 | 16 |
+| `include/qihse_federation_transport.h` | 18 | 18 |
 | `include/qihse_federation_rejoin.h` | 6 | 6 |
 | `include/qihse_operations.h` | 23 | 23 |
 | `include/qihse_backup.h` | 17 | 17 |
 | `include/qihse_shared_backup.h` | 3 | 3 |
-| `include/qihse_kv_store.h` | 163 | 160 (3 `static inline`) |
+| `include/qihse_kv_store.h` | 165 | 162 (3 `static inline`) |
 | `include/qihse_auth.h` | 52 | 52 |
 
 ### Native upgrade surfaces — current-source contracts
@@ -268,9 +268,14 @@ Event journal (`federation` topic, SHA-384 hash chain):
 | `qihse_federation_journal_t* qihse_federation_journal_open(const char* log_directory, qihse_es_durability_t durability)` | Open the journal backed by `qihse_event_stream`. | `NULL` |
 | `void qihse_federation_journal_destroy(qihse_federation_journal_t* journal)` | Release the journal. | n/a |
 | `uint64_t qihse_federation_journal_append(qihse_federation_journal_t* journal, const qihse_federation_mutation_t* mutation, const char* event_type, const char* resource_id, const uint8_t* payload, size_t payload_len, qihse_federation_event_t* out_event)` | Append an event; ticks a zero HLC, mints a nil event id, extends the hash chain. | `0` (note: offset `0` is not a valid append result) |
+| `bool qihse_federation_journal_append_idempotent(qihse_federation_journal_t* journal, const qihse_user_t* user, uint16_t classification, uint16_t sci, const qihse_federation_mutation_t* mutation, const char* event_type, const char* resource_id, const uint8_t* payload, size_t payload_len, qihse_es_batch_result_t* receipt)` | Authenticated, durable explicit-ID append to the separate `federation-idempotent` V2 scope; same-content retry returns the stored offset, which may be zero. Does not extend the legacy journal or grant read authority. | `false` (receipt unchanged) on denial, conflict, invalid input or durability `NONE` |
+| `bool qihse_federation_journal_append_hax_idempotent(qihse_federation_journal_t* journal, const qihse_user_t* user, uint16_t classification, uint16_t sci, const qihse_federation_mutation_t* mutation, const char* event_type, const char* resource_id, const uint8_t* payload, size_t payload_len, qihse_es_batch_result_t* receipt)` | Same local durable receipt as explicit-ID append, but additionally requires system-domain `TELEMETRY_WRITE` and (for analysts) an operator-granted reserved object ACL; restricts type and request UUID-bound resource. The grant can be revoked without granting general Federation write. | `false`; receipt unchanged |
+| `bool qihse_federation_journal_read_idempotent(qihse_federation_journal_t* journal, const qihse_user_t* user, uint16_t classification, uint16_t sci, uint64_t* cursor, qihse_es_read_record_t* records, size_t capacity, size_t max_payload_bytes, size_t* out_count)` | Authenticated `FEDERATION_READ` V2 scoped batch read; the cursor starts at zero or an exact record boundary, advances past returned records and is unchanged for an empty page. Caller frees returned records with `qihse_event_stream_batch_free`. | `false` for denied, unavailable or invalid cursor/budget; no protected payload returned |
 | `uint64_t qihse_federation_journal_replay(qihse_federation_journal_t* journal, uint64_t from_cursor, qihse_federation_journal_cb cb, void* user_data)` | Replay from a cursor (`0` = beginning); callback returns `false` to stop. | `0` |
 | `uint64_t qihse_federation_journal_replay_window(qihse_federation_journal_t* journal, uint64_t from_cursor, uint64_t max_events, qihse_federation_journal_cb cb, void* user_data, uint64_t* out_cursor)` | Bounded replay that reports where to resume; `out_cursor` is unchanged when nothing was delivered, which is what makes a failed round retryable. | `0` |
 | `uint64_t qihse_federation_journal_length(qihse_federation_journal_t* journal)` | Offset of the next append. | `0` |
+
+The additive RESP reader `FEDERATION EVENT.REPLAY.DURABLE <classification> <sci> <cursor> <max_records>` returns `[<next-cursor-decimal-bulk>, [<opaque-binary-envelope-bulk>...]]`. Start at cursor `0` and pass back the returned cursor for the same tenant/classification/SCI; it is a V2 byte boundary, not a legacy `EVENT.REPLAY` offset. `max_records` is 1–16, and the page holds at most 64 KiB of serialized envelope payloads (not decoded events). An empty page returns the supplied cursor and an empty inner array; an invalid boundary or a first record exceeding 64 KiB is an error, not EOF. The handler requires an authenticated system-domain principal with `FEDERATION_READ` and label clearance/SCI, and excludes the KEYSTONE index identity. Legacy replay and watches do not inherit these per-record protections; neither this reader nor the durable append is deployed or cut over to HAX by this source-only contract. See [explicit-ID append contract](architecture/federation_durable_explicit_id_append.md).
 
 Resumable watches:
 
@@ -717,6 +722,8 @@ would silently truncate.
 | `qihse_fed_tls_session_t* qihse_federation_listener_accept(qihse_fed_listener_t* listener, int timeout_ms, qihse_peer_verdict_t* out_verdict)` | Accept one connection and complete the handshake. A timeout is not an error and leaves the listener usable. | `NULL` on timeout or refusal; `out_verdict` distinguishes the two |
 | `qihse_fed_tls_session_t* qihse_federation_tls_connect_to(qihse_fed_tls_server_t* server, const char* host, uint16_t port, int timeout_ms, qihse_peer_verdict_t* out_verdict)` | Connect and handshake as a client. | `NULL`. Note the TLS 1.3 asymmetry documented in the header: a completed client handshake means "I verified the peer", **not** "the peer accepted me" |
 | `bool qihse_federation_tls_session_peer_gone(qihse_fed_tls_session_t* session, int timeout_ms)` | True if the peer sent a fatal alert or closed. This is the reliable post-handshake refusal check. | `false` if the peer is still there |
+| `qihse_fed_frame_result_t qihse_federation_tls_control_write(qihse_fed_tls_session_t* session, const uint8_t* frame, size_t length, int timeout_ms)` | Send one QMSC v1 frame (92-byte header, at most 16 KiB payload) on the same verified TLS session after current-trust recheck; exclusive session I/O, TLS frame deadline 1–10000 ms (synchronous trust-store checks may take longer). | `OK`, `CLOSED`, `TIMEOUT`, `INVALID`, `UNTRUSTED` or `IO_ERROR`; discard session on failure |
+| `qihse_fed_frame_result_t qihse_federation_tls_control_read(qihse_fed_tls_session_t* session, uint8_t* frame, size_t capacity, size_t* out_length, int timeout_ms)` | Read one bounded QMSC v1 frame with current-trust checks before and after reading; require `capacity >= QIHSE_FED_CONTROL_MAX_FRAME`; validate sender/receiver/challenge against verified TLS identity in the Rust control layer. | Same result enum; `out_length=0` on failure |
 | `qihse_repl_transport_ops_t qihse_federation_tls_transport_ops(qihse_fed_tls_session_t* session)` | Transport ops bound to a verified session; `peer_fingerprint` always succeeds by construction. | n/a |
 
 `QIHSE_FED_TLS_HANDSHAKE_TIMEOUT_SEC` is 10.
@@ -750,6 +757,7 @@ intentionally restricted to unclassified data.
 | `bool qihse_kv_set_user(qihse_kv_store_t* store, const char* key, const char* value, uint16_t classification, uint16_t sci_compartment, qihse_user_t* user)` | Classified/SCI-capable write with an explicit authenticated user. | `false` (denied or storage failure) |
 | `bool qihse_kv_set_batch_durable_user(qihse_kv_store_t* store, const qihse_kv_batch_set_record_t* records, size_t count, qihse_user_t* user)` | WAL-preserving durable SET batch under one store write lock. Preflights every incoming and existing label, rejects duplicate keys, empty/oversized batches, bulk mode, replica read-only and recovery-pending state. Success performs one checked `fflush` and exactly one checked `fdatasync`, without memtable rotation. It is not transactional: after mutation starts, failure may leave a recoverable WAL prefix and fences all data operations on that handle until authenticated reopen. | `false`; preflight refusal leaves store state unchanged |
 | `char* qihse_kv_get_user(qihse_kv_store_t* store, const char* key, qihse_user_t* user)` | Read with authorization. Caller frees the result. | `NULL` |
+| `qihse_kv_bounded_result_t qihse_kv_get_bounded_user(qihse_kv_store_t* store, const char* key, qihse_user_t* user, size_t max_value_len, char** out_value)` | Authenticated read capped before value materialization; caller frees `*out_value` only on `QIHSE_KV_BOUNDED_OK`. `NULL` user reads public data only; denied/missing/expired share `MISS`, oversized authorized values return `OVERSIZE`, and index/I/O failures return `ERROR`. | `QIHSE_KV_BOUNDED_ERROR` |
 | `char* qihse_kv_get(qihse_kv_store_t* store, const char* key)` | Inline wrapper: `qihse_kv_get_user(store, key, NULL)`. | `NULL` |
 | `bool qihse_kv_del_user(...)`, `bool qihse_kv_del(...)` | Delete with/without authorization. | `false` |
 | `bool qihse_kv_exists_user(...)`, `bool qihse_kv_exists(...)` | Existence with/without authorization. | `false` |
@@ -764,7 +772,8 @@ intentionally restricted to unclassified data.
 | `int qihse_kv_save(...)`, `int qihse_kv_load(...)` | Legacy forms that run as NULL/unclassified and therefore cannot export or import classified records. | non-zero |
 | `void qihse_kv_bulk_load_begin(qihse_kv_store_t* store)` / `void qihse_kv_bulk_load_end(...)` | Disable WAL buffering and automatic flush during a bulk load. Authorization rules remain in force. | n/a |
 | `bool qihse_kv_foreach_user(qihse_kv_store_t* store, qihse_user_t* user, qihse_kv_iter_cb cb, void* user_data)` | Authorization-aware enumeration; callback returns `false` to stop. | `false` on compaction/storage failure |
-| `bool qihse_kv_foreach_key_user(qihse_kv_store_t* store, qihse_user_t* user, qihse_kv_key_iter_cb cb, void* user_data)` | Key-only authorization-aware enumeration over the in-memory memtable trie and `sst_meta` index without reading or decompressing SSTable values on disk. Used by RESP `KEYS` / `SCAN` (`qihse_resp_keys_collect`, which falls back to `qihse_kv_foreach_prefix_user` on the literal prefix before any glob metacharacter or `qihse_kv_foreach_user` when `sst_meta` is degraded or the session uses synthetic peer claims) and by slot reclamation (`qihse_cluster_reclaim_step`). | `false` when `user` is `NULL`/inactive or `sst_meta` is degraded |
+| `bool qihse_kv_foreach_key_user(qihse_kv_store_t* store, qihse_user_t* user, qihse_kv_key_iter_cb cb, void* user_data)` | Key-only authorization-aware enumeration over the in-memory memtable trie and `sst_meta` index without reading or decompressing SSTable values on disk. Used by RESP `KEYS` (`qihse_resp_keys_collect`, which has legacy prefix/value fallbacks), the new fail-closed SCAN iterator, and slot reclamation (`qihse_cluster_reclaim_step`). | `false` when `user` is `NULL`/inactive or `sst_meta` is degraded |
+| `bool qihse_kv_foreach_key_expiry_user(qihse_kv_store_t* store, qihse_user_t* user, qihse_kv_key_iter_cb cb, void* user_data, uint64_t* earliest_expiry_ms)` | Same authorized key-only enumeration; returns the earliest unexpired visible key TTL (Unix milliseconds) under the KV read lock, zero if none. A changed store sequence/epoch or elapsed TTL invalidates SCAN continuation. | `false` for unavailable/denied iterator |
 | `bool qihse_kv_foreach_prefix_user(qihse_kv_store_t* store, const char* prefix, qihse_user_t* user, qihse_kv_iter_cb cb, void* user_data)` | Match the key prefix **before** applying the caller's normal classification/SCI authorization and invoking the callback. Unrelated classified rows do not generate access-grant audit events or reach the callback. A `NULL` principal can receive only unclassified rows. For a nonempty prefix, the native path scans in-memory keys and SST index metadata, then reads only matching SST values by indexed file offset; it does not yet provide an ordered key-prefix seek. Python `KVStore.foreach_prefix`, `keys(prefix)`, `items(prefix)`, and `iteritems(prefix)` require this native symbol for a non-`None` prefix and do not fall back to a full authorized enumeration. | `false` on invalid arguments or compaction/storage failure |
 | `void qihse_kv_foreach(qihse_kv_store_t* store, qihse_kv_iter_cb cb, void* user_data)` | Context-free enumeration. | n/a |
 | `size_t qihse_kv_clear_user(...)`, `size_t qihse_kv_clear(...)` | Clear entries; returns the number removed. | `0` |
@@ -777,6 +786,16 @@ intentionally restricted to unclassified data.
 | `qihse_kv_directeye_feed_read_user(...)` | Read a bounded tenant/clearance/SCI-filtered page for a provisioned read-only index identity. | `false` |
 | `qihse_kv_directeye_feed_ack_user(...)` | Persist that index identity's monotonic ACK after the consumer has durably published. | `false` |
 | `qihse_kv_directeye_feed_events_free(...)` | Free a feed page and its event JSON. | n/a |
+
+RESP `SCAN 0 [MATCH glob] [COUNT n]` uses the authenticated session's principal through `qihse_kv_foreach_key_expiry_user` (the same key-only ACL iterator, with earliest visible TTL returned under its read lock); it returns lexically ordered pages of at most 4096 visible keys, including keys beyond the old one-page cap. A nonzero decimal cursor is a 63-bit random, one-use token bound to that connection, principal, pattern, count, and store instance/sequence/epoch. Explicit continuation `MATCH`/`COUNT` must match the cursor's original pattern/page size; duplicate options are rejected. Continue on the same connection (`SCAN <cursor>`); restart at `0` after invalidation, identity change, cursor expiry (60 seconds), any visible key's TTL expiry, or a server error. Each page scans at most one million authorized keys; exceeding this work ceiling fails explicitly rather than reporting completion. The in-process single-command executor can serve a complete first page but rejects a partial page because it cannot hold a continuation. `KEYS` remains a capped single reply, not a paginated export.
+
+RESP `HSCAN hash 0 [COUNT n]` reads hash fields through the authenticated key-only iterator and bounded KV point reads; it does not materialize the entire hash like `HGETALL`. It returns `*2` containing a decimal continuation token and an alternating field/value array, ordered lexically, with 0–64 fields per page (default cap 64) and at most 64 KiB on the wire, including RESP framing reserves. Hash key and field names are limited to 1024 bytes; a single too-large authorized field is refused, not truncated. Each nonzero token is one-use, bound to the connection, principal, hash key and page size, and invalidated by any store mutation, visible expiry, reauthentication or 60-second timeout; restart at zero. The legacy 1-million-key scan work ceiling applies. This is a RESP-only contract (no HTTP route or new SDK ABI); `HGETALL`, set, sorted-set and list preview ceilings are unchanged.
+
+RESP `SSCAN set 0 [COUNT n]` is an experimental, authenticated set-member pager. Its `*2` reply is `[decimal cursor, [member...]]`, lexically ordered with at most 64 members and at most 64 KiB including framing. Set key and member names are limited to 1024 bytes; an authorized oversized member or more than one million visited authorized keys fails closed. It uses the principal-bound KV key/expiry iterator, not `SMEMBERS` or a materialized value scan, so classified, SCI-restricted and foreign-tenant members are not disclosed. Continuation is a random one-use token scoped to the persistent connection, principal, set key, count, store instance/sequence/epoch and 60-second deadline. `SCAN`, `HSCAN`, `SSCAN` and `ZSCAN` tokens are mutually incompatible; re-AUTH, mutation or expiry invalidates continuation. Restart at `0` after invalidation. No SDK or HTTP entry point is added.
+
+RESP `ZSCAN key cursor [COUNT n]` is an authenticated native sorted-set pager returning `[decimal cursor, [member, score, ...]]` in **lexicographic member order**, not score-rank order (`ZRANGE` remains the score-ranked read). Its default and maximum page is 64 member/score pairs and 64 KiB including RESP framing; collection keys and member names are limited to 1024 bytes and score text to 64 bytes. Scores must parse as finite numbers. The key-only principal/expiry iterator selects visible member records before bounded score point reads (`qihse_kv_get_bounded_user`); classified, SCI-restricted and foreign-tenant records are never returned. Like `HSCAN`/`SSCAN`, its random one-use cursor is scoped to the persistent connection, operation, key, principal, count, store instance/projection/sequence and earliest visible expiry; `AUTH` and mutation invalidate it. More than one million visited authorized keys or an oversized visible member/score fails closed, without a partial response. A new `0` starts over.
+
+RESP `LSCAN key cursor [COUNT n]` is experimental, authenticated positional list pagination, not large-list parity or an unbounded `LRANGE`. It returns `[decimal cursor, [element...]]` in stored order, at most 64 elements and 64 KiB framed per page (default COUNT 64). Only serialized lists up to 1 MiB and 1024 elements are supported; larger lists return `ERR LSCAN list too large`, and an element too large for a single framed page returns `ERR LSCAN element too large`, without a partial success. The serialized `__list__:key` value is retrieved only through `qihse_kv_get_bounded_user`, which enforces its authoritative whole-list clearance/SCI label before copying the bounded value; no per-element labels exist. The one-use random cursor binds the connection, principal, list key, effective count, store instance/projection and 60-second lifetime; mutation, re-AUTH, cross-key, cross-command, replay or expiry invalidates it. Clients must restart at cursor `0` after invalidation; no stored-data migration is needed. Rebuild the engine (`make -j 30 libqihse.so`) and any native clients against its matched SDK export before use.
 
 ### DIRECTEYE durable canonical/outbox APIs
 
@@ -1793,6 +1812,22 @@ node, trust, namespace, lease, epoch, group, watch, snapshot, schema, supply
 chain, build and security-audit command families. The Python and Rust SDKs are
 higher-level ports of the same surface — see
 [§9](#9-python-sdk--pythonqihse) and the note at the end of it.
+The Rust `ControllerClient` additionally caps each complete RESP reply at 32 MiB of
+wire bytes (`MAX_REPLY_BYTES`) and 1 Mi total nested array members (`MAX_ITEMS`).
+`ReplyTooLarge` or `TooManyReplyItems` marks the connection dead; no partial
+result is returned. The C and Python clients retain their existing per-field
+bounds. See [Rust controller reply bounds migration](RUST_CONTROLLER_REPLY_BOUNDS_MIGRATION.md)
+for client rebuild and compatibility impact.
+
+For sealed C connections, `qkp_expected_peer_node_id` optionally pins the
+canonical server label and requires `qkp_expected_peer_dsa_pub_path` to pin its
+ML-DSA public key. These fields apply only with `qkp_identity_dir`; they do not
+upgrade a cleartext connection. A missing or mismatched required pin fails
+before AUTH and releases the negotiated session. The two added config fields
+change the C struct ABI: regenerate matched SDK exports and rebuild consumers
+against the same header/library pair. Stored data needs no migration. Run
+`make test-controller-qkp` for C, Python and Rust pin/authorization coverage;
+the C negative case also asserts negotiated-session cleanup.
 
 ### 8.11 Incremental export — `include/qihse_export.h`
 
@@ -2231,13 +2266,13 @@ actually depends on.
 ### 10.1 The `FEDERATION.*` command surface
 
 `FEDERATION.*` is restricted to the system tenant; a tenant principal receives
-`NOPERM`. The following 79 subcommands are dispatched by
+`NOPERM`. The following 80 subcommands are dispatched by
 `qihse_resp_handle_federation()` (static) in `src/spinnaker/qihse_resp_engine.c` and were
 enumerated from that function, not from a design document:
 
 ```
 STATUS  STATE
-NS.REGISTER  NS.UNREGISTER  NS.LIST  NS.WRITABLE
+NS.REGISTER  NS.UNREGISTER  NS.LIST  NS.PAGE  NS.WRITABLE
 EVENT.APPEND  EVENT.REPLAY  EVENT.LENGTH
 WATCH.OPEN  WATCH.NEXT  WATCH.ACK  WATCH.RESUME
 OBJECT.CAS  OBJECT.GET
@@ -2262,6 +2297,20 @@ SNAPSHOT.CREATE  SNAPSHOT.SHOW  SNAPSHOT.VERIFY
 REJOIN.STEPS  REJOIN.STATUS
 METRICS
 ```
+
+`FEDERATION NS.PAGE <cursor> [COUNT <n>]` is a separate, authenticated namespace
+continuation; it does not change `NS.LIST`. The RESP result is
+`[decimal_cursor, [name, consistency, authority_uuid, local_authority, ...]]`
+with four flat fields per namespace. Start at `0`; `0` in the reply ends the
+page chain. `COUNT` is 1–64 (default 64), and a continuation must retain its
+original count. Names are lexical; only authorized `fedns:` key metadata is
+scanned before at most 64 bounded (128-byte) value reads. Visible malformed or
+oversized registry values refuse the entire page, without partial output.
+Cursors are random, one-use, session/principal/permission/count/store-bound,
+expire after 60 seconds, and invalidate after a store change, an earliest key
+expiry, or reauthentication. A page is bounded to 64 entries and under 64 KiB
+of RESP framing; metadata work is capped at one million authorized keys per
+page. This is a bounded per-seed page, **not** a fleet-wide namespace census.
 
 `FEDERATION.METRICS` renders the label-bounded metric set; `FEDERATION.REJOIN.STEPS`
 returns the ordered reconciliation sequence; `FEDERATION.STATUS` returns the
@@ -2610,8 +2659,8 @@ the gold pack (`make test-gold`).
 | `qihse_federation_ingest_*` | `qihse_federation_ingest.h` | The §5.2 consumer contract: `boot(C)` exact-cursor snapshot handshake, snapshot-seeded generation gates, event-id dedup ring, tombstone lifecycle reset, at-least-once/idempotent apply, fail-closed checkpoints. | `make test-federation-ingest` |
 | Controller QKP config (`qkp_*` fields) | `qihse_controller.h` | The C controller performs the CNSA 2.0 handshake at connect and runs sealed frames on both I/O paths — cleartext is never used; a failed handshake fails the connect. | `make test-controller-qkp` |
 | `Controller(qkp_identity_dir=…)` / `python/qihse/qkp.py` | `python/qihse/controller.py` | Python SDK over QKP1: ctypes bindings drive the library handshake on the caller's fd (the library is the only crypto); sealed-socket shim keeps the bounded parser unchanged. | `make test-controller-qkp` (Python 3/3) |
-| `INTROSPECTION.QKP / .BUS / .CRL / .RECORD.META` | RESP engine | System-domain-gated operator observability: QKP rollout counters, bus traffic counters incl. signed-ops verdicts, CRL snapshot state, and per-record classification/SCI/expiry/flags via a metadata-only KV getter with the IDENTICAL clearance gate as value reads (miss/expired/not-cleared indistinguishable — no classification oracle). | `make test-browser` (36 checks) |
-| `qihse_kv_meta_user()` + `qihse_kv_record_meta_t` | `qihse_kv_store.h` | The metadata-only getter behind RECORD.META. | `make test-browser` |
+| `INTROSPECTION.QKP / .BUS / .CRL / .RECORD.META` | RESP engine | System-domain-gated operator observability: QKP rollout counters, bus traffic counters incl. signed-ops verdicts, CRL snapshot state, and per-record classification/SCI/expiry/flags via a KV getter returning only metadata with the IDENTICAL clearance gate as value reads (miss/expired/not-cleared indistinguishable — no classification oracle; authorized values are still materialized internally). | `make test-browser` (36 checks) |
+| `qihse_kv_meta_user()` + `qihse_kv_record_meta_t` | `qihse_kv_store.h` | The metadata-returning getter behind RECORD.META; authorization precedes guarded payload reads, but authorized values are still internally materialized. | `make test-browser` |
 | `KEYSTONE.FEED.OPEN [prefix] [cursor]` | RESP engine | The §5.1 snapshot-bootstrap handshake in one round trip; the cursor is an END-of-record position from STATUS/ACK (positional grammar — a lone cursor argument would be read as a prefix filter). | `make test-keystone-feed-wire` |
 | `Controller.keystone_feed_open()` → `KeystoneFeed`/`FeedEvent`/`FeedStatus` | `python/qihse/controller.py` | Typed Python access to the 16-field §4 change-feed envelope with ack/resume/status. | `make test-keystone-feed-wire` (15 checks) |
 | `qihse_backend_busy_microseconds_total{backend}` | RESP engine telemetry | Cumulative wall time each engine backend spends inside command dispatch (atomic u64 µs at the same chokepoint as backend_queries_total) — utilization is busy time, not dispatch share. | `gold_backend_busy` in the gold pack |

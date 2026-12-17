@@ -179,8 +179,9 @@ tools/test_i2p_qkp_diag
 # AIMEM test runtime data dirs (WAL, sstable, integrity chain, audit log)
 /aimem_*/
 
-# compiled test fixture (source: tests/qihse_browser_fixture.c)
+# compiled test fixtures (sources use the same basename with .c)
 /tests/qihse_browser_fixture
+/tests/rust_controller_qkp_fixture
 
 # Serena agent tool state
 .serena/

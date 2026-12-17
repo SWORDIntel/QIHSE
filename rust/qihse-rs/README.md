@@ -141,6 +141,20 @@ let nodes = client.node_list()?; // Reply::Array of [uuid, trust_state, kind]
 `Credentials::Unauthenticated` connects without an `AUTH` round-trip; what
 such a session may do is entirely the server's decision.
 
+For sealed QKP1, set `config.qkp = Some(QkpClientConfig { identity_dir,
+trusted_pubs, node_id, peer_pin })` before connecting. `identity_dir` contains
+`qihse_dsa_key.pem` from `qihse_keygen`; `trusted_pubs` are ML-DSA public PEM
+trust anchors. `peer_pin: Some((signed_server_label, public_pem))` additionally
+requires an exact server label/key pair after the engine's handshake and
+before AUTH; use `None` only when trusting all configured signing anchors is
+intended. Any QKP rejection drops the connection without sending cleartext
+credentials or RESP. Use the matched `libqihse.so` and rebuild the Rust client
+with `cargo build --locked --manifest-path rust/qihse-rs/Cargo.toml --features
+python-port --bin qihse-browser`; stored data needs no migration. The CLI
+exposes `--qkp-identity-dir`, repeated `--qkp-trusted-pub`, `--qkp-node-id`,
+and paired `--qkp-peer-node-id`/`--qkp-peer-pub` for dump and bridge modes.
+The one configured peer pin applies to all explicitly seeded nodes.
+
 ### Bounded decoder
 
 Replies are decoded with the C client's hard caps, so a hostile or corrupt
@@ -214,14 +228,20 @@ make test-rust-browser-unit   # hermetic: scripted fleets, loopback RESP mock, s
 make test-rust-browser        # invariant 3: the C fixture drives the Rust bridge against the real engine
 ```
 
-Known pre-existing failures in a plain `cargo test --lib` on this host, both
-reproduced on a clean export of `HEAD` before the browser port and unrelated to
-this crate's hand-written code: the bindgen layout assertion
-`ffi::bindgen_test_layout__IO_FILE` (bindgen 0.69 emits an opaque `_IO_FILE`;
-size 1 vs 216) and the native in-module `tests::test_kv_store`, which aborts
-because the audit writer is not initialized in a bare test process. No
-Makefile lane runs them; `test-rust-browser-unit` filters `--lib` to
-`python_browser::`.
+The bare-Cargo historical failures were fixed in the crate harness: bindgen
+excludes glibc's opaque `_IO_FILE` from layout tests while retaining QIHSE ABI
+layout tests, and `tests::test_kv_store` initializes an authenticated operator
+before testing classified storage and context-free denial. The crate unit tests
+create a fresh private directory under `target/audit-tests` before process-global
+auth initialization, so direct native-linked Cargo tests do not read or alter a
+stale checkout audit chain. Other test binaries have their own isolated state;
+if overriding `QIHSE_DATA_DIR`, provide a private, writable, dedicated directory.
+Regenerate bindings and
+rebuild Rust consumers with
+`cargo build --locked --offline --manifest-path rust/qihse-rs/Cargo.toml`;
+the private `FILE` placeholder changes type, not
+native ABI, and stored data needs no migration. The Makefile browser-unit lane
+still filters `--lib` to `python_browser::`.
 
 ## Opt-in Python SDK port (partial)
 
@@ -249,7 +269,7 @@ with port status:
 | `FTSIndex`, `FTSResult` | partial native-backed | Python handle/context-manager interface absent |
 | `MultimodalFusion`, `FusionResult` | **missing** | No Rust-side approximation of native fusion |
 | `Controller`, `Reply`, `Watch`, `ControllerError`, `ControllerServerError` | partial (`controller` SDK) | error class and Python method parity not verified |
-| `AIMEMClient`, `Scope`, `MemoryHit`, `DurableReceipt`, `KnowledgeVersion`, `KnowledgeRelation`, `KnowledgeProvenance`, `ExtendedKnowledgeVersion`, `DocumentSourceRef`, `Handoff`, `QueryHit`, `RecallMode` | first four and `RecallMode` partial (`python_remote`) | `KnowledgeVersion`, `KnowledgeRelation`, `KnowledgeProvenance`, `ExtendedKnowledgeVersion`, `DocumentSourceRef`, `Handoff`, `QueryHit` missing; remaining methods unverified; remote QKP/pinned peers unsupported by plaintext controller transport |
+| `AIMEMClient`, `Scope`, `MemoryHit`, `DurableReceipt`, `KnowledgeVersion`, `KnowledgeRelation`, `KnowledgeProvenance`, `ExtendedKnowledgeVersion`, `DocumentSourceRef`, `Handoff`, `QueryHit`, `RecallMode` | first four and `RecallMode` partial (`python_remote`) | `KnowledgeVersion`, `KnowledgeRelation`, `KnowledgeProvenance`, `ExtendedKnowledgeVersion`, `DocumentSourceRef`, `Handoff`, `QueryHit` missing; remaining remote methods unverified; controller supports engine-backed QKP and optional signed server peer pin |
 | `get_fleet_telemetry`, `collect_local_telemetry`, `publish_telemetry` | **missing** | Only `parse_ipmi`/`ThermalTelemetry` calculation exists; no CSV/IPMI process execution, fleet deadlines, JSON, TLS RESP publishing, or daemon |
 
 `python/qihse/uwp.py` also defines a **non-`__all__`** `UWPClient`
@@ -275,7 +295,15 @@ with the `qihse-browser` binary:
 | `actions.py` | `actions.rs` | complete: the ten built-ins, validated `--extra-actions` loader, canonical-command binding, dispatch with authoritative-refusal semantics |
 | `webauthn.py` | `webauthn.rs` | complete: ES256-only relying party, single-use purpose-bound challenges, sign-count clone detection, 0600 public-key store (file layout byte-compatible with Python) |
 | `bridge.py` | `http.rs` + `bridge.rs` | complete: loopback-only HTTP/1.1 bridge, operator-context and login modes, CSRF, login rate limiting, bounded threads/bodies, every GET/POST route, static dashboard serving |
-| `__main__.py`, `dump.py` | `src/bin/qihse_browser.rs` | `qihse-browser`: same flags and exit codes, `--dump` headless modes |
+| `__main__.py`, `dump.py` | `src/bin/qihse_browser.rs` | `qihse-browser`: legacy bridge and `--dump` headless modes |
+
+In legacy operator and dump modes, an empty `--password` falls back to a
+nonempty `QIHSE_OPERATOR_PASSWORD`, as in Python. With neither credential,
+dump exits 2 and operator startup refuses to serve; `--api-v1` continues to
+reject explicit `--password` and ignores ambient operator credentials. Rebuild
+the Rust browser with `cargo build --locked --manifest-path
+rust/qihse-rs/Cargo.toml --features python-port --bin qihse-browser`;
+stored data needs no migration and Python's launcher remains unchanged.
 
 Gates: `make test-rust-browser-unit` (47 hermetic tests) and
 `make test-rust-browser` (AGENTS.md invariant 3: the C browser fixture —
@@ -290,6 +318,32 @@ independent real-engine authorization gate is `make test-rust-api`. The v1-only
 listener refuses legacy routes, ambient operator context and password-only
 login; unsupported key reads remain 501 until bounded authenticated retrieval
 passes the negative gate.
+
+Legacy `/api/federation/rejoin` requires `FEDERATION REJOIN.STATUS` to succeed
+before reading `REJOIN.STEPS`, matching Python: a status refusal returns the
+server's typed class inside HTTP 200 `{"error": …}` with no steps read; a
+steps refusal after a successful status remains `steps_error`. Both commands
+use the logged-in principal's seeded RESP fleet. This changes only the legacy
+error response (previously `status_error` plus a steps attempt); clients that
+consume `status_error` for this route should consume `error` instead. Rebuild
+the Rust browser with `cargo build --manifest-path rust/qihse-rs/Cargo.toml
+--features python-port --bin qihse-browser`; stored data needs no migration.
+`/api/v1/federation/rejoin` remains `501 UNSUPPORTED`; fleet telemetry remains
+unported and no listener cutover is made.
+
+Legacy trust (`NODE.LIST`, max 100), federation/cluster groups (`GROUP.LIST`,
+max 50) now return `truncated` when the authenticated source lists more than
+the displayed entries, retain their per-item `show_error`/`status_error`, and
+reject a non-array list rather than reporting empty success. Legacy leases
+include `node_errors` when an authenticated seeded key enumeration fails;
+`truncated` alone does not prove that all seeds answered. These additive legacy
+fields do not modify frozen `/api/v1`; rebuild with the command above and
+update consumers that require completeness to check them. Stored data needs
+no migration. No route-complete typed-v2 parity or serving cutover is claimed:
+`EVENT.REPLAY` in `src/spinnaker/qihse_resp_engine.c` accepts only a cursor
+and emits the entire remainder, so legacy `/api/journal?count=` is **not** a
+bounded page. Python and the .NET server remain in place pending approved
+route contracts and real principal-bound negative/integration evidence.
 
 Deliberate differences from the Python bridge:
 
@@ -314,10 +368,12 @@ Deliberate differences from the Python bridge:
   are closed after 5 s, so a few dashboard tabs cannot starve the bridge.
   Python sets no handler timeout and blocks unbounded on its 16-thread
   semaphore.
-* `/api/thermal` answers `501 UNSUPPORTED`: fleet telemetry is not ported.
-* QKP sealed transport (`--qkp-identity-dir`, `--qkp-trusted-pub`) is refused
-  explicitly at startup; `python -m qihse.browser` remains the client for
-  `--pqc-require` nodes.
+* Login-mode legacy `/api/thermal` and `/api/fleet/thermal` read the caller's
+  authenticated, explicitly mapped RESP seeds (`--thermal-node LABEL=HOST:PORT`);
+  see [shape, denied/missing ambiguity and upgrade](../../docs/RUST_THERMAL_LEGACY_MIGRATION.md).
+  The dedicated `/api/v1` thermal routes remain `501 UNSUPPORTED`.
+* QKP-required seeds need the configured sealed transport identity and trust
+  (`--qkp-identity-dir`, `--qkp-trusted-pub`); no plaintext fallback is used.
 * The QHBO/QHBD journal marker applies only to object entries in both bridges;
   the engine emits JSON-text entries, so it stays inert.
 

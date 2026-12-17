@@ -1,10 +1,10 @@
-//! Pure-`std` controller client for the QIHSE federation surface
+//! Controller client for the QIHSE federation surface
 //! (CITADEL v3 §25 — the Rust half of the controller SDK).
 //!
-//! This module is a synchronous RESP client over [`std::net::TcpStream`] with
+//! This module is a synchronous RESP client over cleartext or engine-backed QKP1 with
 //! named wrappers mirroring the C reference client
 //! (`include/qihse_controller.h` / `src/controller/qihse_controller.c`):
-//! no FFI, no `unsafe`, no async runtime, and no dependencies beyond `std`.
+//! no async runtime; QKP1 uses the engine's authenticated C transport.
 //!
 //! # Authority model
 //!
@@ -23,7 +23,9 @@
 //! | Bound          | Default          | Violation                             |
 //! |----------------|------------------|---------------------------------------|
 //! | bulk payload   | [`MAX_BULK`] 16 MiB | [`ControllerError::OversizedBulk`] |
+//! | reply wire bytes | [`MAX_REPLY_BYTES`] 32 MiB | [`ControllerError::ReplyTooLarge`] |
 //! | array items    | [`MAX_ITEMS`] 1 Mi items | [`ControllerError::TooManyItems`] |
+//! | total nested items | [`MAX_ITEMS`] 1 Mi items | [`ControllerError::TooManyReplyItems`] |
 //! | nesting depth  | [`MAX_DEPTH`] 32 | [`ControllerError::TooDeep`]          |
 //!
 //! Outbound commands whose encoded size would exceed [`MAX_BULK`] are rejected
@@ -38,6 +40,7 @@
 //! watch after a reconnect and rewinds it to the last acked cursor, giving
 //! at-least-once delivery across connection loss.
 
+use crate::qkp::{QkpClientConfig, QkpStream};
 use std::fmt;
 use std::io::{self, ErrorKind, Read, Write};
 use std::net::{TcpStream, ToSocketAddrs};
@@ -48,6 +51,8 @@ pub const MAX_BULK: usize = 16 * 1024 * 1024;
 /// Hard cap on the number of items in one reply array (1 Mi), mirroring
 /// `QIHSE_CTRL_MAX_ITEMS`.
 pub const MAX_ITEMS: usize = 1 << 20;
+/// Hard cap on the aggregate RESP wire bytes in one reply (32 MiB).
+pub const MAX_REPLY_BYTES: usize = 32 * 1024 * 1024;
 /// Hard cap on reply nesting depth (32), mirroring `QIHSE_CTRL_MAX_DEPTH`.
 pub const MAX_DEPTH: usize = 32;
 /// Default socket timeout, mirroring `QIHSE_CTRL_DEFAULT_TIMEOUT_MS`.
@@ -82,18 +87,19 @@ pub enum ControllerError {
     Protocol(String),
     /// A reply declared a bulk payload larger than [`MAX_BULK`].
     OversizedBulk { declared: usize },
+    /// The aggregate wire bytes in one reply exceed [`MAX_REPLY_BYTES`].
+    ReplyTooLarge { limit: usize },
     /// A reply declared more array items than [`MAX_ITEMS`].
     TooManyItems { declared: i64 },
+    /// The total nested array members in one reply exceed [`MAX_ITEMS`].
+    TooManyReplyItems { limit: usize },
     /// A reply nested deeper than [`MAX_DEPTH`].
     TooDeep { depth: usize },
     /// An outbound command would encode to more than [`MAX_BULK`] bytes; it is
     /// rejected before anything is written and the connection stays usable.
     CommandTooLarge { bytes: usize },
     /// A typed wrapper received a reply of the wrong shape.
-    UnexpectedReply {
-        expected: &'static str,
-        got: Reply,
-    },
+    UnexpectedReply { expected: &'static str, got: Reply },
 }
 
 impl fmt::Display for ControllerError {
@@ -123,10 +129,16 @@ impl fmt::Display for ControllerError {
                 f,
                 "declared bulk length {declared} exceeds the {MAX_BULK}-byte decoder cap"
             ),
+            ControllerError::ReplyTooLarge { limit } => {
+                write!(f, "reply exceeds the {limit}-byte aggregate wire cap")
+            }
             ControllerError::TooManyItems { declared } => write!(
                 f,
                 "declared array length {declared} exceeds the {MAX_ITEMS}-item decoder cap"
             ),
+            ControllerError::TooManyReplyItems { limit } => {
+                write!(f, "reply exceeds the {limit}-item aggregate cap")
+            }
             ControllerError::TooDeep { depth } => write!(
                 f,
                 "reply nesting depth {depth} exceeds the {MAX_DEPTH}-level decoder cap"
@@ -136,7 +148,10 @@ impl fmt::Display for ControllerError {
                 "encoded command is ~{bytes} bytes, over the {MAX_BULK}-byte send cap"
             ),
             ControllerError::UnexpectedReply { expected, got } => {
-                write!(f, "unexpected reply shape: expected {expected}, got {got:?}")
+                write!(
+                    f,
+                    "unexpected reply shape: expected {expected}, got {got:?}"
+                )
             }
         }
     }
@@ -292,6 +307,8 @@ pub struct ControllerConfig {
     /// Read/write deadline for each round-trip; zero means
     /// [`DEFAULT_TIMEOUT_MS`].
     pub timeout: Duration,
+    /// Explicit sealed transport. When set, negotiation MUST succeed before AUTH.
+    pub qkp: Option<QkpClientConfig>,
 }
 
 impl ControllerConfig {
@@ -303,6 +320,7 @@ impl ControllerConfig {
             port,
             credentials,
             timeout: Duration::ZERO,
+            qkp: None,
         }
     }
 }
@@ -358,7 +376,7 @@ impl<R: Read> Wire<R> {
     /// Read one CRLF-terminated line (terminator consumed, CR stripped).
     /// Mirrors the C client's 128-byte line cap: a longer line is a protocol
     /// error, never an unbounded allocation.
-    fn read_line(&mut self) -> Result<Vec<u8>, ControllerError> {
+    fn read_line(&mut self) -> Result<(Vec<u8>, usize), ControllerError> {
         loop {
             if let Some(i) = self.buf[self.pos..self.end]
                 .iter()
@@ -369,7 +387,7 @@ impl<R: Read> Wire<R> {
                 if line.last() == Some(&b'\r') {
                     line.pop();
                 }
-                return Ok(line);
+                return Ok((line, i + 1));
             }
             if self.end - self.pos >= LINE_CAP {
                 return Err(ControllerError::Protocol(format!(
@@ -406,13 +424,36 @@ impl<R: Read> Wire<R> {
 // Decoder
 // ============================================================================
 
-/// Decode one reply with the C client's bounds. Depth is tracked so nesting
-/// past [`MAX_DEPTH`] is rejected before it can consume stack.
+/// Decode one reply with the C client's per-field bounds and a Rust-side
+/// aggregate cap. Each call starts a fresh budget, including buffered replies.
 fn parse_reply<R: Read>(w: &mut Wire<R>, depth: usize) -> Result<Reply, ControllerError> {
+    let mut remaining_bytes = MAX_REPLY_BYTES;
+    let mut remaining_items = MAX_ITEMS;
+    parse_reply_bounded(w, depth, &mut remaining_bytes, &mut remaining_items)
+}
+
+fn parse_reply_bounded<R: Read>(
+    w: &mut Wire<R>,
+    depth: usize,
+    remaining_bytes: &mut usize,
+    remaining_items: &mut usize,
+) -> Result<Reply, ControllerError> {
     if depth > MAX_DEPTH {
         return Err(ControllerError::TooDeep { depth });
     }
-    let line = w.read_line()?;
+    if depth > 0 {
+        if *remaining_items == 0 {
+            return Err(ControllerError::TooManyReplyItems { limit: MAX_ITEMS });
+        }
+        *remaining_items -= 1;
+    }
+    let (line, bytes) = w.read_line()?;
+    if bytes > *remaining_bytes {
+        return Err(ControllerError::ReplyTooLarge {
+            limit: MAX_REPLY_BYTES,
+        });
+    }
+    *remaining_bytes -= bytes;
     let (&tag, rest) = line
         .split_first()
         .ok_or_else(|| ControllerError::Protocol("empty reply line".to_string()))?;
@@ -437,6 +478,15 @@ fn parse_reply<R: Read>(w: &mut Wire<R>, depth: usize) -> Result<Reply, Controll
                     declared: len as usize,
                 });
             }
+            if (len as usize)
+                .checked_add(2)
+                .is_none_or(|n| n > *remaining_bytes)
+            {
+                return Err(ControllerError::ReplyTooLarge {
+                    limit: MAX_REPLY_BYTES,
+                });
+            }
+            *remaining_bytes -= len as usize + 2;
             let data = w.read_bytes(len as usize)?;
             let crlf = w.read_bytes(2)?;
             if crlf != b"\r\n" {
@@ -459,12 +509,17 @@ fn parse_reply<R: Read>(w: &mut Wire<R>, depth: usize) -> Result<Reply, Controll
             // few wire bytes into a huge allocation; growth is organic.
             let mut items = Vec::with_capacity((count as usize).min(4096));
             for _ in 0..count {
-                items.push(parse_reply(w, depth + 1)?);
+                items.push(parse_reply_bounded(
+                    w,
+                    depth + 1,
+                    remaining_bytes,
+                    remaining_items,
+                )?);
             }
             Ok(Reply::Array(items))
         }
         other => Err(ControllerError::Protocol(format!(
-            "unknown reply type byte {other:#02x}"
+            "unknown reply type byte {other:#04x}"
         ))),
     }
 }
@@ -527,8 +582,37 @@ fn encode_command(args: &[&[u8]]) -> Result<Vec<u8>, ControllerError> {
 /// timeout, or decoding bound violation marks it dead — reconnect with
 /// [`ControllerClient::connect`] and re-open watches with [`Watch::reopen`].
 pub struct ControllerClient {
-    wire: Wire<TcpStream>,
+    wire: Wire<ControllerStream>,
     dead: bool,
+}
+
+enum ControllerStream {
+    Plain(TcpStream),
+    Sealed(QkpStream),
+}
+
+impl Read for ControllerStream {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        match self {
+            Self::Plain(s) => s.read(buf),
+            Self::Sealed(s) => s.read(buf),
+        }
+    }
+}
+
+impl Write for ControllerStream {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        match self {
+            Self::Plain(s) => s.write(buf),
+            Self::Sealed(s) => s.write(buf),
+        }
+    }
+    fn flush(&mut self) -> io::Result<()> {
+        match self {
+            Self::Plain(s) => s.flush(),
+            Self::Sealed(s) => s.flush(),
+        }
+    }
 }
 
 impl fmt::Debug for ControllerClient {
@@ -581,8 +665,7 @@ impl ControllerClient {
         let stream = match stream {
             Some(s) => s,
             None => {
-                return Err(last_err
-                    .unwrap_or(ControllerError::InvalidConfig("connect failed")))
+                return Err(last_err.unwrap_or(ControllerError::InvalidConfig("connect failed")))
             }
         };
         let _ = stream.set_nodelay(true);
@@ -594,7 +677,10 @@ impl ControllerClient {
             .map_err(ControllerError::from)?;
 
         let mut client = Self {
-            wire: Wire::new(stream),
+            wire: Wire::new(match &config.qkp {
+                Some(qkp) => ControllerStream::Sealed(QkpStream::connect(stream, qkp)?),
+                None => ControllerStream::Plain(stream),
+            }),
             dead: false,
         };
 
@@ -626,7 +712,9 @@ impl ControllerClient {
             return Err(ControllerError::Closed);
         }
         if args.is_empty() {
-            return Err(ControllerError::InvalidConfig("command must have arguments"));
+            return Err(ControllerError::InvalidConfig(
+                "command must have arguments",
+            ));
         }
         let frame = encode_command(args)?; // CommandTooLarge leaves the connection usable
         if let Err(e) = self.wire.stream.write_all(&frame) {
@@ -696,7 +784,10 @@ impl ControllerClient {
         if reply.is_ok() {
             Ok(())
         } else {
-            Err(ControllerError::UnexpectedReply { expected, got: reply })
+            Err(ControllerError::UnexpectedReply {
+                expected,
+                got: reply,
+            })
         }
     }
 
@@ -951,11 +1042,16 @@ impl ControllerClient {
             || expected_generation == 0
             || expected_generation == u64::MAX
         {
-            return Err(ControllerError::InvalidConfig("invalid lease renewal bounds"));
+            return Err(ControllerError::InvalidConfig(
+                "invalid lease renewal bounds",
+            ));
         }
         let ttl = ttl_ms.to_string();
         let generation = expected_generation.to_string();
-        self.call_fed("LEASE.RENEW", &[lease_id, ttl.as_str(), generation.as_str()])
+        self.call_fed(
+            "LEASE.RENEW",
+            &[lease_id, ttl.as_str(), generation.as_str()],
+        )
     }
 
     /// `FEDERATION LEASE.RELEASE <lease_id>` → `+OK`. Mirrors
@@ -1056,7 +1152,8 @@ impl ControllerClient {
                     r.as_bytes()
                         .map(|b| String::from_utf8_lossy(b).into_owned())
                 };
-                let (Some(event_type), Some(resource_id)) = (text_of(&items[1]), text_of(&items[2]))
+                let (Some(event_type), Some(resource_id)) =
+                    (text_of(&items[1]), text_of(&items[2]))
                 else {
                     return Err(ControllerError::UnexpectedReply {
                         expected: "watch event [offset, event_type, resource_id, payload]",
@@ -1461,7 +1558,12 @@ impl ControllerClient {
     ) -> Result<Reply, ControllerError> {
         self.call_fed(
             "SCHEMA.MIGRATE",
-            &[schema_id, from_version, to_version, if resumable { "1" } else { "0" }],
+            &[
+                schema_id,
+                from_version,
+                to_version,
+                if resumable { "1" } else { "0" },
+            ],
         )
     }
 
@@ -1689,7 +1791,10 @@ mod tests {
     #[test]
     fn simple_and_int_replies() {
         assert_eq!(parse(b"+OK\r\n").unwrap(), Reply::Simple("OK".into()));
-        assert_eq!(parse(b"+QUEUED\r\n").unwrap(), Reply::Simple("QUEUED".into()));
+        assert_eq!(
+            parse(b"+QUEUED\r\n").unwrap(),
+            Reply::Simple("QUEUED".into())
+        );
         assert_eq!(parse(b":42\r\n").unwrap(), Reply::Int(42));
         assert_eq!(parse(b":-7\r\n").unwrap(), Reply::Int(-7));
         assert_eq!(parse(b":0\r\n").unwrap(), Reply::Int(0));
@@ -1744,7 +1849,7 @@ mod tests {
     #[test]
     fn max_bulk_boundary_is_accepted() {
         let mut wire = format!("${}\r\n", MAX_BULK).into_bytes();
-        wire.extend(std::iter::repeat(b'x').take(MAX_BULK));
+        wire.extend(std::iter::repeat_n(b'x', MAX_BULK));
         wire.extend_from_slice(b"\r\n");
         match parse(&wire).unwrap() {
             Reply::Bulk(b) => {
@@ -1754,6 +1859,51 @@ mod tests {
             }
             other => panic!("expected bulk, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn aggregate_wire_budget_covers_nested_bulk_payloads_and_lines() {
+        let mut wire = Wire::new(b"*2\r\n$3\r\none\r\n$3\r\ntwo\r\n".as_slice());
+        let (mut bytes, mut items) = (21, MAX_ITEMS);
+        assert!(matches!(
+            parse_reply_bounded(&mut wire, 0, &mut bytes, &mut items),
+            Err(ControllerError::ReplyTooLarge {
+                limit: MAX_REPLY_BYTES
+            })
+        ));
+        let mut wire = Wire::new(b"*2\r\n:1\r\n:2\r\n".as_slice());
+        let (mut bytes, mut items) = (11, MAX_ITEMS);
+        assert!(matches!(
+            parse_reply_bounded(&mut wire, 0, &mut bytes, &mut items),
+            Err(ControllerError::ReplyTooLarge {
+                limit: MAX_REPLY_BYTES
+            })
+        ));
+        let mut wire = Wire::new(b"*2\r\n$3\r\none\r\n$3\r\ntwo\r\n".as_slice());
+        let (mut bytes, mut items) = (22, MAX_ITEMS);
+        assert!(matches!(
+            parse_reply_bounded(&mut wire, 0, &mut bytes, &mut items),
+            Ok(Reply::Array(values)) if values.len() == 2
+        ));
+    }
+
+    #[test]
+    fn aggregate_item_budget_counts_nested_members_and_resets_per_reply() {
+        let mut wire = Wire::new(b"*2\r\n*1\r\n:1\r\n:2\r\n".as_slice());
+        let (mut bytes, mut items) = (MAX_REPLY_BYTES, 2);
+        assert!(matches!(
+            parse_reply_bounded(&mut wire, 0, &mut bytes, &mut items),
+            Err(ControllerError::TooManyReplyItems { limit: MAX_ITEMS })
+        ));
+        let mut wire = Wire::new(b"+OK\r\n+YES\r\n".as_slice());
+        assert_eq!(
+            parse_reply(&mut wire, 0).unwrap(),
+            Reply::Simple("OK".into())
+        );
+        assert_eq!(
+            parse_reply(&mut wire, 0).unwrap(),
+            Reply::Simple("YES".into())
+        );
     }
 
     #[test]
@@ -1824,7 +1974,7 @@ mod tests {
         ));
         // Overlong line (>= 128 bytes without CRLF).
         let long: Vec<u8> = std::iter::once(b'+')
-            .chain(std::iter::repeat(b'A').take(200))
+            .chain(std::iter::repeat_n(b'A', 200))
             .collect();
         assert!(matches!(
             parse(&long).unwrap_err(),
@@ -1835,7 +1985,10 @@ mod tests {
     #[test]
     fn truncated_input_reports_closed() {
         assert!(matches!(parse(b"").unwrap_err(), ControllerError::Closed));
-        assert!(matches!(parse(b"$3\r\nab").unwrap_err(), ControllerError::Closed));
+        assert!(matches!(
+            parse(b"$3\r\nab").unwrap_err(),
+            ControllerError::Closed
+        ));
         assert!(matches!(parse(b"$3").unwrap_err(), ControllerError::Closed));
     }
 
@@ -1849,7 +2002,10 @@ mod tests {
     fn error_class_and_message_split() {
         assert_eq!(
             split_error("NOPERM caller lacks clearance for vm-1"),
-            ("NOPERM".to_string(), "caller lacks clearance for vm-1".to_string())
+            (
+                "NOPERM".to_string(),
+                "caller lacks clearance for vm-1".to_string()
+            )
         );
         assert_eq!(split_error("ERR"), ("ERR".to_string(), String::new()));
         let parsed = parse(b"-NOPERM denied\r\n").unwrap();

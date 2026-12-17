@@ -11,6 +11,17 @@ cd sdks/python
 python3 setup.py build_ext --inplace
 ```
 
+Rebuild the extension to expose `Database` as an alias of `QihseDB`; existing
+clients need only a rebuild, and stored data needs no migration. Run the legacy
+integration assertions with `python3 -m pytest -q sdks/python/test_python_omni.py`
+from the repository root. The test loads this SDK's built extension explicitly,
+not the separate `python/qihse` package. The test exercises both proxy-start
+calls in a disposable child with an isolated data directory and loopback
+ephemeral ports; it verifies the RESP listener and
+terminates detached threads with the child. The PG entry point currently only
+prints an initialization line (`src/spinnaker/qihse_pg_wire.c`) and starts no
+listener, so the test does not claim PostgreSQL wire integration.
+
 ## Quickstart
 
 ```python
@@ -34,10 +45,10 @@ You can launch native C-level wire proxies directly from Python. These run in de
 
 ```python
 # Spin up Redis-compatible wire protocol on port 6379
-db.start_resp_proxy("0.0.0.0", 6379)
+db.start_resp_proxy("127.0.0.1", 6379)
 
-# Spin up Postgres-compatible wire protocol on port 5432
-db.start_pg_proxy("0.0.0.0", 5432)
+# PostgreSQL wire startup is currently a stub, not an active listener
+db.start_pg_proxy("127.0.0.1", 5432)
 ```
 
 ### PostgreSQL wire client (`qihse_pg`)

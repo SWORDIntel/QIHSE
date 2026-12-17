@@ -22,6 +22,7 @@ use serde_json::{json, Value};
 
 use super::{unix_now, BrowserError};
 use crate::controller::{ControllerClient, ControllerConfig, ControllerError, Credentials, Reply};
+use crate::qkp::QkpClientConfig;
 
 pub const IDLE_TIMEOUT_S: u64 = 900;
 pub const FEDERATION_CACHE_S: f64 = 5.0;
@@ -41,9 +42,10 @@ impl NodeSpec {
             .rsplit_once(':')
             .ok_or_else(|| BrowserError::BadArg("expected host:port".into()))?;
         if host.is_empty()
-            || !host
+            || !(host
                 .bytes()
                 .all(|c| c.is_ascii_alphanumeric() || b"._-".contains(&c))
+                || host.parse::<std::net::Ipv6Addr>().is_ok())
         {
             return Err(BrowserError::BadArg("invalid seeded host".into()));
         }
@@ -127,6 +129,12 @@ pub trait AuthenticatedFleet {
 
     fn call(&mut self, node: usize, args: &[&[u8]]) -> Result<Reply, BrowserError>;
 
+    /// A SCAN continuation must use the same live authenticated socket; a
+    /// reconnect invalidates the server-owned cursor rather than retrying it.
+    fn scan_continuation(&mut self, node: usize, args: &[&[u8]]) -> Result<Reply, BrowserError> {
+        self.call(node, args)
+    }
+
     /// Dispatch one mutation attempt. Implementations must not retry or move
     /// to another seed after the command may have reached the server.
     fn call_mutation(&mut self, node: usize, args: &[&[u8]]) -> Result<Reply, BrowserError>;
@@ -176,6 +184,50 @@ pub fn call_any_unchecked<F: AuthenticatedFleet>(
     Err(last.unwrap_or_else(|| BrowserError::BadArg("no seeded node".into())))
 }
 
+/// Native identity metadata from CLIENT AUTHCTX, not a WebAuthn or KEYSTONE proof.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct NativeAuthContext {
+    pub user_id: u32,
+    pub tenant_id: u32,
+    pub role: u16,
+    pub classification: u16,
+    pub sci: u16,
+    pub generation: u64,
+}
+
+impl NativeAuthContext {
+    fn parse(reply: Reply) -> Result<Self, BrowserError> {
+        let Reply::Array(fields) = reply else {
+            return Err(BrowserError::WrongReply("CLIENT AUTHCTX array"));
+        };
+        let [Reply::Int(user_id), Reply::Int(tenant_id), Reply::Int(role), Reply::Int(classification), Reply::Int(sci), Reply::Int(generation)] =
+            fields.as_slice()
+        else {
+            return Err(BrowserError::WrongReply("CLIENT AUTHCTX six integers"));
+        };
+        Ok(Self {
+            user_id: (*user_id)
+                .try_into()
+                .map_err(|_| BrowserError::WrongReply("CLIENT AUTHCTX user ID"))?,
+            tenant_id: (*tenant_id)
+                .try_into()
+                .map_err(|_| BrowserError::WrongReply("CLIENT AUTHCTX tenant"))?,
+            role: (*role)
+                .try_into()
+                .map_err(|_| BrowserError::WrongReply("CLIENT AUTHCTX role"))?,
+            classification: (*classification)
+                .try_into()
+                .map_err(|_| BrowserError::WrongReply("CLIENT AUTHCTX classification"))?,
+            sci: (*sci)
+                .try_into()
+                .map_err(|_| BrowserError::WrongReply("CLIENT AUTHCTX SCI"))?,
+            generation: (*generation)
+                .try_into()
+                .map_err(|_| BrowserError::WrongReply("CLIENT AUTHCTX generation"))?,
+        })
+    }
+}
+
 /// Real RESP implementation: lazy AUTH on each explicitly seeded node, never on
 /// topology-supplied addresses. No default/ambient credential path.
 pub struct SessionFleet {
@@ -183,9 +235,13 @@ pub struct SessionFleet {
     username: String,
     password: String,
     timeout_ms: u64,
+    qkp: Option<QkpClientConfig>,
     clients: Vec<Option<ControllerClient>>,
+    login_seed: Option<usize>,
+    login_established: bool,
     fed_cache: Option<(f64, Value)>,
     closed: bool,
+    pub(super) pending_scan: Option<super::v2::PendingScan>,
 }
 
 impl SessionFleet {
@@ -215,9 +271,13 @@ impl SessionFleet {
             username,
             password,
             timeout_ms: DEFAULT_TIMEOUT_MS,
+            qkp: None,
             clients,
+            login_seed: None,
+            login_established: false,
             fed_cache: None,
             closed: false,
+            pending_scan: None,
         })
     }
 
@@ -226,6 +286,15 @@ impl SessionFleet {
         if timeout_ms > 0 {
             self.timeout_ms = timeout_ms;
         }
+        self
+    }
+
+    /// Apply the same explicit sealed identity and peer policy to every seed.
+    pub fn with_qkp(mut self, qkp: Option<QkpClientConfig>) -> Self {
+        self.clients.iter_mut().for_each(|client| *client = None);
+        self.login_seed = None;
+        self.fed_cache = None;
+        self.qkp = qkp;
         self
     }
 
@@ -241,7 +310,13 @@ impl SessionFleet {
         let mut last: Option<BrowserError> = None;
         for idx in 0..self.seeds.len() {
             match self.ensure(idx) {
-                Ok(_) => return Ok(idx),
+                Ok(_) => {
+                    if !self.login_established {
+                        self.login_seed = Some(idx);
+                        self.login_established = true;
+                    }
+                    return Ok(idx);
+                }
                 Err(error @ BrowserError::Server { .. }) => {
                     // connect() only performs AUTH, so a server error here IS
                     // the refusal.
@@ -256,6 +331,8 @@ impl SessionFleet {
 
     pub fn close(&mut self) {
         self.closed = true;
+        self.login_seed = None;
+        self.pending_scan = None;
         // ControllerClient is not Clone, so neither `vec![None; n]` nor
         // clippy's `repeat_n` suggestion is available.
         #[allow(clippy::unnecessary_lazy_evaluations)]
@@ -273,6 +350,16 @@ impl SessionFleet {
         let connected =
             matches!(self.clients.get(idx), Some(Some(client)) if client.is_connected());
         if !connected {
+            if self.login_seed == Some(idx) {
+                self.login_seed = None;
+            }
+            if self
+                .pending_scan
+                .as_ref()
+                .is_some_and(|scan| scan.node == idx)
+            {
+                self.pending_scan = None;
+            }
             let seed = &self.seeds[idx];
             let mut config = ControllerConfig::new(
                 seed.host.clone(),
@@ -283,12 +370,49 @@ impl SessionFleet {
                 },
             );
             config.timeout = Duration::from_millis(self.timeout_ms);
+            config.qkp = self.qkp.clone();
             self.clients[idx] = Some(ControllerClient::connect(&config)?);
         }
         Ok(self.clients[idx].as_mut().expect("connected above"))
     }
 
+    /// Read the original login socket only. A new AUTH on a reconnected socket
+    /// cannot inherit the live browser SID's factor state.
+    pub fn auth_context(
+        &mut self,
+        node: usize,
+        username: &str,
+    ) -> Result<NativeAuthContext, BrowserError> {
+        if self.closed || self.login_seed != Some(node) || self.username != username {
+            return Err(BrowserError::BadArg(
+                "login socket or principal mismatch".into(),
+            ));
+        }
+        let Some(Some(client)) = self.clients.get_mut(node) else {
+            self.login_seed = None;
+            return Err(BrowserError::Controller(ControllerError::Closed));
+        };
+        if !client.is_connected() {
+            self.login_seed = None;
+            return Err(BrowserError::Controller(ControllerError::Closed));
+        }
+        let reply = client
+            .call(&[b"CLIENT", b"AUTHCTX"])
+            .map_err(BrowserError::from);
+        if !client.is_connected() {
+            self.login_seed = None;
+            self.clients[node] = None;
+            return Err(BrowserError::Controller(ControllerError::Closed));
+        }
+        NativeAuthContext::parse(reply?)
+    }
+
     fn call_once(&mut self, node: usize, args: &[&[u8]]) -> Result<Reply, BrowserError> {
+        if args.first().is_some_and(|cmd| {
+            cmd.eq_ignore_ascii_case(b"AUTH") || cmd.eq_ignore_ascii_case(b"HELLO")
+        }) {
+            self.login_seed = None;
+        }
         let result = self.ensure(node)?.call(args).map_err(BrowserError::from);
         if matches!(self.clients[node], Some(ref client) if !client.is_connected()) {
             self.clients[node] = None;
@@ -325,10 +449,38 @@ impl AuthenticatedFleet for SessionFleet {
         if self.closed || node >= self.seeds.len() {
             return Err(BrowserError::BadArg("node is not seeded".into()));
         }
+        if self.pending_scan.is_some()
+            && args.first().is_some_and(|cmd| {
+                cmd.eq_ignore_ascii_case(b"SCAN")
+                    || cmd.eq_ignore_ascii_case(b"HSCAN")
+                    || cmd.eq_ignore_ascii_case(b"SSCAN")
+                    || cmd.eq_ignore_ascii_case(b"ZSCAN")
+                    || cmd.eq_ignore_ascii_case(b"LSCAN")
+                    || (cmd.eq_ignore_ascii_case(b"FEDERATION")
+                        && args
+                            .get(1)
+                            .is_some_and(|sub| sub.eq_ignore_ascii_case(b"NS.PAGE")))
+            })
+        {
+            return Err(BrowserError::BadArg(
+                "v2 collection continuation is pending".into(),
+            ));
+        }
         match self.call_once(node, args) {
             Err(error) if error.is_connection_error() => self.call_once(node, args),
             other => other,
         }
+    }
+
+    fn scan_continuation(&mut self, node: usize, args: &[&[u8]]) -> Result<Reply, BrowserError> {
+        if self.closed || node >= self.seeds.len() {
+            return Err(BrowserError::BadArg("node is not seeded".into()));
+        }
+        if !matches!(self.clients[node], Some(ref client) if client.is_connected()) {
+            self.pending_scan = None;
+            return Err(BrowserError::Controller(ControllerError::Closed));
+        }
+        self.call_once(node, args)
     }
 
     /// Run one mutation command. There is no reconnect: after a transport
@@ -731,4 +883,184 @@ pub fn federation<F: AuthenticatedFleet>(fleet: &mut F) -> Value {
         Err(error) => out["error"] = json!(api_error(&error)),
     }
     out
+}
+
+#[cfg(test)]
+mod auth_context_tests {
+    use super::*;
+    use std::io::{BufRead, BufReader, Read, Write};
+    use std::net::{TcpListener, TcpStream};
+
+    fn command(stream: &TcpStream) -> Vec<Vec<u8>> {
+        let mut reader = BufReader::new(stream.try_clone().unwrap());
+        let mut line = String::new();
+        reader.read_line(&mut line).unwrap();
+        let count: usize = line.trim().strip_prefix('*').unwrap().parse().unwrap();
+        (0..count)
+            .map(|_| {
+                line.clear();
+                reader.read_line(&mut line).unwrap();
+                let len: usize = line.trim().strip_prefix('$').unwrap().parse().unwrap();
+                let mut bytes = vec![0; len + 2];
+                reader.read_exact(&mut bytes).unwrap();
+                bytes.truncate(len);
+                bytes
+            })
+            .collect()
+    }
+
+    #[test]
+    fn auth_context_accepts_only_six_exact_in_range_integers() {
+        let valid = [0, 77, 2, u16::MAX as i64, u16::MAX as i64, i64::MAX];
+        let reply = |values: &[i64]| Reply::Array(values.iter().copied().map(Reply::Int).collect());
+        let context = NativeAuthContext::parse(reply(&valid)).unwrap();
+        assert_eq!(context.user_id, 0);
+        assert_eq!(context.tenant_id, 77);
+        assert_eq!(context.classification, u16::MAX);
+        assert_eq!(context.sci, u16::MAX);
+        assert_eq!(context.generation, i64::MAX as u64);
+        for malformed in [
+            Reply::Bulk(b"0 77 2 4 0 1".to_vec()),
+            Reply::Array(vec![]),
+            Reply::Array(vec![Reply::Int(0); 7]),
+            Reply::Array(vec![
+                Reply::Int(0),
+                Reply::Int(77),
+                Reply::Int(2),
+                Reply::Int(4),
+                Reply::Int(0),
+                Reply::Bulk(b"1".to_vec()),
+            ]),
+        ] {
+            assert!(NativeAuthContext::parse(malformed).is_err());
+        }
+        for index in 0..6 {
+            let mut negative = valid;
+            negative[index] = -1;
+            assert!(NativeAuthContext::parse(reply(&negative)).is_err());
+        }
+        for (index, overflow) in [
+            (0, u32::MAX as i64 + 1),
+            (1, u32::MAX as i64 + 1),
+            (2, u16::MAX as i64 + 1),
+            (3, u16::MAX as i64 + 1),
+            (4, u16::MAX as i64 + 1),
+        ] {
+            let mut out_of_range = valid;
+            out_of_range[index] = overflow;
+            assert!(NativeAuthContext::parse(reply(&out_of_range)).is_err());
+        }
+    }
+
+    #[test]
+    fn explicit_reauth_never_inherits_browser_factor_or_rebinds() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let peer = std::thread::spawn(move || {
+            let (mut socket, _) = listener.accept().unwrap();
+            assert_eq!(command(&socket)[0], b"AUTH");
+            socket.write_all(b"+OK\r\n").unwrap();
+            assert_eq!(command(&socket)[0], b"AUTH");
+            socket.write_all(b"+OK\r\n").unwrap();
+        });
+        let mut fleet = SessionFleet::new(
+            vec![NodeSpec::parse(&format!("127.0.0.1:{port}")).unwrap()],
+            "analyst".into(),
+            "password".into(),
+        )
+        .unwrap();
+        fleet.connect_seed().unwrap();
+        assert!(matches!(
+            fleet.call(0, &[b"AUTH", b"other", b"password"]),
+            Ok(Reply::Simple(_))
+        ));
+        assert!(fleet.auth_context(0, "analyst").is_err());
+        assert_eq!(fleet.connect_seed().unwrap(), 0);
+        assert!(
+            fleet.auth_context(0, "analyst").is_err(),
+            "connect_seed cannot rebind"
+        );
+        peer.join().unwrap();
+    }
+
+    #[test]
+    fn original_login_socket_only_and_no_principal_substitution() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let peer = std::thread::spawn(move || {
+            let (mut first, _) = listener.accept().unwrap();
+            assert_eq!(command(&first)[0], b"AUTH");
+            first.write_all(b"+OK\r\n").unwrap();
+            assert_eq!(
+                command(&first),
+                vec![b"CLIENT".to_vec(), b"AUTHCTX".to_vec()]
+            );
+            first
+                .write_all(b"*6\r\n:6001\r\n:0\r\n:2\r\n:2\r\n:0\r\n:7\r\n")
+                .unwrap();
+            drop(first);
+            let (mut second, _) = listener.accept().unwrap();
+            assert_eq!(command(&second)[0], b"AUTH");
+            second.write_all(b"+OK\r\n").unwrap();
+            assert_eq!(command(&second)[0], b"PING");
+            second.write_all(b"+PONG\r\n").unwrap();
+        });
+        let mut fleet = SessionFleet::new(
+            vec![NodeSpec::parse(&format!("127.0.0.1:{port}")).unwrap()],
+            "analyst".into(),
+            "password".into(),
+        )
+        .unwrap();
+        fleet.connect_seed().unwrap();
+        assert!(fleet.auth_context(0, "other").is_err());
+        assert!(fleet.auth_context(1, "analyst").is_err());
+        assert_eq!(fleet.auth_context(0, "analyst").unwrap().user_id, 6001);
+        assert!(matches!(fleet.call(0, &[b"PING"]), Ok(Reply::Simple(_))));
+        assert!(
+            fleet.auth_context(0, "analyst").is_err(),
+            "re-AUTH may not inherit first socket binding"
+        );
+        peer.join().unwrap();
+    }
+}
+
+#[cfg(test)]
+mod qkp_policy_tests {
+    use super::*;
+    use std::io::{Read, Write};
+    use std::net::TcpListener;
+
+    #[test]
+    fn switching_to_qkp_discards_authenticated_plaintext_sessions_and_cache() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let peer = std::thread::spawn(move || {
+            let (mut socket, _) = listener.accept().unwrap();
+            let mut request = [0_u8; 256];
+            assert!(socket.read(&mut request).unwrap() > 0);
+            socket.write_all(b"+OK\r\n").unwrap();
+            // A policy change must drop the authenticated plaintext connection.
+            assert_eq!(socket.read(&mut request).unwrap(), 0);
+        });
+        let mut fleet = SessionFleet::new(
+            vec![NodeSpec {
+                host: "127.0.0.1".into(),
+                port,
+            }],
+            "analyst".into(),
+            "password".into(),
+        )
+        .unwrap();
+        fleet.connect_seed().unwrap();
+        fleet.fed_cache = Some((unix_now(), json!({ "secret": true })));
+        let fleet = fleet.with_qkp(Some(QkpClientConfig {
+            identity_dir: "unused".into(),
+            trusted_pubs: vec!["unused".into()],
+            node_id: "client".into(),
+            peer_pin: None,
+        }));
+        assert!(fleet.clients[0].is_none());
+        assert!(fleet.fed_cache.is_none());
+        peer.join().unwrap();
+    }
 }
