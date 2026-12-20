@@ -19,12 +19,7 @@
 #define CG_PACKED_MAX_RECORDS 2000000u
 #define CG_PACKED_MAGIC "QCGP0002"
 
-/* Shared by packed and compact writers. This affects build cost/ratio only;
- * readers accept the same format at every level. Override at build time when
- * measurements on a different workload justify another Zstd setting. */
-#ifndef CG_CODEGRAPH_ZSTD_LEVEL
-#define CG_CODEGRAPH_ZSTD_LEVEL 9
-#endif
+#include "qihse_codegraph_zstd.h"
 
 bool cg_packed_encode_snapshot(FILE *authorized_export, FILE *packed_output,
                                qihse_user_t *principal, size_t max_bytes,

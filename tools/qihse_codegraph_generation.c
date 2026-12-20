@@ -4,6 +4,7 @@
 #endif
 #include "qihse_codegraph_generation.h"
 #include "qihse_codegraph_progress.h"
+#include "qihse_codegraph_zstd.h"
 #include <dirent.h>
 #include <errno.h>
 #include <fcntl.h>
@@ -290,7 +291,7 @@ static bool compress_bytes(const bytes *raw, bytes *zip, size_t limit,
   if (!c)
     return false;
   bool ok =
-      !ZSTD_isError(ZSTD_CCtx_setParameter(c, ZSTD_c_compressionLevel, 9)) &&
+      !ZSTD_isError(ZSTD_CCtx_setParameter(c, ZSTD_c_compressionLevel, CG_CODEGRAPH_ZSTD_LEVEL)) &&
       !ZSTD_isError(ZSTD_CCtx_setParameter(c, ZSTD_c_windowLog, 23)) &&
       !ZSTD_isError(ZSTD_CCtx_setParameter(c, ZSTD_c_checksumFlag, 1));
   if (ok && dictionary)

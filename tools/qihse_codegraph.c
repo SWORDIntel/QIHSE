@@ -20,6 +20,7 @@
 #include "qihse_codegraph_source.h"
 #include "qihse_codegraph_progress.h"
 #include "qihse_codegraph_json.h"
+#include "qihse_codegraph_stream.h"
 #include "qihse_codegraph_projection.h"
 #include "qihse_codegraph_generation_adapter.h"
 #include <dirent.h>
@@ -1134,6 +1135,12 @@ static int import_snapshot_unlocked(cg_state *st, const char *input) {
         close(lfd);
         return error_json("snapshot open failed");
     }
+    cg_stream_reader *reader = cg_stream_open(stream, UINT64_C(16) << 30, CG_MAX_LINE);
+    if (!reader) {
+        fclose(stream);
+        close(lfd);
+        return error_json("snapshot stream initialization failed");
+    }
     EVP_MD_CTX *digest = EVP_MD_CTX_new();
     bool ok = digest && EVP_DigestInit_ex(digest, EVP_sha256(), NULL) == 1;
     char *line = NULL;
@@ -1144,9 +1151,19 @@ static int import_snapshot_unlocked(cg_state *st, const char *input) {
     const char *problem = "invalid CodeGraph snapshot";
     ssize_t length;
     uint64_t consumed = 0;
-    uint64_t input_bytes = source_stat.st_size < 0 ? UINT64_MAX : (uint64_t)source_stat.st_size;
+    uint64_t input_bytes = cg_stream_encoded(reader) || source_stat.st_size < 0
+                               ? UINT64_MAX : (uint64_t)source_stat.st_size;
     cg_progress_emit("import", "bytes", 0, input_bytes);
-    while (ok && (length = getline(&line, &capacity, stream)) > 0) {
+    while (ok) {
+        length = cg_stream_getline(reader, &line, &capacity);
+        if (length == 0)
+            break;
+        if (length < 0) {
+            problem = length == -2 ? "oversized/unterminated CodeGraph record"
+                                   : "snapshot read failed";
+            ok = false;
+            break;
+        }
         consumed += (uint64_t)length;
         cg_progress_emit("import", "bytes", consumed, input_bytes);
         if ((size_t)length > CG_MAX_LINE || line[length - 1] != '\n') {
@@ -1234,10 +1251,7 @@ static int import_snapshot_unlocked(cg_state *st, const char *input) {
             ok = EVP_DigestUpdate(digest, line, (size_t)length) == 1;
         json_object_put(row);
     }
-    if (ferror(stream)) {
-        ok = false;
-        problem = "snapshot read failed";
-    }
+    cg_stream_close(reader);
     fclose(stream);
     free(line);
     EVP_MD_CTX_free(digest);

@@ -368,6 +368,75 @@ class AdapterTests(unittest.TestCase):
             os.close(read_fd)
             os.close(write_fd)
 
+    def _schema_db(self, version=13):
+        vendor = ROOT / "vendor" / "code-review-graph"
+        sys.path.insert(0, str(vendor))
+        path = self.root / "schema.db"
+        with closing(sqlite3.connect(path)) as connection, connection:
+            connection.executescript(
+                "CREATE TABLE metadata (key TEXT PRIMARY KEY, value TEXT);"
+                "CREATE TABLE nodes (id INTEGER PRIMARY KEY);"
+                "CREATE TABLE edges (id INTEGER PRIMARY KEY);"
+                "CREATE INDEX idx_nodes_qualified ON nodes(id);"
+                "CREATE INDEX idx_edges_source ON edges(id);"
+                "CREATE INDEX idx_edges_target ON edges(id);"
+                "CREATE INDEX idx_edges_kind ON edges(id);"
+            )
+            connection.executemany("INSERT INTO nodes VALUES (?)", [(1,), (2,)])
+            connection.execute("INSERT INTO edges VALUES (1)")
+            connection.execute(
+                "INSERT INTO metadata VALUES ('schema_version', ?)", (str(version),)
+            )
+        return path
+
+    def test_maintenance_dry_run_is_read_only_and_current_is_noop(self):
+        path = self._schema_db()
+        before = path.read_bytes()
+        result = adapter.maintain_source_database(path, dry_run=True)
+        self.assertEqual(result["status"], "dry-run")
+        self.assertEqual(result["schema_version"], 13)
+        self.assertEqual(path.read_bytes(), before)
+
+    def test_maintenance_skips_active_writer(self):
+        path = self._schema_db()
+        with closing(sqlite3.connect(path, isolation_level=None)) as writer:
+            writer.execute("BEGIN IMMEDIATE")
+            result = adapter.maintain_source_database(path, dry_run=False)
+            self.assertEqual(result["status"], "busy")
+            writer.execute("ROLLBACK")
+
+    def test_maintenance_migrates_preserving_rows_and_low_space_skips_vacuum(self):
+        path = self._schema_db()
+        with patch.object(adapter.os, "statvfs") as statvfs:
+            statvfs.return_value.f_bavail = 1
+            statvfs.return_value.f_frsize = 1
+            result = adapter.maintain_source_database(
+                path, dry_run=False, reclaim_threshold_bytes=0, minimum_free_bytes=2
+            )
+        self.assertEqual(result["status"], "migrated")
+        self.assertEqual(result["rows_before"]["nodes"], result["rows_after"]["nodes"])
+        self.assertEqual(result["integrity"], "ok")
+        self.assertEqual(result["reclamation"]["status"], "low-space")
+
+    def test_maintenance_migration_failure_rolls_back(self):
+        path = self._schema_db()
+        def fail_after_write(connection):
+            connection.execute("BEGIN IMMEDIATE")
+            connection.execute(
+                "UPDATE metadata SET value='14' WHERE key='schema_version'"
+            )
+            raise RuntimeError("fixture")
+
+        with patch("code_review_graph.migrations.run_migrations", side_effect=fail_after_write):
+            with self.assertRaisesRegex(RuntimeError, "fixture"):
+                adapter.maintain_source_database(path, dry_run=False)
+        with closing(sqlite3.connect(path)) as connection:
+            self.assertEqual(
+                connection.execute("SELECT value FROM metadata WHERE key='schema_version'").fetchone()[0],
+                "13",
+            )
+            self.assertEqual(connection.execute("SELECT count(*) FROM nodes").fetchone()[0], 2)
+
     def test_trailer_mutations_and_unknown_records(self):
         _export(self.output)
         raw = self.output.read_bytes()

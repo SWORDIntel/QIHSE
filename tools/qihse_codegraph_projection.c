@@ -3,6 +3,7 @@
 #define _GNU_SOURCE
 #endif
 #include "qihse_codegraph_projection.h"
+#include "qihse_codegraph_zstd.h"
 #include <errno.h>
 #include <float.h>
 #include <math.h>
@@ -186,7 +187,7 @@ static bool zip(const void *raw, size_t n, buf *out) {
     return false;
   out->cap = cap;
   static const unsigned char empty = 0;
-  out->n = ZSTD_compress(out->p, cap, n ? raw : &empty, n, 3);
+  out->n = ZSTD_compress(out->p, cap, n ? raw : &empty, n, CG_CODEGRAPH_ZSTD_LEVEL);
   if (ZSTD_isError(out->n)) {
     errno = EINVAL;
     return false;

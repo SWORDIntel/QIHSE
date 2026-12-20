@@ -86,6 +86,14 @@ This does NOT establish dynamic call coverage or absence of vulnerabilities.
 Importer validations: bounded JSONL records, SHA-256, count reconciliation,
 repo-relative paths, declared 32-hex public identities (64-hex for older fixtures), no duplicate keys, no
 dangling trusted endpoints, and QIHSE graph construction before publish.
+`import` also streams a single Zstandard-compressed JSONL file or a tar archive
+(including `.tar.zst`) containing one regular `graph.qihse.jsonl` member.
+Decompression and tar parsing feed the same bounded line validator with a 16 GiB
+decompressed limit; no plaintext extraction occurs, and links, devices, duplicate
+target members and malformed archives are rejected.
+`tools/qihse_codegraph_bundle.py` creates reproducible `.tar.zst` bundles from an
+existing snapshot, and `visualize --format qihse --compress zstd` writes a
+compressed `.jsonl.zst` stream.
 
 Native persistence stores QIHSE KV records under n:<nodeid> and e:<edgeid>,
 and metadata under _meta/_end. QIHSE KV itself serializes the generation
@@ -319,7 +327,7 @@ encoded as `qihse-codegraph-zstd-v1`, `qihse-codegraph-packed-v2`, and
 `qihse-codegraph-packed-v3`, and the
 smaller complete file is selected (Zstandard wins ties). Packed encoding is skipped
 above its 64 MiB decoded limit; streaming Zstandard remains available for larger
-graphs. All codecs use Zstandard level 9; the optional CLI requires libzstd
+graphs. All codecs use the shared Zstandard level 6; the optional CLI requires libzstd
 development headers. The logical CRG format
 remains `qihse-codegraph-v1`. Legacy KV snapshots remain readable. Reimporting
 identical validated records reuses the current snapshot instead of appending a
@@ -385,7 +393,7 @@ The [method](../../benchmarks/codegraph_packed_method.md) and
 exact record and native-query parity. They do not predict savings on a live
 repository. [Zstandard tuning](../../benchmarks/codegraph_zstd_tuning_medium_20261106.json)
 also found a 10.2% size reduction at level 19 on that synthetic fixture, with
-roughly 36 times the level-9 encode CPU, so the default remains level 9.
+roughly 36 times the level-9 encode CPU. The level-9 results are historical; the shared writer default is now level 6.
 On the selected fresh Angryier graph, packed-v2 was 7,798,284 bytes against
 the existing 7,534,503-byte Zstandard snapshot (3.50% larger). Four
 authenticated query responses matched apart from generation IDs. The graph

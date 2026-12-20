@@ -3,6 +3,7 @@
 #endif
 #include "qihse_codegraph_dictionary.h"
 #include "qihse_codegraph_progress.h"
+#include "qihse_codegraph_zstd.h"
 #include <openssl/crypto.h>
 #include <openssl/evp.h>
 #include <errno.h>
@@ -141,7 +142,7 @@ static bool compress_frame(const buffer *plain, buffer *encoded) {
     size_t maximum = ZSTD_compressBound(CG_DICTIONARY_MAX_TOKEN_BYTES);
     bool ok = bound <= maximum &&
               grow(encoded, bound, maximum) &&
-              !ZSTD_isError(ZSTD_CCtx_setParameter(ctx, ZSTD_c_compressionLevel, 9)) &&
+              !ZSTD_isError(ZSTD_CCtx_setParameter(ctx, ZSTD_c_compressionLevel, CG_CODEGRAPH_ZSTD_LEVEL)) &&
               !ZSTD_isError(ZSTD_CCtx_setParameter(ctx, ZSTD_c_windowLog, WINDOW_LOG)) &&
               !ZSTD_isError(ZSTD_CCtx_setParameter(ctx, ZSTD_c_checksumFlag, 1)) &&
               !ZSTD_isError(ZSTD_CCtx_setPledgedSrcSize(ctx, plain->len));

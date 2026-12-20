@@ -206,6 +206,91 @@ def reclaim_source_database(path: Path) -> dict:
     }
 
 
+def _graph_row_counts(connection: sqlite3.Connection) -> dict[str, int]:
+    """Count graph rows in stable core tables for migration-preservation checks."""
+    counts = {}
+    tables = {
+        row[0] for row in connection.execute(
+            "SELECT name FROM sqlite_master WHERE type='table'"
+        )
+    }
+    for table in ("nodes", "edges", "metadata"):
+        if table in tables:
+            counts[table] = connection.execute(
+                f'SELECT count(*) FROM "{table}"'
+            ).fetchone()[0]
+    return counts
+
+
+def maintain_source_database(
+    path: Path, *, dry_run: bool = True, reclaim_threshold_bytes: int = 1 << 20,
+    minimum_free_bytes: int = 0,
+) -> dict:
+    """Optionally migrate and reclaim one explicitly selected source graph DB.
+
+    Dry-run performs read-only inspection. Real work uses the upstream schema
+    migration runner (which owns migration transactions/retries) after an
+    immediate SQLite writer-lock probe; it never opens QIHSE's native store.
+    """
+    path = Path(path).resolve(strict=True)
+    before = database_accounting(path)
+    uri = "file:" + quote(str(path), safe="/") + ("?mode=ro" if dry_run else "?mode=rw")
+    from code_review_graph.migrations import LATEST_VERSION, get_schema_version
+
+    try:
+        with closing(sqlite3.connect(uri, uri=True, timeout=0.25, isolation_level=None)) as connection:
+            connection.execute("PRAGMA busy_timeout=250")
+            version = get_schema_version(connection)
+            counts_before = _graph_row_counts(connection)
+            if dry_run:
+                return {"status": "dry-run", "schema_version": version,
+                        "latest_version": LATEST_VERSION, "before": before,
+                        "rows_before": counts_before, "rows_after": counts_before,
+                        "reclamation": None}
+            try:
+                connection.execute("BEGIN IMMEDIATE")
+            except sqlite3.OperationalError as exc:
+                if getattr(exc, "sqlite_errorcode", None) in (sqlite3.SQLITE_BUSY, sqlite3.SQLITE_LOCKED):
+                    return {"status": "busy", "schema_version": version, "before": before,
+                            "rows_before": counts_before, "rows_after": counts_before,
+                            "reclamation": None}
+                raise
+            connection.rollback()
+            from code_review_graph.migrations import run_migrations
+            try:
+                run_migrations(connection)
+                integrity = connection.execute("PRAGMA integrity_check").fetchone()[0]
+                if integrity != "ok":
+                    raise sqlite3.DatabaseError(f"integrity_check failed: {integrity}")
+                counts_after = _graph_row_counts(connection)
+                if counts_before.get("nodes", 0) != counts_after.get("nodes", 0) or counts_before.get("edges", 0) != counts_after.get("edges", 0):
+                    raise sqlite3.DatabaseError("migration changed graph node/edge row counts")
+            except Exception:
+                connection.rollback()
+                raise
+    except sqlite3.OperationalError as exc:
+        if getattr(exc, "sqlite_errorcode", None) in (sqlite3.SQLITE_BUSY, sqlite3.SQLITE_LOCKED):
+            return {"status": "busy", "schema_version": None, "before": before,
+                    "rows_before": {}, "rows_after": {}, "reclamation": None}
+        raise
+    after_migration = database_accounting(path)
+    reclaimable = after_migration["reclaimable_page_bytes"]
+    space = os.statvfs(path.parent)
+    free_bytes = space.f_bavail * space.f_frsize
+    if reclaimable < reclaim_threshold_bytes:
+        reclamation = {"status": "below-threshold", "reclaimable_bytes": reclaimable}
+    elif free_bytes < max(minimum_free_bytes, after_migration["logical_bytes"]):
+        reclamation = {"status": "low-space", "free_bytes": free_bytes,
+                       "required_bytes": max(minimum_free_bytes, after_migration["logical_bytes"])}
+    else:
+        reclamation = reclaim_source_database(path)
+    return {"status": "migrated" if version < LATEST_VERSION else "current",
+            "schema_version_before": version, "schema_version_after": LATEST_VERSION,
+            "before": before, "after_migration": after_migration,
+            "rows_before": counts_before, "rows_after": counts_after,
+            "integrity": "ok", "reclamation": reclamation}
+
+
 def verify_export(path: Path) -> dict:
     """Verify the bounded source-export envelope and trailer independently."""
     digest = hashlib.sha256()
