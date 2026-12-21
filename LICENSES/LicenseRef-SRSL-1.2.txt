@@ -1,0 +1,267 @@
+SWORD RESTRICTED SOURCE LICENCE (SRSL-1.2)
+Version 1.2 — 21 December 2026
+SPDX-License-Identifier: LicenseRef-SRSL-1.2
+
+Copyright © 2026 SWORD Intelligence and other applicable copyright holders.
+All rights reserved except as expressly granted under this Licence.
+
+PREAMBLE
+
+The SWORD Restricted Source Licence ("SRSL") is a source-available software licence intended to encourage independent research, education, experimentation and non-commercial development while preserving the copyright holder's exclusive control over commercial and institutional exploitation.
+
+The Software is provided freely for eligible non-commercial purposes. Commercial or institutional exploitation is not authorised by this Licence and requires a separate written agreement with the Licensor.
+
+The Licensor may offer commercial or institutional licensing under substantial financial and source-disclosure obligations, or grant bespoke written authorisations or alternative arrangements, at its sole discretion.
+
+This Licence is not an open-source licence as defined by the Open Source Initiative.
+
+1. DEFINITIONS
+
+1.1 "Software" means the source code, object code, documentation, associated files and modifications expressly distributed under this Licence (SRSL-1.2).
+
+1.2 "Licensor" means SWORD Intelligence, or another copyright holder or person legally authorised to grant rights in the Software.
+
+1.3 "Licensee" means any natural person or legal entity exercising rights granted by this Licence.
+
+1.4 "Non-Commercial Use" means an activity wholly within one or more of the following permitted purposes, and not undertaken on behalf of a for-profit enterprise, commercial contractor, or government, defence, intelligence, law-enforcement, regulatory or other public-sector authority (other than an accredited not-for-profit educational institution acting strictly within paragraph (c)):
+
+a. Personal, domestic, hobby, experimental, independent educational or private laboratory use by a natural person acting wholly outside a trade, business, paid service, official duty or employment assignment.
+b. Independent research, including non-commercial defensive security research, academic scholarship and responsible vulnerability disclosure, not carried out under a commercial, government or third-party research, procurement or services contract.
+c. Classroom teaching, student learning and non-commercial academic research conducted by an accredited not-for-profit educational institution for its own non-commercial educational or scholarly purposes, excluding externally sponsored research granting commercial rights, preferential access or deliverables to a commercial or government sponsor.
+d. Bona fide charitable and public-interest activity undertaken directly by a registered charity or not-for-profit non-governmental organisation for its own charitable mission, and not as an outsourced function, contractor deliverable or service for a commercial enterprise or public authority.
+e. Non-commercial contribution, development, modification and redistribution in strict compliance with Section 5.
+
+Incidental personal benefits, including skill acquisition, a personal portfolio, improved employment prospects, open publication of independent research or an occasional unconditional academic or discretionary research prize, do not alone disqualify otherwise permitted activity. Employment, paid work, contractor engagements, enterprise-directed research, paid bug-bounty contracting, commercial deliverables and institutional public-sector deployments are assessed under Section 1.5.
+
+1.5 "Commercial Exploitation" means, solely for determining the scope of permissions granted under this Licence, any exercise of rights in the Software that does not fall wholly within Section 1.4, whether or not a fee, profit, cost saving, budget allocation, commercial intent or other measurable benefit can be shown.
+
+It includes, without limitation:
+- Use by a for-profit legal entity in connection with its business or internal operations, including evaluation, research, development, deployment, security operations, testing, CI/CD and automation.
+- Use by any person in the course of a trade, business, consultancy or paid engagement, or in providing services or deliverables to a commercial or institutional client.
+- Operational, investigative, defensive, intelligence, regulatory or administrative deployment, evaluation or integration by or on behalf of any government department, military or intelligence unit, law-enforcement agency, public authority, state-owned enterprise, or contractor acting for any such body, unless expressly authorised in writing by the Licensor.
+- Incorporation into, or use to power, paid or unpaid products, hosted or managed services, APIs, software-as-a-service offerings, freemium or ad-supported services, consultancy or data-processing operations, including where the Software is invoked across an inter-process, CLI, container, RPC, microservice or network boundary.
+- Research, prototyping, model or rule development, integration, benchmarking or validation commissioned by, funded for the operational benefit of, or intended for exploitation by a commercial enterprise or public authority.
+- Commercial marketing, redistribution, licensing or sublicensing of the Software or any Modification.
+
+A natural person who owns, is employed by, or contracts for a business or public authority may still qualify under Section 1.4 when acting wholly in a private, off-duty capacity independently of that organisation, its systems, its client or agency engagements and its mandate. Designating an activity as Commercial Exploitation defines the boundary of this conditional licence and does not override mandatory statutory permissions or itself establish copyright infringement where no reserved statutory right is exercised.
+
+1.6 "Modification" means any adaptation, translation, alteration, extension or derivative work of the Software to the extent recognised by applicable copyright or database-right law.
+
+1.7 "Commercial Agreement" means a separate written agreement or written institutional authorisation, executed by an authorised representative of the Licensor and the relevant licensee, expressly granting specified commercial or institutional rights.
+
+1.8 "Covered Product" means any product, service, platform, appliance, application, workflow or system expressly identified in a Commercial Agreement as incorporating, wrapping, interacting with or exploiting the Software.
+
+1.9 "Contribution" means any source code, patch, pull request, documentation or other material intentionally submitted by any person to the Licensor (including via a public repository, issue tracker, mailing list or code-review system) for inclusion in the Software.
+
+2. GRANT OF NON-COMMERCIAL RIGHTS
+
+Subject to strict and continuous compliance with this Licence, the Licensor grants the Licensee a worldwide, non-exclusive, royalty-free, revocable (upon breach under Section 8), non-transferable and non-sublicensable licence for Non-Commercial Use only to:
+
+a. Download and reproduce the Software.
+b. Inspect, study and analyse its source code.
+c. Compile and execute the Software.
+d. Modify, extend and adapt the Software to create Modifications.
+e. Use the Software in personal laboratories, private home computing environments and independent non-commercial projects.
+f. Use the Software for eligible educational and academic activities within Section 1.4(c).
+g. Redistribute verbatim or modified copies solely for Non-Commercial Use in accordance with Section 5.
+
+No registration, payment or prior approval is required for activities expressly permitted by this Section 2.
+
+This grant is strictly limited to Non-Commercial Use and is conditioned upon compliance with all restrictions and obligations in Sections 3, 5, 6 and 8.
+
+2.1 Notice and Acceptance
+
+This Licence is a unilateral offer of conditional copyright permissions, not a commercial supply contract. Where the Licensee exercises rights that otherwise require the Licensor's permission under applicable law, those permissions are strictly conditional upon compliance with these terms. Downloading, compiling, executing, adapting or redistributing the Software after reasonable notice of these terms demonstrates acceptance by conduct to the extent recognised by applicable law. Mere viewing, passive receipt or the exercise of mandatory statutory rights does not itself constitute assent.
+
+This Licence shall remain intact in all distributed source material and be reproduced verbatim with all redistributions under Section 5. No mandatory registration, telemetry, activation, licence key or click-through mechanism is imposed on eligible Non-Commercial Use.
+
+2.2 Commercial and Institutional Entitlement
+
+Commercial or institutional rights arise solely under a separately executed Commercial Agreement. Possession of source code, repository access, a technical entitlement, activation token or cryptographic key confers no commercial or institutional rights except to the extent expressly authorised by a valid Commercial Agreement.
+
+3. RESTRICTIONS ON COMMERCIAL AND INSTITUTIONAL EXPLOITATION
+
+No permission for Commercial Exploitation is granted under this Licence.
+
+A person or entity must obtain a separate executed Commercial Agreement from the Licensor before commencing any Commercial Exploitation of the Software or any Modification.
+
+Without an effective Commercial Agreement expressly authorising the act, the Licensee must not:
+
+a. Incorporate, link, bundle or integrate the Software or any Modification into a commercial or institutional product, appliance, platform or workflow.
+b. Deploy or operate the Software internally or externally for commercial, business or institutional operational advantage.
+c. Sell, lease, rent, lend for value, license, sublicense or commercially redistribute the Software or any Modification.
+d. Offer hosted, managed, network-accessible, API, software-as-a-service, service-bureau or wrapped access to functionality substantially provided by the Software, whether paid, unpaid, freemium, ad-supported, bundled or internal to an organisation, outside personal or academic collaboration permitted by Section 1.4.
+e. Use the Software to perform commercial or contracted analysis, security assessment, incident response, forensics, data processing or research services.
+f. Grant or purport to grant commercial or institutional sublicences or waivers to third parties.
+g. Represent public availability or possession of the Software as authorisation for Commercial Exploitation.
+
+Unauthorised Commercial Exploitation falls outside the scope of this Licence and may constitute copyright infringement or another actionable wrong under applicable law.
+
+3.1 AI, Machine-Learning, RAG and Text-and-Data-Mining Restrictions
+
+Without separate written authorisation from the Licensor, no licence is granted to reproduce, extract, scrape, transform, embed, index, aggregate or otherwise use all or any substantial protected portion of the Software (including its source code, architecture, documentation and rule sets), whether for internal, institutional or commercial purposes, as material for:
+
+a. Training, pre-training, fine-tuning, distillation, reinforcement learning, alignment or weight updating of any machine-learning or artificial-intelligence system.
+b. Synthetic-data generation, model evaluation or commercial benchmark construction.
+c. Ingestion into any commercial, enterprise or institutional retrieval-augmented generation (RAG) corpus, vector or embedding database, hosted code-search or code-completion index, or commercial agentic prompt, tool or skill library.
+
+The Licensor expressly opts out of and reserves all rights against commercial or institutional text and data mining, automated scraping and corpus extraction to the fullest extent permitted by applicable law, including Article 4(3) of Directive (EU) 2019/790 and any equivalent UK, European or foreign statutory reservation regime. This paragraph serves as an express machine- and human-readable reservation of rights.
+
+Using the Software itself as an ordinary functional program, or inspecting and editing the Software locally during eligible Non-Commercial Use with local or ephemeral developer tooling that grants no third-party provider any right to retain, train on, index or commercially reuse the Software, is not prohibited by this Section 3.1. No ownership is asserted over independent model outputs save to the extent that an output reproduces, adapts or incorporates protected expression from the Software under applicable law.
+
+3.2 Technological Measures and Rights-Management Information
+
+Where effective technological protection measures, entitlement checks or copyright-management information are lawfully applied to a distribution, this Licence grants no permission to circumvent them for unauthorised use or to remove, alter or falsify copyright, attribution or SPDX licence notices. This paragraph neither asserts that unencrypted source distributions contain technological protection measures nor restricts mandatory statutory exceptions for interoperability, security testing or lawful reverse engineering.
+
+Nothing in this Section 3 prohibits activities expressly permitted by mandatory statutory provisions that cannot lawfully be excluded.
+
+4. COMMERCIAL AND INSTITUTIONAL LICENSING
+
+4.1 No Automatic Licence or Implied Contract
+
+Commercial and institutional rights are granted solely through a separately executed Commercial Agreement. Publication of the standard proposal below is an invitation to treat: it does not grant a licence, create an implied contract or oblige either party to transact.
+
+4.2 Standard Commercial Licensing Proposal
+
+Unless otherwise negotiated in writing, the Licensor's standard opening proposal for commercial licensing comprises:
+
+A. Profit Participation
+
+Payment to the Licensor of fifty percent (50%) of Defined Attributable Net Profits arising from the authorised Commercial Exploitation of the Software.
+
+Defined Attributable Net Profits shall be calculated in accordance with the accounting definitions and schedule expressly agreed in the Commercial Agreement, specifying:
+- Gross and net revenue attributable to the Covered Product (including bundled, subscription and service-derived revenue).
+- Permitted direct, arm's-length costs and capped deductions.
+- Treatment of affiliates, resellers and related-party transactions.
+- Accounting periods, remittance schedules and certified reporting obligations.
+- Treatment of carry-forward losses, refunds and adjustments.
+- Binding audit and accounting-dispute resolution procedures.
+
+Where commercial or operational benefit cannot reasonably be measured through product net profits (including internal enterprise deployment), the Licensor may specify an alternative fixed, per-seat, per-node, revenue-share or annual fee structure.
+
+B. Complete Covered-Product Source Disclosure
+
+The commercial licensee shall provide the Licensor with complete, corresponding source code and build material for the Covered Product to the extent specified in the Commercial Agreement, which may include:
+- All Modifications to the Software.
+- Proprietary modules, plugins or components integrated into or distributed with the Covered Product.
+- Glue, wrapper, IPC, RPC and interface code interacting with the Software.
+- Build scripts, dependency manifests, toolchains and configuration necessary to deterministically build and verify the Covered Product.
+
+Disclosure obligations shall be structured to respect bona fide third-party intellectual-property constraints and applicable export or national-security laws, and do not transfer copyright ownership or grant public redistribution rights to the Licensor unless expressly agreed.
+
+C. Financial Transparency and Audit
+
+The commercial licensee shall maintain complete, accurate books and records sufficient to verify compliance and royalty calculations, and shall permit periodic certified reporting and reasonable independent audits subject to customary confidentiality and data-protection safeguards.
+
+D. Scope Restrictions
+
+Unless expressly stated in the Commercial Agreement, commercial or institutional licences do not permit sublicensing, assignment, change-of-control transfer or use outside the expressly designated Covered Products, entities, territories and headcount or deployment caps.
+
+4.3 Additional Negotiated Conditions
+
+The Licensor may require minimum annual commitments, escrow, security-assurance undertakings, attribution, broader disclosure or bespoke operational covenants, which bind the parties only when set out in a signed Commercial Agreement.
+
+4.4 Alternative Commercial and Institutional Terms
+
+At its sole and unfettered discretion, the Licensor may negotiate or grant alternative written arrangements, including fixed-fee or subscription licences, per-deployment enterprise licences, modified source-disclosure terms, or fee-waived or bespoke written authorisations for selected government, defence, law-enforcement, incident-response or public-interest partners.
+
+The Licensor is under no obligation to offer, enter into, renew or explain the refusal of any Commercial Agreement or written authorisation.
+
+4.5 Unauthorised Use and Remedies
+
+Unauthorised Commercial Exploitation confers no retroactive licence and creates neither a Commercial Agreement nor an automatic liquidated debt equal to the proposal in Section 4.2. The Licensor reserves all remedies available at law and in equity, including interim and final injunctive relief, delivery up, damages for proven loss, an account of profits, or reasonable user-principle / hypothetical-negotiation damages where supported by law and evidence. The Licensor's opening proposal in Section 4.2 does not cap or pre-determine judicial remedies, and the Licensor reserves the right to seek additional statutory damages (including under section 97(2) of the Copyright, Designs and Patents Act 1988) where justified by the flagrancy of the infringement and the benefit accrued to the infringer.
+
+5. MODIFICATIONS, REDISTRIBUTION AND CONTRIBUTIONS
+
+Licensees may create and privately use Modifications solely for eligible Non-Commercial Use. Nothing in this Licence compels a Licensee to publish private Modifications used strictly for Non-Commercial Use.
+
+Redistribution of the Software or any Modification under this Licence is permitted solely where all of the following conditions are satisfied:
+
+a. The redistribution is strictly for Non-Commercial Use and involves no fee or commercial bundle.
+b. A complete, unmodified copy of this Licence (SRSL-1.2) accompanies every redistributed copy.
+c. All copyright, attribution, SPDX and disclaimer notices in the Software are preserved intact.
+d. Any modified files carry prominent notices stating that they were changed and the date of change.
+e. Recipients are clearly notified that any Commercial Exploitation requires a separate written Commercial Agreement from the Licensor.
+f. The redistributor holds all rights necessary to distribute any third-party or original material included without conflicting with this Licence.
+
+No Licensee may use the name, trade names, service marks or branding of SWORD Intelligence, or label a Modification as an official SWORD release, without prior written permission.
+
+5.1 Inbound Contributions
+
+Unless a Contribution is governed by a separate written contributor agreement executed by the Licensor, any person who intentionally submits a Contribution to the Licensor for inclusion in the Software retains copyright in their original work and hereby grants the Licensor (SWORD Intelligence) a perpetual, irrevocable, worldwide, non-exclusive, royalty-free, transferable and fully sublicensable licence under all applicable copyright, database and patent rights controlled by the contributor in that Contribution to reproduce, modify, prepare derivative works of, publicly perform, publicly display, distribute, and relicense or sublicense the Contribution (and derivative works thereof) under this Licence, any subsequent version of SRSL, and any Commercial Agreement or bespoke written authorisation granted by the Licensor under Section 4, without any duty of accounting or payment to the contributor.
+
+By submitting a Contribution, the contributor represents in good faith that they are legally entitled to grant the foregoing rights and that, to their knowledge, the Contribution does not violate any third-party intellectual-property right or confidentiality obligation.
+
+6. INTELLECTUAL PROPERTY, PATENTS AND RESERVED RIGHTS
+
+All copyrights, database rights, trademarks, trade secrets and other intellectual-property rights in the Software remain the exclusive property of their respective owners. No title or ownership interest is transferred by this Licence.
+
+Save as expressly granted to the Licensor for Contributions under Section 5.1, no express or implied licence under any patent or patent application is granted by this Licence except to the minimum extent compulsorily implied by mandatory law for Non-Commercial Use.
+
+If a Licensee institutes, threatens in writing or materially assists any patent litigation or administrative proceeding (including a counterclaim or cross-claim) alleging that the Software, or its development, distribution or use, infringes any patent, all permissions granted to that Licensee under this Licence shall terminate automatically as of the date such claim or proceeding is initiated.
+
+All rights not expressly granted in this Licence are reserved by the Licensor.
+
+7. THIRD-PARTY COMPONENTS
+
+The Software may incorporate, interface with or be distributed alongside independently licensed third-party components. Such components remain governed by their respective upstream licences and copyright notices.
+
+This Licence does not purport to restrict or override rights granted by upstream open-source or third-party licences in respect of those third-party components themselves, while governing the Licensor's own original code, selection, arrangement and Modifications comprising the Software.
+
+8. TERMINATION AND LIMITED CURE
+
+All permissions granted to a Licensee under this Licence terminate immediately and automatically upon any material breach of its terms by that Licensee, to the fullest extent permitted by applicable law.
+
+No cure period, grace period or interim permission applies to any breach of Section 3 (unauthorised Commercial Exploitation), Section 3.1 (unauthorised AI, ML, RAG or TDM use) or Section 6 (patent retaliation).
+
+Solely in the case of an inadvertent, good-faith breach of the non-commercial notice or attribution requirements in Section 5 (where no unauthorised Commercial Exploitation or Section 3.1 breach has occurred), if the Licensee ceases or fully remedies the non-compliance within thirty (30) days after first becoming aware of it or receiving written notice from the Licensor (whichever occurs earlier), the Licensee's permissions under Section 2 are reinstated prospectively, provided the Licensee has not previously breached this Licence. In all other cases, terminated rights may be reinstated solely by an express written instrument signed by the Licensor.
+
+Upon termination, the former Licensee must immediately cease all reproduction, execution, modification and distribution of the Software that requires permission under this Licence. Post-termination exercise of reserved rights without statutory authority may constitute actionable infringement. Termination does not affect accrued causes of action, remedies or Sections 1, 4.5, 5.1, 6 and 8 through 15.
+
+Permissions held by compliant downstream Non-Commercial Use recipients are not terminated solely by reason of an upstream distributor's independent breach.
+
+9. DISCLAIMER OF WARRANTY
+
+To the maximum extent permitted by applicable law, the Software is provided gratis on an "AS IS" and "AS AVAILABLE" basis, with all faults and without any warranty, representation, condition or undertaking of any kind, whether express, implied, statutory or collateral, including any implied warranties or conditions of merchantability, satisfactory quality, fitness for a particular purpose, accuracy, security, non-infringement, quiet enjoyment or uninterrupted or error-free operation.
+
+The Licensee bears sole responsibility for verifying the safety, legality, security and suitability of the Software before compiling, executing or relying upon it in any environment. Nothing in this Section excludes mandatory statutory warranties or consumer rights that cannot lawfully be excluded.
+
+10. LIMITATION OF LIABILITY
+
+To the maximum extent permitted by applicable law, in no event shall the Licensor or any contributor be liable to the Licensee or any third party for any loss or damage of any kind arising out of or in connection with this Licence or the use of, reliance upon or inability to use the Software—whether direct, indirect, incidental, special, exemplary, punitive or consequential, and including without limitation loss of profits, revenue, savings, business opportunity, goodwill, data, system integrity or security—whether framed in contract, tort (including negligence), breach of statutory duty, misrepresentation, restitution or otherwise, even if advised of the possibility of such loss or damage.
+
+Where applicable law does not permit a complete exclusion of liability for a particular claim (other than a non-excludable liability listed below), the total aggregate liability of the Licensor and all contributors combined for all claims arising out of or in connection with the Software or this Licence shall not exceed the greater of: (a) the total licence fees actually paid by the Licensee to the Licensor under this Licence for the Software (being zero pounds sterling, £0, for Non-Commercial Use); or, solely where a court of competent jurisdiction holds a positive nominal figure necessary for enforceability, (b) fifty pounds sterling (£50 GBP).
+
+Nothing in this Licence excludes or limits liability for fraud or fraudulent misrepresentation, death or personal injury caused by negligence, or any other liability to the extent that it cannot lawfully be excluded or limited under the laws of England and Wales or other mandatory applicable law.
+
+11. STATUTORY RIGHTS
+
+Nothing in this Licence excludes, restricts or overrides mandatory statutory rights or exceptions that cannot lawfully be excluded by conditional licence, including applicable mandatory provisions of the Copyright, Designs and Patents Act 1988 and mandatory consumer-protection legislation. Where any clause conflicts with mandatory law, that clause shall be construed and enforced to the maximum extent lawfully permissible.
+
+12. SEVERABILITY
+
+If any provision or part-provision of this Licence is held by a court of competent jurisdiction to be unlawful, void or unenforceable, that provision shall be deemed modified to the minimum extent necessary to make it valid and enforceable consistently with the withholding of commercial and institutional rights, or if such modification is not possible, severed, without affecting the validity and enforceability of the remaining provisions. Under no circumstances shall the invalidity or severance of any restriction enlarge the affirmative Section 2 grant beyond Non-Commercial Use.
+
+13. GOVERNING LAW AND JURISDICTION
+
+This Licence and any dispute or claim (including non-contractual disputes or claims) arising out of or in connection with it or its subject matter shall be governed by and construed in accordance with the laws of England and Wales, subject only to mandatory local statutory protections that cannot lawfully be displaced.
+
+Subject to mandatory jurisdictional rules, the courts of England and Wales shall have exclusive jurisdiction to settle any dispute arising out of or in connection with this Licence, save that nothing in this Section restricts the Licensor from applying for injunctive, interim, conservatory or intellectual-property infringement relief in any court of competent jurisdiction worldwide where unauthorised use or infringement occurs or is threatened.
+
+Separate Commercial Agreements may specify their own governing law, venue and arbitration or dispute-resolution clauses.
+
+14. LICENCE VERSIONS
+
+This document constitutes SRSL-1.2 (`SPDX-License-Identifier: LicenseRef-SRSL-1.2`) and governs all copies of Software expressly distributed under SRSL-1.2.
+
+The Licensor may publish revised versions of SRSL from time to time. Unless expressly stated by the Licensor in the distribution notice for a given work (such as an explicit "or any later version" grant), a Licensee may not substitute a different version of SRSL for the exact version under which their copy was supplied.
+
+Publication of SRSL-1.2 does not retroactively revoke permissions validly exercised on copies previously supplied under SRSL-1.0 or SRSL-1.1, which remain governed by the version under which they were supplied unless upgraded terms are offered and accepted. Where applicable, earlier SRSL version texts may be retained in an accompanying LICENSES directory for historical reference.
+
+15. ENTIRE LICENCE AND NO WAIVER
+
+This document sets out the complete terms of the conditional copyright permissions offered for Non-Commercial Use of the Software. A person who does not accept or comply with these conditions receives no permission under SRSL-1.2 beyond rights independently conferred by mandatory law.
+
+No failure or delay by the Licensor in exercising any right or remedy shall operate as a waiver or acquiescence, nor shall any informal statement in documentation, commit messages, issue trackers, chat channels or repository metadata vary these terms or grant commercial or institutional permission unless embodied in a Commercial Agreement signed by an authorised representative of the Licensor.
+
+END OF SWORD RESTRICTED SOURCE LICENCE — VERSION 1.2
