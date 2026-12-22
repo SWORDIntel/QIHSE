@@ -1,4 +1,4 @@
-/* SPDX-License-Identifier: LicenseRef-SRSL-1.1 */
+/* SPDX-License-Identifier: LicenseRef-SRSL-1.2 */
 /* Command-level regression for per-lane CT ownership on one RESP process. */
 #ifndef _GNU_SOURCE
 #define _GNU_SOURCE

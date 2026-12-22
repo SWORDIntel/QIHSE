@@ -1,4 +1,4 @@
-/* SPDX-License-Identifier: LicenseRef-SRSL-1.1 */
+/* SPDX-License-Identifier: LicenseRef-SRSL-1.2 */
 #ifndef QIHSE_CODEGRAPH_SOURCE_H
 #define QIHSE_CODEGRAPH_SOURCE_H
 #include "qihse_auth.h"

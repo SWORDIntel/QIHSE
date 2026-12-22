@@ -1,4 +1,4 @@
-/* SPDX-License-Identifier: LicenseRef-SRSL-1.1 */
+/* SPDX-License-Identifier: LicenseRef-SRSL-1.2 */
 #ifndef QIHSE_CODEGRAPH_GENERATION_ADAPTER_H
 #define QIHSE_CODEGRAPH_GENERATION_ADAPTER_H
 #include "qihse_codegraph_generation.h"

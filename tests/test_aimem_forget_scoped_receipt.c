@@ -1,4 +1,4 @@
-/* SPDX-License-Identifier: LicenseRef-SRSL-1.1 */
+/* SPDX-License-Identifier: LicenseRef-SRSL-1.2 */
 /* Exact scoped forget retries survive restart and never expose high data. */
 #include "aimem_fixture_cleanup.h"
 #include "qihse_ai_memory.h"

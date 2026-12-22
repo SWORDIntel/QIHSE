@@ -1,4 +1,4 @@
-/* SPDX-License-Identifier: LicenseRef-SRSL-1.1 */
+/* SPDX-License-Identifier: LicenseRef-SRSL-1.2 */
 #ifndef QIHSE_CT_GROUP_CONFIG_H
 #define QIHSE_CT_GROUP_CONFIG_H
 

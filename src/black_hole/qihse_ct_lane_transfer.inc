@@ -1,4 +1,4 @@
-/* SPDX-License-Identifier: LicenseRef-SRSL-1.1 */
+/* SPDX-License-Identifier: LicenseRef-SRSL-1.2 */
 /* Exact-bitmap CT2 transfer helpers. Included after qihse_ct_range_export.inc
  * so the authenticated QFS snapshot types and row codec are available. */
 
