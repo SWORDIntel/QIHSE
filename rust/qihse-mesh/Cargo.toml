@@ -4,7 +4,7 @@ version = "0.1.0"
 edition = "2021"
 rust-version = "1.74"
 description = "QIHSE encrypted, hint-only LAN discovery (no membership or data authority)"
-license = "LicenseRef-SRSL-1.1"
+license-file = "../../LICENSE"
 
 [lib]
 name = "qihse_mesh"

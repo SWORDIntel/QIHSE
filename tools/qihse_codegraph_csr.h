@@ -1,4 +1,4 @@
-/* SPDX-License-Identifier: LicenseRef-SRSL-1.1 */
+/* SPDX-License-Identifier: LicenseRef-SRSL-1.2 */
 #ifndef QIHSE_CODEGRAPH_CSR_H
 #define QIHSE_CODEGRAPH_CSR_H
 #include <stdbool.h>

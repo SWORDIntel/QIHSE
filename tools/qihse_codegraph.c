@@ -1,4 +1,4 @@
-/* SPDX-License-Identifier: LicenseRef-SRSL-1.1 */
+/* SPDX-License-Identifier: LicenseRef-SRSL-1.2 */
 /*
  * QIHSE CodeGraph v1: offline, durable, structural-code graph CLI.
  * CRG supplies canonical, evidence-tagged JSONL. QIHSE KV owns snapshot

@@ -1,4 +1,4 @@
-/* SPDX-License-Identifier: LicenseRef-SRSL-1.1 */
+/* SPDX-License-Identifier: LicenseRef-SRSL-1.2 */
 #define _GNU_SOURCE
 #define _XOPEN_SOURCE 700
 #ifdef NDEBUG

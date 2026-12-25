@@ -1,4 +1,4 @@
-/* SPDX-License-Identifier: LicenseRef-SRSL-1.1 */
+/* SPDX-License-Identifier: LicenseRef-SRSL-1.2 */
 #ifndef QIHSE_CODEGRAPH_CHUNKED_H
 #define QIHSE_CODEGRAPH_CHUNKED_H
 #include "qihse_codegraph_checksum.h"
