@@ -244,9 +244,14 @@ principal-bound, with Python routed through the same typed APIs:
   vector targets), `make -j30 test-vector-cli`, Rust
   `python_vector` tests, and `make -j30 test-gold` (74/74 strict, concurrent
   runner with per-workload data dirs and port blocks).
-- **Rollout:** rolling upgrade replaces `libqihse.so` per node and restarts
-  the node's daemon one at a time, keeping the previous export available for
-  rollback; no storage migration step exists.
+- **Rollout (T420 owner A, 2026-12-25):** host-native `make build-native`
+  daemon/CLI/library installed atomically into `/opt/QIHSE/{bin,lib}` (daemon
+  `557c28ce…`, lib `0daa1ba6…`, admin-cli `9fffafb8…`); previous runtime kept
+  under `/opt/qihse-releases/rolling-9d596c7f-t420/`. Owner unit manifest check
+  passed; `qihse-node0` restarted and verified with an authenticated
+  server-pinned Operator QKP session (`CLUSTER NODES`, `DBSIZE`, scoped
+  SET/GET/DEL on owned slots). `qihse-fan-agent` and `qihse-studio` restarted
+  onto the new library. Other owners untouched (owner-only scope).
 
 Until the inventory, per-surface security and behavior evidence, matched
 export, full suite and explicit local switch/rollback approval are complete,
