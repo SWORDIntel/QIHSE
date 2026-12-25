@@ -379,7 +379,7 @@ void qihse_vector_db_adapter_unlock(qihse_vector_db_t vdb);
  *
  * @param backend Vector database backend to use
  * @param uma UMA manager for memory management
- * @param db_path Path to the .qdb container file (NULL for ephemeral in-memory)
+ * @param db_path NULL for ephemeral in-memory; persistent paths require create_user
  * @return Vector database handle, or NULL on failure
  */
 qihse_vector_db_t qihse_vector_db_create(
@@ -393,7 +393,7 @@ qihse_vector_db_t qihse_vector_db_create(
  *
  * @param backend Vector database backend to use for compatibility
  * @param uma UMA manager for vector and metadata buffers
- * @param db_path Path to the .qdb single-file container (NULL for ephemeral)
+ * @param db_path NULL for ephemeral; persistent paths require open_user
  * @param flags Open flags (QIHSE_VDB_OPEN_* bitmask)
  * @return Vector database handle, or NULL on failure
  */
@@ -404,6 +404,22 @@ qihse_vector_db_t qihse_vector_db_open(
     uint32_t flags
 );
 
+/* Persistent handles require a live system-tenant principal. The principal is
+ * borrowed by the handle; keep it alive until close_user completes. Snapshot
+ * preflight requires access to every indexed row and byte of payload. Only
+ * independently authenticated labelled WAL v2 records replay; v1 WAL and
+ * unauthenticated tails deny without truncation. mmap, legacy sidecar loading,
+ * and TRUNCATE remain unsupported. Raw persistent open/create,
+ * flush/checkpoint/close and unlabelled inserts deny. */
+qihse_vector_db_t qihse_vector_db_open_user(
+    qihse_vector_db_backend_t backend, qihse_uma_manager_t uma,
+    const char* db_path, uint32_t flags, qihse_user_t* user
+);
+qihse_vector_db_t qihse_vector_db_create_user(
+    qihse_vector_db_backend_t backend, qihse_uma_manager_t uma,
+    const char* db_path, qihse_user_t* user
+);
+
 /**
  * Flush accepted writes to durable storage.
  *
@@ -411,6 +427,7 @@ qihse_vector_db_t qihse_vector_db_open(
  * @return true on success, false on failure
  */
 bool qihse_vector_db_flush(qihse_vector_db_t vdb);
+bool qihse_vector_db_flush_user(qihse_vector_db_t vdb, qihse_user_t* user);
 
 /**
  * Enable query result cache with specified capacity.
@@ -502,6 +519,7 @@ size_t qihse_vector_db_index_bytes(qihse_vector_db_t vdb);
  * @return true on success, false on failure or unsupported mode
  */
 bool qihse_vector_db_checkpoint(qihse_vector_db_t vdb);
+bool qihse_vector_db_checkpoint_user(qihse_vector_db_t vdb, qihse_user_t* user);
 
 /**
  * Compact durable state. The current implementation rewrites the snapshot and
@@ -520,6 +538,7 @@ bool qihse_vector_db_compact(qihse_vector_db_t vdb);
  * @return true on success, false on failure
  */
 bool qihse_vector_db_close(qihse_vector_db_t vdb);
+bool qihse_vector_db_close_user(qihse_vector_db_t vdb, qihse_user_t* user);
 
 /**
  * Get native file-backed persistence diagnostics.
@@ -564,6 +583,16 @@ bool qihse_vector_db_add_vectors(
     const uint64_t* ids,
     const void* const* metadata,
     const size_t* metadata_sizes
+);
+
+/* Persist labelled rows with the authenticated principal bound at file open.
+ * The raw add API above remains in-memory only. A failed WAL publication does
+ * not make an insert visible; recovery authenticates its labels before replay. */
+bool qihse_vector_db_add_vectors_user(
+    qihse_vector_db_t vdb, qihse_user_t* user,
+    const float* vectors, size_t num_vectors, size_t vector_dims,
+    const uint64_t* ids, const void* const* metadata,
+    const size_t* metadata_sizes, uint16_t classification, uint16_t sci
 );
 
 /**
@@ -920,6 +949,17 @@ bool qihse_vector_db_add_edges(
     size_t* changed_count
 );
 
+/* Principal-bound edge mutations. File-backed handles require the bound
+ * system-tenant principal; the sidecar persists atomically with the verified
+ * snapshot at flush, and reopen verifies every endpoint against labelled rows. */
+bool qihse_vector_db_add_edges_user(
+    qihse_vector_db_t vdb,
+    qihse_user_t* user,
+    const qihse_edge_input_t* edges,
+    size_t edge_count,
+    size_t* changed_count
+);
+
 /** Replace metadata on an existing typed edge. */
 bool qihse_vector_db_replace_edge(
     qihse_vector_db_t vdb,
@@ -930,9 +970,27 @@ bool qihse_vector_db_replace_edge(
     size_t metadata_size
 );
 
+bool qihse_vector_db_replace_edge_user(
+    qihse_vector_db_t vdb,
+    qihse_user_t* user,
+    uint64_t from_id,
+    uint64_t to_id,
+    const char* edge_type,
+    const void* metadata,
+    size_t metadata_size
+);
+
 /** Remove an existing typed edge. Missing edges are idempotent success. */
 bool qihse_vector_db_remove_edge(
     qihse_vector_db_t vdb,
+    uint64_t from_id,
+    uint64_t to_id,
+    const char* edge_type
+);
+
+bool qihse_vector_db_remove_edge_user(
+    qihse_vector_db_t vdb,
+    qihse_user_t* user,
     uint64_t from_id,
     uint64_t to_id,
     const char* edge_type

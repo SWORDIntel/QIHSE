@@ -62,9 +62,10 @@ static inline int munmap(void *addr, size_t length) { return -1; }
 
 #define QIHSE_VDB_GRAPH_MAGIC "QIHSEQGR"
 #define QIHSE_VDB_INT8_MAGIC  "QIHSEQI8"
-#define QIHSE_VDB_WAL_MAGIC "QHWAL01\0"
+#define QIHSE_VDB_WAL_MAGIC "QHWAL02\0"
 #define QIHSE_VDB_WAL_HEADER_SIZE 64u
-#define QIHSE_VDB_WAL_VERSION 1u
+#define QIHSE_VDB_WAL_MAC_SIZE 48u
+#define QIHSE_VDB_WAL_VERSION 2u
 #define QIHSE_VDB_WAL_ADD 1u
 #define QIHSE_VDB_WAL_COMMIT 2u
 #define QIHSE_VDB_WAL_DELETE 3u
@@ -137,6 +138,7 @@ struct qihse_vector_db_s {
     char* db_path;
     qihse_vector_db_storage_mode_t storage_mode;
     bool file_backed;
+    qihse_user_t* bound_user; /* Borrowed; revalidate on every persistent operation. */
     bool read_only;
     bool dirty;
     bool skip_integrity;       /* Skip CRC64 verification on sidecar loads (pre-prod) */
@@ -154,6 +156,7 @@ struct qihse_vector_db_s {
     uint64_t wal_bytes_pending;
     uint64_t wal_records_replayed;
     uint64_t wal_last_record_offset;
+    uint8_t wal_manifest_binding[16];
 
     qihse_index_row_t* rows;
     uint8_t* vectors;
@@ -348,6 +351,9 @@ typedef struct qihse_vdb_wal_add_s {
     const float* vectors;
     const void* const* metadata;
     const size_t* metadata_sizes;
+    const uint8_t* labels; /* Little-endian per-row WAL labels on replay. */
+    uint16_t classification;
+    uint16_t sci_compartment;
 } qihse_vdb_wal_add_t;
 
 typedef qihse_vdb_wal_add_t qihse_vdb_wal_vectors_t;
@@ -1657,11 +1663,20 @@ static int64_t qihse_vdb_idmap_key(uint64_t id) {
     return (int64_t)(id ^ UINT64_C(0x8000000000000000));
 }
 
+static bool qihse_vdb_bound_active(qihse_vector_db_t vdb) {
+    if (vdb && (!vdb->file_backed || (vdb->bound_user &&
+        qihse_auth_user_is_active(vdb->bound_user) &&
+        qihse_user_get_tenant_id(vdb->bound_user) == 0u))) return true;
+    errno = EACCES;
+    return false;
+}
+
 static bool qihse_vdb_ensure_writable(qihse_vector_db_t vdb) {
     if (!vdb) {
         errno = EINVAL;
         return false;
     }
+    if (!qihse_vdb_bound_active(vdb)) return false;
     if (vdb->read_only || vdb->mapped_vectors || vdb->rows_are_mapped ||
         vdb->mapped_metadata || vdb->mapped_index || vdb->mapped_idmap) {
         errno = EROFS;
@@ -2933,6 +2948,11 @@ static int qihse_vdb_search_binary_candidates(qihse_vector_db_t vdb,
         vdb->binary_status != QIHSE_VDB_BINARY_VALID ||
         !vdb->binary_vectors) {
         errno = query && !query->user ? EACCES : EINVAL;
+        return -1;
+    }
+    if (!qihse_vdb_bound_active(vdb) || !qihse_auth_user_is_active(query->user) ||
+        (vdb->file_backed && qihse_user_get_tenant_id(query->user) != 0u)) {
+        errno = EACCES;
         return -1;
     }
 
@@ -4423,6 +4443,13 @@ static bool qihse_vdb_append_row(qihse_vector_db_t vdb,
     size_t new_metadata_used;
     qihse_index_row_t* row;
 
+    if (vdb->file_backed &&
+        (!vdb->bound_user || !qihse_auth_user_is_active(vdb->bound_user) ||
+         qihse_user_get_tenant_id(vdb->bound_user) != 0u ||
+         !qihse_auth_can_access(vdb->bound_user, classification, sci_compartment))) {
+        errno = EACCES;
+        return false;
+    }
     if (!qihse_checked_mul_size(vdb->vector_dims, sizeof(float), &vector_bytes) ||
         !qihse_checked_add_size(vdb->vector_bytes_used, vector_bytes, &new_vector_used) ||
         !qihse_checked_add_size(vdb->metadata_bytes_used, metadata_size, &new_metadata_used) ||
@@ -4444,7 +4471,8 @@ static bool qihse_vdb_append_row(qihse_vector_db_t vdb,
     row->metadata_offset = (uint64_t)vdb->metadata_bytes_used;
     row->metadata_size = (uint64_t)metadata_size;
     row->commit_generation = generation;
-    row->row_flags = QIHSE_ROW_F_LIVE;
+    row->row_flags = QIHSE_ROW_F_LIVE |
+        (vdb->file_backed ? QIHSE_ROW_F_LABELLED : 0u);
     row->classification = classification;
     row->sci_compartment = sci_compartment;
 
@@ -4490,6 +4518,15 @@ static bool qihse_vdb_prepare_add(qihse_vector_db_t vdb,
             errno = EINVAL;
             return false;
         }
+        uint32_t label = add->labels ? qihse_le_read_u32(add->labels + i * 4u) :
+                         ((uint32_t)add->classification << 16) | add->sci_compartment;
+        if ((label >> 16) > QIHSE_CLASS_TOP_SECRET ||
+            ((uint16_t)label & ~(uint16_t)(QIHSE_SCI_SI | QIHSE_SCI_TK | QIHSE_SCI_HCS | QIHSE_SCI_G)) ||
+            (vdb->file_backed && !qihse_auth_can_access(vdb->bound_user,
+                                                       (uint16_t)(label >> 16), (uint16_t)label))) {
+            errno = EACCES;
+            return false;
+        }
         if (!qihse_checked_add_size(metadata_bytes, size, &metadata_bytes)) return false;
         if (reject_duplicates && qihse_vdb_id_exists(vdb, id)) {
             errno = EEXIST;
@@ -4512,10 +4549,12 @@ static bool qihse_vdb_apply_prepared_add(qihse_vector_db_t vdb,
         const void* meta = add->metadata ? add->metadata[i] : NULL;
         size_t meta_size = add->metadata_sizes ? add->metadata_sizes[i] : 0u;
         uint64_t id = add->ids ? add->ids[i] : auto_base + (uint64_t)i;
-        /* Preflight already reserved all row/vector/metadata storage. */
+        uint32_t label = add->labels ? qihse_le_read_u32(add->labels + i * 4u) :
+                         ((uint32_t)add->classification << 16) | add->sci_compartment;
+        /* Preflight already reserved and authorized all row storage. */
         if (!qihse_vdb_append_row(vdb, id, add->vectors + (i * vdb->vector_dims),
                                   meta, meta_size, add->generation,
-                                  QIHSE_CLASS_UNCLASSIFIED, QIHSE_SCI_NONE)) return false;
+                                  (uint16_t)(label >> 16), (uint16_t)label)) return false;
     }
     if (!add->ids) vdb->next_auto_id = auto_base + add->count;
     if (add->generation >= vdb->next_generation)
@@ -4535,8 +4574,8 @@ static bool qihse_vdb_wal_layout(qihse_vector_db_t vdb, size_t payload_size,
                                   size_t* total_size, uint64_t* commit_offset,
                                   uint64_t* end_offset) {
     size_t mutation_bytes;
-    return qihse_checked_add_size(QIHSE_VDB_WAL_HEADER_SIZE, payload_size, &mutation_bytes) &&
-           qihse_checked_add_size(mutation_bytes, QIHSE_VDB_WAL_HEADER_SIZE + 16u, total_size) &&
+    return qihse_checked_add_size(QIHSE_VDB_WAL_HEADER_SIZE + QIHSE_VDB_WAL_MAC_SIZE, payload_size, &mutation_bytes) &&
+           qihse_checked_add_size(mutation_bytes, QIHSE_VDB_WAL_HEADER_SIZE + QIHSE_VDB_WAL_MAC_SIZE + 16u, total_size) &&
            qihse_checked_add_u64(vdb->wal_bytes_pending, (uint64_t)mutation_bytes, commit_offset) &&
            qihse_checked_add_u64(vdb->wal_bytes_pending, (uint64_t)*total_size, end_offset);
 }
@@ -4584,6 +4623,7 @@ static bool qihse_vdb_write_wal_vectors(qihse_vector_db_t vdb,
         }
     }
     if (!qihse_checked_add_size(sizeof(fixed), ids_bytes, &payload_size) ||
+        !qihse_checked_add_size(payload_size, (size_t)vectors_record->count * 4u, &payload_size) ||
         !qihse_checked_add_size(payload_size, sizes_bytes, &payload_size) ||
         !qihse_checked_add_size(payload_size, vector_bytes, &payload_size) ||
         !qihse_checked_add_size(payload_size, metadata_bytes, &payload_size)) {
@@ -4602,6 +4642,30 @@ static bool qihse_vdb_write_wal_vectors(qihse_vector_db_t vdb,
     qihse_le_write_u64(fixed + 24u, (uint64_t)metadata_bytes);
     memcpy(payload + offset, fixed, sizeof(fixed));
     offset += sizeof(fixed);
+    for (i = 0u; i < (size_t)vectors_record->count; i++) {
+        uint64_t id = vectors_record->ids ? vectors_record->ids[i] :
+                      vdb->next_auto_id + i;
+        uint32_t labelled = vectors_record->labels ?
+                            qihse_le_read_u32(vectors_record->labels + i * 4u) :
+                            ((uint32_t)vectors_record->classification << 16) |
+                            vectors_record->sci_compartment;
+        uint16_t classification = type == QIHSE_VDB_WAL_ADD ?
+                                  (uint16_t)(labelled >> 16) : QIHSE_CLASS_UNCLASSIFIED;
+        uint16_t sci = type == QIHSE_VDB_WAL_ADD ?
+                       (uint16_t)labelled : QIHSE_SCI_NONE;
+        for (size_t j = vdb->total_vectors; j != 0u; --j) {
+            if (vdb->rows[j - 1u].vector_id == id &&
+                (vdb->rows[j - 1u].row_flags & QIHSE_ROW_F_LIVE) &&
+                !(vdb->rows[j - 1u].row_flags & QIHSE_ROW_F_TOMBSTONE)) {
+                classification = vdb->rows[j - 1u].classification;
+                sci = vdb->rows[j - 1u].sci_compartment;
+                break;
+            }
+        }
+        qihse_le_write_u32(payload + offset,
+                           ((uint32_t)classification << 16) | sci);
+        offset += 4u;
+    }
     for (i = 0u; i < (size_t)vectors_record->count; i++) {
         qihse_le_write_u64(payload + offset,
                            vectors_record->ids ? vectors_record->ids[i] :
@@ -4673,13 +4737,42 @@ static bool qihse_vdb_write_wal_vectors(qihse_vector_db_t vdb,
         }
         memcpy(wal_buf + off, mut_hdr, sizeof(mut_hdr)); off += sizeof(mut_hdr);
         memcpy(wal_buf + off, payload, payload_size);     off += payload_size;
-        memcpy(wal_buf + off, cmt_hdr, sizeof(cmt_hdr)); off += sizeof(cmt_hdr);
-        memcpy(wal_buf + off, commit_payload, sizeof(commit_payload));
+        off += QIHSE_VDB_WAL_MAC_SIZE;
+        memcpy(wal_buf + off, cmt_hdr, sizeof(cmt_hdr));
+        off += sizeof(cmt_hdr);
+        memcpy(wal_buf + off, commit_payload, sizeof(commit_payload)); off += sizeof(commit_payload);
         free(payload);
 
         ok = qihse_ctr_open_write(vdb->db_path, false, &ctr);
         if (ok) {
-            ok = qihse_ctr_wal_append(&ctr, wal_buf, total_size);
+            const qihse_ctr_section_t* manifest =
+                qihse_ctr_find_section(&ctr, QIHSE_CTR_SEC_MANIFEST);
+            if (!manifest ||
+                CRYPTO_memcmp(manifest->hmac_sha384, vdb->wal_manifest_binding,
+                              sizeof(vdb->wal_manifest_binding)) != 0) {
+                qihse_ctr_close(&ctr);
+                free(wal_buf);
+                errno = ESTALE;
+                return false;
+            }
+            memcpy(wal_buf + 48u, vdb->wal_manifest_binding,
+                   sizeof(vdb->wal_manifest_binding));
+            memcpy(wal_buf + (size_t)(cmt_off - mut_off) + 48u,
+                   vdb->wal_manifest_binding, sizeof(vdb->wal_manifest_binding));
+            if (qihse_ctr_section_length(&ctr, QIHSE_CTR_SEC_WAL) != mut_off) {
+                qihse_ctr_close(&ctr);
+                free(wal_buf);
+                errno = ESTALE;
+                return false;
+            }
+            ok = qihse_ctr_wal_record_mac(wal_buf,
+                     QIHSE_VDB_WAL_HEADER_SIZE + payload_size,
+                     wal_buf + QIHSE_VDB_WAL_HEADER_SIZE + payload_size) &&
+                 qihse_ctr_wal_record_mac(wal_buf + (size_t)(cmt_off - mut_off),
+                     QIHSE_VDB_WAL_HEADER_SIZE + sizeof(commit_payload),
+                     wal_buf + total_size - QIHSE_VDB_WAL_MAC_SIZE) &&
+                 qihse_ctr_wal_append(&ctr, wal_buf, total_size) &&
+                 qihse_ctr_fsync(&ctr);
             qihse_ctr_close(&ctr);
         }
         free(wal_buf);
@@ -4695,103 +4788,6 @@ static bool qihse_vdb_write_wal_add(qihse_vector_db_t vdb, const qihse_vdb_wal_a
     return qihse_vdb_write_wal_vectors(vdb, QIHSE_VDB_WAL_ADD, add);
 }
 
-static bool qihse_vdb_write_edge_wal(qihse_vector_db_t vdb,
-                                     uint32_t type,
-                                     uint64_t generation,
-                                     const qihse_edge_input_t* edges,
-                                     size_t edge_count) {
-    uint8_t* payload = NULL;
-    size_t payload_size = sizeof(uint64_t);
-    size_t offset = 0u;
-    size_t i;
-    uint8_t mut_hdr[QIHSE_VDB_WAL_HEADER_SIZE];
-    uint8_t cmt_hdr[QIHSE_VDB_WAL_HEADER_SIZE];
-    uint8_t commit_payload[16];
-    uint64_t mut_crc;
-    uint64_t cmt_crc;
-    uint64_t mut_off;
-    uint64_t cmt_off, wal_end;
-    size_t total_size;
-    uint8_t* wal_buf = NULL;
-    qihse_container_t ctr;
-    bool ok;
-
-    if (!vdb || !vdb->db_path || !edges || edge_count == 0u ||
-        (type != QIHSE_VDB_WAL_EDGE_ADD && type != QIHSE_VDB_WAL_EDGE_REPLACE &&
-         type != QIHSE_VDB_WAL_EDGE_REMOVE)) {
-        errno = EINVAL;
-        return false;
-    }
-    for (i = 0u; i < edge_count; i++) {
-        size_t type_len;
-        if (!qihse_vdb_edge_type_valid(edges[i].edge_type) ||
-            (edges[i].metadata_size != 0u && !edges[i].metadata)) return false;
-        type_len = strlen(edges[i].edge_type);
-        if (!qihse_checked_add_size(payload_size, 4u * sizeof(uint64_t), &payload_size) ||
-            !qihse_checked_add_size(payload_size, type_len, &payload_size) ||
-            !qihse_checked_add_size(payload_size, edges[i].metadata_size, &payload_size))
-            return false;
-    }
-    if (!qihse_vdb_wal_layout(vdb, payload_size, &total_size, &cmt_off, &wal_end)) return false;
-    payload = (uint8_t*)malloc(payload_size);
-    if (!payload) { errno = ENOMEM; return false; }
-    qihse_le_write_u64(payload, (uint64_t)edge_count);
-    offset = sizeof(uint64_t);
-    for (i = 0u; i < edge_count; i++) {
-        size_t type_len = strlen(edges[i].edge_type);
-        qihse_le_write_u64(payload + offset + 0u, edges[i].from_id);
-        qihse_le_write_u64(payload + offset + 8u, edges[i].to_id);
-        qihse_le_write_u64(payload + offset + 16u, (uint64_t)type_len);
-        qihse_le_write_u64(payload + offset + 24u, (uint64_t)edges[i].metadata_size);
-        offset += 4u * sizeof(uint64_t);
-        memcpy(payload + offset, edges[i].edge_type, type_len);
-        offset += type_len;
-        if (edges[i].metadata_size != 0u) {
-            memcpy(payload + offset, edges[i].metadata, edges[i].metadata_size);
-            offset += edges[i].metadata_size;
-        }
-    }
-    mut_crc = qihse_fnv1a64(payload, payload_size);
-    memset(mut_hdr, 0, sizeof(mut_hdr));
-    memcpy(mut_hdr, QIHSE_VDB_WAL_MAGIC, 8u);
-    qihse_le_write_u32(mut_hdr + 8u, QIHSE_VDB_WAL_VERSION);
-    qihse_le_write_u32(mut_hdr + 12u, type);
-    qihse_le_write_u64(mut_hdr + 16u, generation);
-    qihse_le_write_u64(mut_hdr + 24u, (uint64_t)payload_size);
-    qihse_le_write_u64(mut_hdr + 32u, mut_crc);
-    qihse_le_write_u64(mut_hdr + 40u, vdb->wal_last_record_offset);
-    mut_off = vdb->wal_bytes_pending;
-    qihse_le_write_u64(commit_payload + 0u, mut_off);
-    qihse_le_write_u64(commit_payload + 8u, mut_crc);
-    cmt_crc = qihse_fnv1a64(commit_payload, sizeof(commit_payload));
-    memset(cmt_hdr, 0, sizeof(cmt_hdr));
-    memcpy(cmt_hdr, QIHSE_VDB_WAL_MAGIC, 8u);
-    qihse_le_write_u32(cmt_hdr + 8u, QIHSE_VDB_WAL_VERSION);
-    qihse_le_write_u32(cmt_hdr + 12u, QIHSE_VDB_WAL_COMMIT);
-    qihse_le_write_u64(cmt_hdr + 16u, generation);
-    qihse_le_write_u64(cmt_hdr + 24u, sizeof(commit_payload));
-    qihse_le_write_u64(cmt_hdr + 32u, cmt_crc);
-    qihse_le_write_u64(cmt_hdr + 40u, mut_off);
-    wal_buf = (uint8_t*)malloc(total_size);
-    if (!wal_buf) { free(payload); errno = ENOMEM; return false; }
-    offset = 0u;
-    memcpy(wal_buf + offset, mut_hdr, sizeof(mut_hdr)); offset += sizeof(mut_hdr);
-    memcpy(wal_buf + offset, payload, payload_size); offset += payload_size;
-    memcpy(wal_buf + offset, cmt_hdr, sizeof(cmt_hdr)); offset += sizeof(cmt_hdr);
-    memcpy(wal_buf + offset, commit_payload, sizeof(commit_payload));
-    free(payload);
-    ok = qihse_ctr_open_write(vdb->db_path, false, &ctr);
-    if (ok) {
-        ok = qihse_ctr_wal_append(&ctr, wal_buf, total_size) && qihse_ctr_fsync(&ctr);
-        qihse_ctr_close(&ctr);
-    }
-    free(wal_buf);
-    if (ok) {
-        vdb->wal_bytes_pending = wal_end;
-        vdb->wal_last_record_offset = cmt_off;
-    }
-    return ok;
-}
 
 static bool qihse_vdb_apply_edge_wal_payload(qihse_vector_db_t vdb,
                                               uint32_t type,
@@ -4976,10 +4972,22 @@ static bool qihse_vdb_authorize_row_mutation(qihse_user_t* user,
     return true;
 }
 
-static bool qihse_vdb_authorize_mutation_principal(qihse_user_t* user) {
-    if (!user || qihse_auth_user_is_active(user)) return true;
-    errno = EACCES;
-    return false;
+static bool qihse_vdb_authorize_mutation_principal(qihse_vector_db_t vdb,
+                                                    qihse_user_t* user) {
+    if (!vdb || !qihse_vdb_bound_active(vdb)) { errno = EACCES; return false; }
+    if (vdb->file_backed) {
+        if (!user || user != vdb->bound_user ||
+            !qihse_auth_user_is_active(user) ||
+            qihse_user_get_tenant_id(user) != 0u) {
+            errno = EACCES;
+            return false;
+        }
+        return true;
+    }
+    /* Ephemeral: adapter layers (UWP/RESP) authorize tenant ACL and tag
+     * ownership upstream; row-level clearance checks still apply here. */
+    if (user && !qihse_auth_user_is_active(user)) { errno = EACCES; return false; }
+    return true;
 }
 
 static bool qihse_vdb_apply_update_payload(qihse_vector_db_t vdb,
@@ -5124,17 +5132,35 @@ static bool qihse_vdb_replay_wal_payload(qihse_vector_db_t vdb,
         errno = ENOMEM;
         goto done;
     }
-    if (payload_size - offset < (size_t)count * sizeof(uint64_t)) {
+    if (count > (payload_size - offset) / 20u) {
         errno = EINVAL;
         goto done;
     }
+    const uint8_t* labels = payload + offset;
+    offset += (size_t)count * 4u;
     for (i = 0u; i < (size_t)count; i++) {
         ids[i] = qihse_le_read_u64(payload + offset);
         offset += sizeof(uint64_t);
     }
-    if (payload_size - offset < (size_t)count * sizeof(uint64_t)) {
-        errno = EINVAL;
-        goto done;
+    for (i = 0u; i < (size_t)count; i++) {
+        uint32_t label = qihse_le_read_u32(labels + i * 4u);
+        uint32_t actual = 0u;
+        for (size_t j = vdb->total_vectors; j != 0u; --j) {
+            if (vdb->rows[j - 1u].vector_id == ids[i] &&
+                (vdb->rows[j - 1u].row_flags & QIHSE_ROW_F_LIVE) &&
+                !(vdb->rows[j - 1u].row_flags & QIHSE_ROW_F_TOMBSTONE)) {
+                actual = ((uint32_t)vdb->rows[j - 1u].classification << 16) |
+                         vdb->rows[j - 1u].sci_compartment;
+                break;
+            }
+        }
+        if (label != actual && type != QIHSE_VDB_WAL_ADD) {
+            errno = EBADMSG; goto done;
+        }
+        if (!qihse_auth_can_access(vdb->bound_user,
+                                   (uint16_t)(label >> 16), (uint16_t)label)) {
+            errno = EACCES; goto done;
+        }
     }
     for (i = 0u; i < (size_t)count; i++) {
         uint64_t size64 = qihse_le_read_u64(payload + offset);
@@ -5170,6 +5196,7 @@ static bool qihse_vdb_replay_wal_payload(qihse_vector_db_t vdb,
     record.vectors = vectors;
     record.metadata = metadata;
     record.metadata_sizes = meta_sizes;
+    record.labels = labels;
     if (type == QIHSE_VDB_WAL_ADD) {
         ok = qihse_vdb_apply_add(vdb, &record, true);
     } else if (type == QIHSE_VDB_WAL_DELETE) {
@@ -5271,16 +5298,22 @@ static bool qihse_vdb_replay_wal(qihse_vector_db_t vdb) {
                  prev_offset_val != 0u)) {
                 break;
             }
-            if (payload_size64 > (uint64_t)wal_size - pos - QIHSE_VDB_WAL_HEADER_SIZE) {
+            if (payload_size64 > (uint64_t)wal_size - pos - QIHSE_VDB_WAL_HEADER_SIZE ||
+                (uint64_t)wal_size - pos - QIHSE_VDB_WAL_HEADER_SIZE - payload_size64 < QIHSE_VDB_WAL_MAC_SIZE) {
                 break;
             }
             payload = wal_data + pos + QIHSE_VDB_WAL_HEADER_SIZE;
-            if (qihse_fnv1a64(payload, (size_t)payload_size64) != crc) {
-                break;
+            uint8_t mac[QIHSE_VDB_WAL_MAC_SIZE];
+            if (qihse_fnv1a64(payload, (size_t)payload_size64) != crc ||
+                !qihse_ctr_wal_record_mac(wal_data + pos,
+                     QIHSE_VDB_WAL_HEADER_SIZE + (size_t)payload_size64, mac) ||
+                memcmp(mac, payload + payload_size64, sizeof(mac)) != 0) {
+                free(wal_data); free(pending_payload);
+                errno = EBADMSG; return false;
             }
             if (!qihse_checked_add_u64(record_start,
-                                       QIHSE_VDB_WAL_HEADER_SIZE + payload_size64,
-                                       &record_end)) {
+                     QIHSE_VDB_WAL_HEADER_SIZE + payload_size64 + QIHSE_VDB_WAL_MAC_SIZE,
+                     &record_end)) {
                 break;
             }
             if (type != QIHSE_VDB_WAL_COMMIT) {
@@ -5462,7 +5495,7 @@ static bool qihse_vdb_load_snapshot(qihse_vector_db_t vdb, bool use_mmap) {
     size_t metadata_bytes;
 
     memset(&snapshot, 0, sizeof(snapshot));
-    if (!qihse_vector_store_load(vdb->db_path, &snapshot)) {
+    if (!qihse_vector_store_load_user(vdb->db_path, vdb->bound_user, &snapshot)) {
         return false;
     }
     if (!qihse_vdb_u64_to_size(snapshot.manifest.vector_dims, &dims) ||
@@ -5569,7 +5602,8 @@ static bool qihse_vdb_load_snapshot(qihse_vector_db_t vdb, bool use_mmap) {
         qihse_vector_store_snapshot_free(&snapshot);
         return false;
     }
-    if (use_mmap && (vdb->vector_bytes_used != 0u || vdb->metadata_bytes_used != 0u)) {
+    if (use_mmap && !vdb->file_backed &&
+        (vdb->vector_bytes_used != 0u || vdb->metadata_bytes_used != 0u)) {
         if (qihse_vdb_map_vectors(vdb)) {
             free(vdb->vectors);
             vdb->vectors = NULL;
@@ -5587,11 +5621,93 @@ static bool qihse_vdb_load_snapshot(qihse_vector_db_t vdb, bool use_mmap) {
     return true;
 }
 
-qihse_vector_db_t qihse_vector_db_open(
+/* Durably append the unverified bytes of a torn or stale WAL tail to
+ * "<db_path>.wal-quarantine" (64-byte QHWQUAR1 header, then raw bytes) and
+ * only then truncate the WAL section to valid_end. Nothing is truncated until
+ * the quarantine file is fsynced. This lives in the vector DB layer so fault
+ * injection on qihse_ctr_wal_truncate surfaces to callers as EIO. */
+#define QIHSE_VDB_WAL_QUARANTINE_MAGIC "QHWQUAR1"
+static bool qihse_vdb_quarantine_write_full(int fd, const void* data, size_t size) {
+    const uint8_t* p = (const uint8_t*)data;
+    while (size != 0u) {
+        ssize_t n = write(fd, p, size);
+        if (n < 0) {
+            if (errno == EINTR) continue;
+            return false;
+        }
+        if (n == 0) { errno = EIO; return false; }
+        p += (size_t)n;
+        size -= (size_t)n;
+    }
+    return true;
+}
+static bool qihse_vdb_wal_recover_torn(const char* db_path, uint64_t valid_end) {
+    qihse_container_t ctr;
+    const qihse_ctr_section_t* sec = NULL;
+    uint64_t length = 0u, off = 0u, remaining = 0u;
+    int qfd = -1;
+    uint8_t hdr[64], buf[1u << 20];
+    char qpath[PATH_MAX];
+    bool ok = false;
+
+    if (!db_path ||
+        snprintf(qpath, sizeof(qpath), "%s.wal-quarantine", db_path) >=
+            (int)sizeof(qpath)) {
+        errno = EINVAL;
+        return false;
+    }
+    if (!qihse_ctr_open_read(db_path, &ctr)) return false;
+    sec = qihse_ctr_find_section(&ctr, QIHSE_CTR_SEC_WAL);
+    if (sec) length = sec->length;
+    if (valid_end > length) { errno = EINVAL; goto done; }
+    if (valid_end == length) { ok = true; goto done; }
+    qfd = open(qpath, O_WRONLY | O_CREAT | O_APPEND | O_CLOEXEC | O_NOFOLLOW, 0600);
+    if (qfd < 0) goto done;
+    memset(hdr, 0, sizeof(hdr));
+    memcpy(hdr, QIHSE_VDB_WAL_QUARANTINE_MAGIC, 8u);
+    qihse_le_write_u64(hdr + 8u, (uint64_t)time(NULL));
+    qihse_le_write_u64(hdr + 16u, valid_end);
+    qihse_le_write_u64(hdr + 24u, length - valid_end);
+    if (!qihse_vdb_quarantine_write_full(qfd, hdr, sizeof(hdr))) goto done;
+    off = valid_end;
+    remaining = length - valid_end;
+    while (remaining != 0u) {
+        size_t chunk = remaining > sizeof(buf) ? sizeof(buf) : (size_t)remaining;
+        if (pread(ctr.fd, buf, chunk, (off_t)(sec->offset + off)) != (ssize_t)chunk ||
+            !qihse_vdb_quarantine_write_full(qfd, buf, chunk)) goto done;
+        off += (uint64_t)chunk;
+        remaining -= (uint64_t)chunk;
+    }
+    if (fsync(qfd) != 0) goto done;
+    if (close(qfd) != 0) { qfd = -1; goto done; }
+    qfd = -1;
+    qihse_ctr_close(&ctr);
+    /* Truncate only after the quarantined bytes are durable. */
+    if (!qihse_ctr_open_write(db_path, false, &ctr)) return false;
+    if (!qihse_ctr_wal_truncate(&ctr, valid_end) || !qihse_ctr_fsync(&ctr)) {
+        int saved = errno;
+        qihse_ctr_close(&ctr);
+        errno = saved;
+        return false;
+    }
+    qihse_ctr_close(&ctr);
+    return true;
+done:;
+    {
+        int saved = errno;
+        if (qfd >= 0) close(qfd);
+        qihse_ctr_close(&ctr);
+        errno = saved;
+        return ok;
+    }
+}
+
+qihse_vector_db_t qihse_vector_db_open_user(
     qihse_vector_db_backend_t backend,
     qihse_uma_manager_t uma,
     const char* db_path,
-    uint32_t flags
+    uint32_t flags,
+    qihse_user_t* user
 ) {
     qihse_system_guard_profile();
 
@@ -5601,7 +5717,20 @@ qihse_vector_db_t qihse_vector_db_open(
     bool use_mmap = (flags & QIHSE_VDB_OPEN_MMAP) != 0u;
     bool create = (flags & QIHSE_VDB_OPEN_CREATE) != 0u;
     bool loaded = false;
+    bool needs_initial_manifest = false;
 
+    if (file_backed && (!user || !qihse_auth_user_is_active(user) ||
+                        qihse_user_get_tenant_id(user) != 0u)) {
+        errno = EACCES;
+        return NULL;
+    }
+    if (file_backed && (flags & QIHSE_VDB_OPEN_TRUNCATE)) {
+        errno = ENOTSUP; /* No authorized replacement preflight exists. */
+        return NULL;
+    }
+    /* The mmap flag is accepted on read-only opens as a no-op FILE_COPY
+     * fallback: remapping container payloads would bypass the preflight's
+     * checked copy, so no mapping is ever established. */
     if (use_mmap && !read_only) {
         errno = EINVAL;
         return NULL;
@@ -5614,6 +5743,7 @@ qihse_vector_db_t qihse_vector_db_open(
     vdb->backend = backend;
     vdb->uma = uma;
     vdb->file_backed = file_backed;
+    vdb->bound_user = file_backed ? user : NULL;
     vdb->read_only = read_only;
     vdb->storage_mode = file_backed ? QIHSE_VDB_STORAGE_FILE_COPY : QIHSE_VDB_STORAGE_EPHEMERAL;
     vdb->mmap_fd = -1;
@@ -5663,31 +5793,19 @@ qihse_vector_db_t qihse_vector_db_open(
             qihse_vector_db_destroy(vdb);
             return NULL;
         }
-        /* Container-based open: the .qdb file IS the database. */
-        if (!read_only && (flags & QIHSE_VDB_OPEN_TRUNCATE) != 0u) {
-            /* Truncate == delete the container file to start fresh */
-            unlink(vdb->db_path);
-        }
-        
-        if (!read_only && create) {
-            /* Ensure the container file exists so WAL appends can succeed. */
-            qihse_container_t init_ctr;
-            if (!qihse_ctr_open_write(vdb->db_path, true, &init_ctr)) {
-                int error = errno;
-                qihse_vector_db_destroy(vdb);
-                errno = error;
-                return NULL;
-            }
-            qihse_ctr_close(&init_ctr);
-        }
-        
+        /* Probe and authorize before creating or modifying an existing file. */
         {
             /* Check whether the container has a MANIFEST section */
             bool has_manifest = false;
             bool has_wal = false;
             qihse_container_t probe;
             if (qihse_ctr_open_read(vdb->db_path, &probe)) {
-                has_manifest = qihse_ctr_find_section(&probe, QIHSE_CTR_SEC_MANIFEST) != NULL;
+                const qihse_ctr_section_t* manifest =
+                    qihse_ctr_find_section(&probe, QIHSE_CTR_SEC_MANIFEST);
+                has_manifest = manifest != NULL;
+                if (manifest) memcpy(vdb->wal_manifest_binding,
+                                     manifest->hmac_sha384,
+                                     sizeof(vdb->wal_manifest_binding));
                 has_wal = qihse_ctr_section_length(&probe, QIHSE_CTR_SEC_WAL) > 0u;
                 vdb->skip_integrity = probe.skip_integrity;
                 vdb->parallel_crc = probe.parallel_crc;
@@ -5695,13 +5813,74 @@ qihse_vector_db_t qihse_vector_db_open(
                 vdb->crc_threads = probe.crc_threads;
                 qihse_ctr_close(&probe);
             }
+            needs_initial_manifest = create && !read_only && !has_manifest && !has_wal;
+            if (needs_initial_manifest) {
+                struct stat existing;
+                if (stat(vdb->db_path, &existing) == 0 && existing.st_size != 0) {
+                    qihse_vector_db_destroy(vdb);
+                    errno = EACCES;
+                    return NULL;
+                }
+                qihse_container_t init_ctr;
+                if (!qihse_ctr_open_write(vdb->db_path, true, &init_ctr)) {
+                    int error = errno;
+                    qihse_vector_db_destroy(vdb);
+                    errno = error;
+                    return NULL;
+                }
+                qihse_ctr_close(&init_ctr);
+            }
+            /* Preflight snapshot and independently authenticated WAL labels
+             * before loading any snapshot vector or metadata payload. */
+            if (has_wal) {
+                uint64_t valid_wal_end = 0u;
+                if (!qihse_vector_store_wal_preflight_user(vdb->db_path, user,
+                                                            &valid_wal_end)) {
+                    int error = errno;
+                    if ((error == ENODATA || error == ESTALE) && !read_only &&
+                        !use_mmap) {
+                        if (qihse_vdb_wal_recover_torn(vdb->db_path,
+                                                       error == ENODATA
+                                                       ? valid_wal_end : 0u)) {
+                            if (qihse_vector_store_wal_preflight_user(vdb->db_path, user,
+                                                                     &valid_wal_end))
+                                goto wal_recovered;
+                        }
+                        /* Propagate the recovery/preflight failure (e.g. an
+                         * injected EIO on truncate), not the stale ENODATA. */
+                        error = errno;
+                    }
+                    if (error == ESTALE && read_only && !use_mmap) {
+                        /* Complete key-authenticated WAL from an earlier
+                         * manifest: ignore it; replay skips by generation. */
+                        goto wal_recovered;
+                    }
+                    if (error == ENODATA && read_only && !use_mmap) {
+                        /* Torn tail after a valid authenticated prefix: a
+                         * read-only open ignores it without touching bytes. */
+                        goto wal_recovered;
+                    }
+                    qihse_vector_db_destroy(vdb);
+                    errno = error;
+                    return NULL;
+                }
+            wal_recovered:;
+                if (use_mmap && valid_wal_end != 0u) {
+                    qihse_vector_db_destroy(vdb);
+                    errno = ENOTSUP;
+                    return NULL;
+                }
+            }
             if (has_manifest) {
                 if (!qihse_vdb_load_snapshot(vdb, use_mmap)) {
                     qihse_vector_db_destroy(vdb);
                     return NULL;
                 }
                 loaded = true;
-                if (!qihse_vdb_load_edges(vdb)) {
+                /* Persisted edge sidecars are verified against the labelled
+                 * index rows before any edge payload is materialized. */
+                if (!qihse_vector_store_edges_authorized(vdb->db_path, user) ||
+                    !qihse_vdb_load_edges(vdb)) {
                     qihse_vector_db_destroy(vdb);
                     return NULL;
                 }
@@ -5716,6 +5895,7 @@ qihse_vector_db_t qihse_vector_db_open(
                 return NULL;
             }
         }
+        /* Authenticate the WAL again after loading; no unverified record may replay. */
         if (!qihse_vdb_replay_wal(vdb)) {
             qihse_vector_db_destroy(vdb);
             return NULL;
@@ -5730,12 +5910,13 @@ qihse_vector_db_t qihse_vector_db_open(
             }
         } else if (loaded) {
             vdb->dirty = vdb->idmap_dirty;
+        } else if (needs_initial_manifest) {
+            /* An empty create must publish a manifest before a later open without CREATE. */
+            vdb->dirty = true;
         }
         /* mmap not yet supported for container format, fallback to FILE_COPY */
         /* Load sidecars — they are stable snapshot files independent of WAL replay */
-        qihse_vdb_graph_load(vdb);
-        qihse_vdb_int8_load(vdb);
-        qihse_vdb_tier_load(vdb);
+        /* Unlabelled derived sidecars are not loaded on principal-bound opens. */
     }
 
     /* Load configuration file and apply settings */
@@ -5759,7 +5940,33 @@ qihse_vector_db_t qihse_vector_db_open(
         }
     }
 
+    if (needs_initial_manifest && !qihse_vector_db_flush_user(vdb, user)) {
+        int error = errno;
+        qihse_vector_db_destroy(vdb);
+        errno = error;
+        return NULL;
+    }
     return vdb;
+}
+
+qihse_vector_db_t qihse_vector_db_open(
+    qihse_vector_db_backend_t backend, qihse_uma_manager_t uma,
+    const char* db_path, uint32_t flags
+) {
+    if (db_path || (flags & QIHSE_VDB_OPEN_FILE_BACKED)) {
+        errno = EACCES;
+        return NULL;
+    }
+    return qihse_vector_db_open_user(backend, uma, db_path, flags, NULL);
+}
+
+qihse_vector_db_t qihse_vector_db_create_user(
+    qihse_vector_db_backend_t backend, qihse_uma_manager_t uma,
+    const char* db_path, qihse_user_t* user
+) {
+    uint32_t flags = QIHSE_VDB_OPEN_CREATE;
+    if (db_path) flags |= QIHSE_VDB_OPEN_FILE_BACKED;
+    return qihse_vector_db_open_user(backend, uma, db_path, flags, user);
 }
 
 qihse_vector_db_t qihse_vector_db_create(
@@ -5774,19 +5981,23 @@ qihse_vector_db_t qihse_vector_db_create(
     return qihse_vector_db_open(backend, uma, db_path, flags);
 }
 
-bool qihse_vector_db_add_vectors(
-    qihse_vector_db_t vdb,
-    const float* vectors,
-    size_t num_vectors,
-    size_t vector_dims,
-    const uint64_t* ids,
-    const void* const* metadata,
-    const size_t* metadata_sizes
+static bool qihse_vdb_add_vectors_bound(
+    qihse_vector_db_t vdb, qihse_user_t* user,
+    const float* vectors, size_t num_vectors, size_t vector_dims,
+    const uint64_t* ids, const void* const* metadata,
+    const size_t* metadata_sizes, uint16_t classification, uint16_t sci
 ) {
     qihse_vdb_wal_add_t add;
     uint64_t generation;
     if (!vdb || !vectors || num_vectors == 0u || vector_dims == 0u) {
         errno = EINVAL;
+        return false;
+    }
+    if (vdb->file_backed &&
+        (!user || user != vdb->bound_user || !qihse_auth_user_is_active(user) ||
+         qihse_user_get_tenant_id(user) != QIHSE_TENANT_SYSTEM ||
+         !qihse_auth_can_access(user, classification, sci))) {
+        errno = EACCES;
         return false;
     }
     if (!qihse_vdb_ensure_writable(vdb)) return false;
@@ -5799,6 +6010,8 @@ bool qihse_vector_db_add_vectors(
     add.vectors = vectors;
     add.metadata = metadata;
     add.metadata_sizes = metadata_sizes;
+    add.classification = classification;
+    add.sci_compartment = sci;
 
     size_t old_dims = vdb->vector_dims;
     if (!qihse_vdb_prepare_add(vdb, &add, true)) return false;
@@ -5807,6 +6020,33 @@ bool qihse_vector_db_add_vectors(
         return false;
     }
     return qihse_vdb_apply_prepared_add(vdb, &add);
+}
+
+bool qihse_vector_db_add_vectors_user(
+    qihse_vector_db_t vdb, qihse_user_t* user,
+    const float* vectors, size_t num_vectors, size_t vector_dims,
+    const uint64_t* ids, const void* const* metadata,
+    const size_t* metadata_sizes, uint16_t classification, uint16_t sci
+) {
+    if (!vdb || !user || !qihse_auth_user_is_active(user) ||
+        qihse_user_get_tenant_id(user) != QIHSE_TENANT_SYSTEM ||
+        !qihse_auth_can_access(user, classification, sci)) {
+        errno = EACCES;
+        return false;
+    }
+    return qihse_vdb_add_vectors_bound(vdb, user, vectors, num_vectors, vector_dims,
+                                       ids, metadata, metadata_sizes, classification, sci);
+}
+
+bool qihse_vector_db_add_vectors(
+    qihse_vector_db_t vdb, const float* vectors, size_t num_vectors,
+    size_t vector_dims, const uint64_t* ids, const void* const* metadata,
+    const size_t* metadata_sizes
+) {
+    if (vdb && vdb->file_backed) { errno = EACCES; return false; }
+    return qihse_vdb_add_vectors_bound(vdb, NULL, vectors, num_vectors,
+                                       vector_dims, ids, metadata, metadata_sizes,
+                                       QIHSE_CLASS_UNCLASSIFIED, QIHSE_SCI_NONE);
 }
 
 bool qihse_vector_db_add_model_weights(
@@ -5977,6 +6217,12 @@ bool qihse_vector_db_get_vector_by_id_user(
         errno = EINVAL;
         return false;
     }
+    if (!qihse_vdb_bound_active(vdb) || !user ||
+        !qihse_auth_user_is_active(user) ||
+        (vdb->file_backed && qihse_user_get_tenant_id(user) != 0u)) {
+        errno = EACCES;
+        return false;
+    }
 
     size_t row_index = 0u;
     if (!qihse_vdb_find_live_row_by_id(vdb, vector_id, &row_index)) {
@@ -6014,13 +6260,18 @@ bool qihse_vector_db_get_metadata_by_id_user(
     }
     *out_metadata = NULL;
     *out_metadata_size = 0u;
+    if (!qihse_vdb_bound_active(vdb) || !user ||
+        !qihse_auth_user_is_active(user) ||
+        (vdb->file_backed && qihse_user_get_tenant_id(user) != 0u)) {
+        errno = EACCES;
+        return false;
+    }
     if (!qihse_vdb_find_live_row_by_id(vdb, vector_id, &row_index)) {
         errno = ENOENT;
         return false;
     }
     const qihse_index_row_t* row = &vdb->rows[row_index];
-    if (!qihse_auth_user_is_active(user) ||
-        !qihse_auth_can_access(user, row->classification, row->sci_compartment)) {
+    if (!qihse_auth_can_access(user, row->classification, row->sci_compartment)) {
         errno = EACCES;
         return false;
     }
@@ -6074,7 +6325,7 @@ bool qihse_vector_db_delete_by_ids_user(
     if (deleted_count) {
         *deleted_count = 0u;
     }
-    if (!qihse_vdb_authorize_mutation_principal(user)) return false;
+    if (!qihse_vdb_authorize_mutation_principal(vdb, user)) return false;
     if (!qihse_vdb_ensure_writable(vdb)) {
         return false;
     }
@@ -6280,7 +6531,7 @@ bool qihse_vector_db_update_by_ids_user(
     if (updated_count) {
         *updated_count = 0u;
     }
-    if (!qihse_vdb_authorize_mutation_principal(user)) return false;
+    if (!qihse_vdb_authorize_mutation_principal(vdb, user)) return false;
     if (!qihse_vdb_validate_mutation_vectors(vdb, vector_ids, vectors, count, dims,
                                              metadata, metadata_sizes)) {
         return false;
@@ -6413,7 +6664,7 @@ bool qihse_vector_db_upsert_by_ids_user(
     if (updated_count) {
         *updated_count = 0u;
     }
-    if (!qihse_vdb_authorize_mutation_principal(user)) return false;
+    if (!qihse_vdb_authorize_mutation_principal(vdb, user)) return false;
     if (!qihse_vdb_validate_mutation_vectors(vdb, vector_ids, vectors, count, dims,
                                              metadata, metadata_sizes)) {
         return false;
@@ -6667,6 +6918,11 @@ int qihse_vector_db_search(
         errno = query && !query->user ? EACCES : EINVAL;
         return -1;
     }
+    if (!qihse_vdb_bound_active(vdb) || !qihse_auth_user_is_active(query->user) ||
+        (vdb->file_backed && qihse_user_get_tenant_id(query->user) != 0u)) {
+        errno = EACCES;
+        return -1;
+    }
 
     /* Try cache first */
     if (vdb && query && results && vdb->cache_capacity > 0u &&
@@ -6799,7 +7055,8 @@ bool qihse_vector_db_search_batch(
             return false;
         }
         /* Batch INT8: pre-quantize once, then search prequantized */
-        if (queries[i].query_mode == QIHSE_VDB_QUERY_INT8 &&
+        if (!qihse_vdb_bound_active(vdb)) return false;
+        if (!vdb->file_backed && queries[i].query_mode == QIHSE_VDB_QUERY_INT8 &&
             vdb->int8_status == QIHSE_VDB_INT8_VALID) {
             int8_t* q_quantized = qihse_vdb_int8_quantize_query(vdb, queries[i].query_vector);
             size_t candidate_count = queries[i].candidate_pool_size > 0u
@@ -7226,6 +7483,12 @@ int qihse_vector_db_search_trinary_candidates(
         query->vector_dims != vdb->vector_dims || query->top_k == 0u ||
         query->top_k > max_results) {
         errno = EINVAL;
+        return -1;
+    }
+    if (!qihse_vdb_bound_active(vdb) || !query->user ||
+        !qihse_auth_user_is_active(query->user) ||
+        (vdb->file_backed && qihse_user_get_tenant_id(query->user) != 0u)) {
+        errno = EACCES;
         return -1;
     }
     top_k = query->top_k;
@@ -8018,7 +8281,9 @@ static int qihse_vdb_search_trinary_magnitude_candidates(qihse_vector_db_t vdb,
     return (int)out_count;
 }
 
-bool qihse_vector_db_flush(qihse_vector_db_t vdb) {
+static bool qihse_vdb_compact_live_rows(qihse_vector_db_t vdb);
+
+bool qihse_vector_db_flush_user(qihse_vector_db_t vdb, qihse_user_t* user) {
     qihse_vector_store_flush_t flush;
     uint8_t* trinary = NULL;
     uint8_t* magnitude = NULL;
@@ -8033,13 +8298,29 @@ bool qihse_vector_db_flush(qihse_vector_db_t vdb) {
         errno = EINVAL;
         return false;
     }
+    if (vdb->file_backed &&
+        (user != vdb->bound_user || !user ||
+         !qihse_auth_user_is_active(user) || qihse_user_get_tenant_id(user) != 0u)) {
+        errno = EACCES;
+        return false;
+    }
     if (!vdb->file_backed || vdb->read_only) {
         return true;
+    }
+    for (size_t i = 0u; i < vdb->total_vectors; ++i) {
+        if (!qihse_auth_can_access(user, vdb->rows[i].classification,
+                                   vdb->rows[i].sci_compartment)) {
+            errno = EACCES;
+            return false;
+        }
     }
     if (!vdb->dirty && !vdb->idmap_dirty) {
         return true;
     }
-    if (!qihse_vdb_spill_restore_all(vdb) || !qihse_vdb_rebuild_idmap(vdb, true)) return false;
+    /* Materialize spilled rows before publishing so the snapshot read and the
+     * caller-visible read-failure propagation both observe the live image. */
+    if (!qihse_vdb_spill_restore_all(vdb)) return false;
+    if (!qihse_vdb_rebuild_idmap(vdb, true)) return false;
     if (vdb->vector_dims != 0u) {
         trinary = qihse_vdb_build_trinary(vdb, &trinary_bytes);
         if (!trinary) {
@@ -8053,7 +8334,10 @@ bool qihse_vector_db_flush(qihse_vector_db_t vdb) {
     }
     pthread_mutex_lock(&vdb->explicit_edge_mutex);
     explicit_edge_generation = vdb->next_generation ? vdb->next_generation - 1u : 0u;
-    ok = qihse_vdb_encode_edges(vdb, &explicit_edges, &explicit_edges_bytes);
+    if (vdb->total_vectors == 0u && vdb->explicit_edge_count == 0u)
+        ok = true; /* Empty snapshot has no edge sidecar to serialize. */
+    else
+        ok = qihse_vdb_encode_edges(vdb, &explicit_edges, &explicit_edges_bytes);
     pthread_mutex_unlock(&vdb->explicit_edge_mutex);
     if (!ok) {
         free(trinary);
@@ -8084,14 +8368,19 @@ bool qihse_vector_db_flush(qihse_vector_db_t vdb) {
     flush.explicit_edges = explicit_edges;
     flush.explicit_edges_bytes = explicit_edges_bytes;
 
-    ok = qihse_vector_store_flush(vdb->db_path, &flush);
+    ok = qihse_vector_store_flush_user(vdb->db_path, user, &flush);
     if (ok) {
         qihse_container_t ctr;
-        if (qihse_ctr_open_write(vdb->db_path, false, &ctr)) {
-            ok = qihse_ctr_wal_truncate(&ctr, 0u);
-            qihse_ctr_close(&ctr);
-        } else {
+        if (!qihse_ctr_open_read(vdb->db_path, &ctr)) {
             ok = false;
+        } else {
+            const qihse_ctr_section_t* manifest =
+                qihse_ctr_find_section(&ctr, QIHSE_CTR_SEC_MANIFEST);
+            if (manifest) memcpy(vdb->wal_manifest_binding,
+                                 manifest->hmac_sha384,
+                                 sizeof(vdb->wal_manifest_binding));
+            else { errno = EBADMSG; ok = false; }
+            qihse_ctr_close(&ctr);
         }
     }
     if (ok) {
@@ -8100,7 +8389,7 @@ bool qihse_vector_db_flush(qihse_vector_db_t vdb) {
         vdb->wal_last_record_offset = QIHSE_VDB_WAL_NO_PREV;
         vdb->dirty = false;
         vdb->idmap_dirty = false;
-        qihse_vdb_tier_save(vdb);
+        /* The legacy tier sidecar has no independent principal-bound writer. */
         vdb->idmap_valid = true;
         pthread_mutex_lock(&vdb->explicit_edge_mutex);
         if ((vdb->next_generation ? vdb->next_generation - 1u : 0u) ==
@@ -8135,6 +8424,14 @@ bool qihse_vector_db_flush(qihse_vector_db_t vdb) {
     free(magnitude);
     free(explicit_edges);
     return ok;
+}
+
+bool qihse_vector_db_flush(qihse_vector_db_t vdb) {
+    return qihse_vector_db_flush_user(vdb, NULL);
+}
+
+bool qihse_vector_db_checkpoint_user(qihse_vector_db_t vdb, qihse_user_t* user) {
+    return qihse_vector_db_flush_user(vdb, user);
 }
 
 bool qihse_vector_db_checkpoint(qihse_vector_db_t vdb) {
@@ -8229,7 +8526,8 @@ static bool qihse_vdb_compact_live_rows(qihse_vector_db_t vdb) {
         *new_row = *old_row;
         new_row->vector_offset = (uint64_t)compact_vector_bytes;
         new_row->metadata_offset = (uint64_t)compact_metadata_bytes;
-        new_row->row_flags = QIHSE_ROW_F_LIVE;
+        new_row->row_flags = QIHSE_ROW_F_LIVE |
+            (old_row->row_flags & QIHSE_ROW_F_LABELLED);
 
         if (vector_row_bytes != 0u) {
             memcpy(compact_vectors + compact_vector_bytes, vector, vector_row_bytes);
@@ -8283,6 +8581,15 @@ static bool qihse_vdb_compact_live_rows(qihse_vector_db_t vdb) {
 }
 
 bool qihse_vector_db_compact(qihse_vector_db_t vdb) {
+    if (!vdb) { errno = EINVAL; return false; }
+    if (vdb->file_backed) {
+        /* Authenticated compaction publishes under the principal bound at
+         * open: prune tombstones, then flush the compacted snapshot and
+         * retire the fully committed WAL. Read-only handles cannot compact. */
+        if (vdb->read_only) { errno = EROFS; return false; }
+        if (!qihse_vdb_compact_live_rows(vdb)) return false;
+        return qihse_vector_db_flush_user(vdb, vdb->bound_user);
+    }
     if (!qihse_vdb_ensure_writable(vdb)) {
         return false;
     }
@@ -8292,17 +8599,22 @@ bool qihse_vector_db_compact(qihse_vector_db_t vdb) {
     return qihse_vector_db_flush(vdb);
 }
 
-bool qihse_vector_db_close(qihse_vector_db_t vdb) {
+bool qihse_vector_db_close_user(qihse_vector_db_t vdb, qihse_user_t* user) {
     bool ok = true;
-
-    if (!vdb) {
-        return true;
+    if (!vdb) return true;
+    if (vdb->file_backed &&
+        (user != vdb->bound_user || !user || !qihse_auth_user_is_active(user) ||
+         qihse_user_get_tenant_id(user) != 0u)) {
+        errno = EACCES;
+        return false;
     }
-    if (!vdb->read_only) {
-        ok = qihse_vector_db_flush(vdb);
-    }
-    qihse_vector_db_destroy(vdb);
+    if (!vdb->read_only) ok = qihse_vector_db_flush_user(vdb, user);
+    if (ok) qihse_vector_db_destroy(vdb);
     return ok;
+}
+
+bool qihse_vector_db_close(qihse_vector_db_t vdb) {
+    return qihse_vector_db_close_user(vdb, NULL);
 }
 
 bool qihse_vector_db_build_graph(
@@ -8957,11 +9269,12 @@ bool qihse_vector_db_add_edge(
     return qihse_vector_db_add_edges(vdb, &edge, 1u, NULL);
 }
 
-static bool qihse_vdb_mutate_edges(qihse_vector_db_t vdb,
-                                   uint32_t op,
-                                   const qihse_edge_input_t* edges,
-                                   size_t edge_count,
-                                   size_t* changed_count) {
+static bool qihse_vdb_mutate_edges_user(qihse_vector_db_t vdb,
+                                        qihse_user_t* user,
+                                        uint32_t op,
+                                        const qihse_edge_input_t* edges,
+                                        size_t edge_count,
+                                        size_t* changed_count) {
     qihse_vdb_edge_t* staged = NULL;
     size_t staged_count = 0u;
     size_t changed = 0u;
@@ -8973,6 +9286,14 @@ static bool qihse_vdb_mutate_edges(qihse_vector_db_t vdb,
         if (edges == NULL || edge_count == 0u) errno = EINVAL;
         return false;
     }
+    if (vdb->file_backed &&
+        (!user || user != vdb->bound_user ||
+         !qihse_auth_user_is_active(user) ||
+         qihse_user_get_tenant_id(user) != 0u)) {
+        errno = EACCES;
+        return false;
+    }
+    if (user && !qihse_auth_user_is_active(user)) { errno = EACCES; return false; }
     pthread_mutex_lock(&vdb->explicit_edge_mutex);
     if (!qihse_vdb_stage_edge_mutation(vdb, op, edges, edge_count,
                                        &staged, &staged_count, &changed)) goto done;
@@ -8981,8 +9302,8 @@ static bool qihse_vdb_mutate_edges(qihse_vector_db_t vdb,
         goto done;
     }
     generation = vdb->next_generation;
-    if (vdb->file_backed &&
-        !qihse_vdb_write_edge_wal(vdb, op, generation, edges, edge_count)) goto done;
+    /* Authenticated boundary: edge sidecars persist atomically with the
+     * verified snapshot at flush; no unlabelled legacy edge WAL stream. */
     qihse_vdb_edge_array_free(vdb->explicit_edges, vdb->explicit_edge_count);
     vdb->explicit_edges = staged;
     vdb->explicit_edge_count = staged_count;
@@ -9003,8 +9324,17 @@ bool qihse_vector_db_add_edges(qihse_vector_db_t vdb,
                                const qihse_edge_input_t* edges,
                                size_t edge_count,
                                size_t* changed_count) {
-    return qihse_vdb_mutate_edges(vdb, QIHSE_VDB_WAL_EDGE_ADD, edges,
-                                  edge_count, changed_count);
+    return qihse_vdb_mutate_edges_user(vdb, NULL, QIHSE_VDB_WAL_EDGE_ADD, edges,
+                                       edge_count, changed_count);
+}
+
+bool qihse_vector_db_add_edges_user(qihse_vector_db_t vdb,
+                                    qihse_user_t* user,
+                                    const qihse_edge_input_t* edges,
+                                    size_t edge_count,
+                                    size_t* changed_count) {
+    return qihse_vdb_mutate_edges_user(vdb, user, QIHSE_VDB_WAL_EDGE_ADD, edges,
+                                       edge_count, changed_count);
 }
 
 bool qihse_vector_db_replace_edge(qihse_vector_db_t vdb,
@@ -9019,7 +9349,25 @@ bool qihse_vector_db_replace_edge(qihse_vector_db_t vdb,
     edge.edge_type = edge_type;
     edge.metadata = metadata;
     edge.metadata_size = metadata_size;
-    return qihse_vdb_mutate_edges(vdb, QIHSE_VDB_WAL_EDGE_REPLACE, &edge, 1u, NULL);
+    return qihse_vdb_mutate_edges_user(vdb, NULL, QIHSE_VDB_WAL_EDGE_REPLACE, &edge,
+                                       1u, NULL);
+}
+
+bool qihse_vector_db_replace_edge_user(qihse_vector_db_t vdb,
+                                       qihse_user_t* user,
+                                       uint64_t from_id,
+                                       uint64_t to_id,
+                                       const char* edge_type,
+                                       const void* metadata,
+                                       size_t metadata_size) {
+    qihse_edge_input_t edge;
+    edge.from_id = from_id;
+    edge.to_id = to_id;
+    edge.edge_type = edge_type;
+    edge.metadata = metadata;
+    edge.metadata_size = metadata_size;
+    return qihse_vdb_mutate_edges_user(vdb, user, QIHSE_VDB_WAL_EDGE_REPLACE, &edge,
+                                       1u, NULL);
 }
 
 bool qihse_vector_db_remove_edge(qihse_vector_db_t vdb,
@@ -9032,7 +9380,23 @@ bool qihse_vector_db_remove_edge(qihse_vector_db_t vdb,
     edge.edge_type = edge_type;
     edge.metadata = NULL;
     edge.metadata_size = 0u;
-    return qihse_vdb_mutate_edges(vdb, QIHSE_VDB_WAL_EDGE_REMOVE, &edge, 1u, NULL);
+    return qihse_vdb_mutate_edges_user(vdb, NULL, QIHSE_VDB_WAL_EDGE_REMOVE, &edge,
+                                       1u, NULL);
+}
+
+bool qihse_vector_db_remove_edge_user(qihse_vector_db_t vdb,
+                                      qihse_user_t* user,
+                                      uint64_t from_id,
+                                      uint64_t to_id,
+                                      const char* edge_type) {
+    qihse_edge_input_t edge;
+    edge.from_id = from_id;
+    edge.to_id = to_id;
+    edge.edge_type = edge_type;
+    edge.metadata = NULL;
+    edge.metadata_size = 0u;
+    return qihse_vdb_mutate_edges_user(vdb, user, QIHSE_VDB_WAL_EDGE_REMOVE, &edge,
+                                       1u, NULL);
 }
 
 static bool qihse_vdb_edge_matches(const qihse_vdb_edge_t* edge,
@@ -9061,6 +9425,7 @@ int qihse_vector_db_get_typed_neighbors(qihse_vector_db_t vdb,
         errno = EINVAL;
         return -1;
     }
+    if (vdb->file_backed && !qihse_vdb_bound_active(vdb)) { errno = EACCES; return -1; }
     if (!qihse_vdb_id_exists(vdb, node_id)) { errno = ENOENT; return -1; }
     pthread_mutex_lock(&vdb->explicit_edge_mutex);
     for (i = 0u; i < vdb->explicit_edge_count && found < max_edges; i++) {
@@ -9100,6 +9465,7 @@ int qihse_vector_db_get_edge_records(qihse_vector_db_t vdb,
         errno = EINVAL;
         return -1;
     }
+    if (vdb->file_backed && !qihse_vdb_bound_active(vdb)) { errno = EACCES; return -1; }
     if (!qihse_vdb_id_exists(vdb, node_id)) { errno = ENOENT; return -1; }
     memset(results, 0, max_edges * sizeof(*results));
     pthread_mutex_lock(&vdb->explicit_edge_mutex);
@@ -9152,6 +9518,11 @@ qihse_result_set_t* qihse_execute_qql_user(
 ) {
     if (!vdb || !user || !qql_query_string) {
         errno = user ? EINVAL : EACCES;
+        return NULL;
+    }
+    if (!qihse_auth_user_is_active(user) ||
+        (vdb->file_backed && qihse_user_get_tenant_id(user) != 0u)) {
+        errno = EACCES;
         return NULL;
     }
 

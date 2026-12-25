@@ -4,6 +4,11 @@
 CC=gcc
 CXX=g++
 
+# Prefer rustup over an older distro Rust when the user toolchain is installed.
+ifneq ($(wildcard $(HOME)/.cargo/bin/rustup),)
+export PATH := $(HOME)/.cargo/bin:$(PATH)
+endif
+
 PKG_CONFIG ?= pkg-config
 LUAJIT_CFLAGS ?= $(shell $(PKG_CONFIG) --cflags luajit 2>/dev/null)
 LUAJIT_LIBS ?= $(shell $(PKG_CONFIG) --libs luajit 2>/dev/null || printf '%s' '-lluajit-5.1')
@@ -419,6 +424,7 @@ test-owner-only-unit:
 test-ops-scripts:
 	bash tests/ops/test_build_native.sh
 	bash tests/ops/test_cluster_rolling_restart.sh
+	python3 -m unittest discover -s tests -p 'test_ops_scripts.py' -v && python3 -m unittest discover -s tests/ops -p 'test_qkp_admin_pin_rotation.py' -v
 
 test-serial: test-owner-snapshot-sdk test-owner-only-unit test-ops-scripts
 
@@ -542,6 +548,7 @@ test-machine-auth: lib
 	LD_LIBRARY_PATH=. ./tests/test_machine_auth
 
 .PHONY: test-admin-cli test-admin-protocol test-admin-protocol-sanitize test-rust-qkp-negative-bin
+QIHSE_RUST_ADMIN_TARGET_DIR ?= $(CURDIR)/build/rust-qkp-admin
 test-admin-protocol: lib
 	$(CC) $(CFLAGS) -o tests/test_admin_protocol tests/test_admin_protocol.c -L. -lqihse $(LDFLAGS)
 	LD_LIBRARY_PATH=. ./tests/test_admin_protocol
@@ -551,11 +558,11 @@ test-admin-protocol-sanitize: lib
 	LD_LIBRARY_PATH=. ./tests/test_admin_protocol_sanitize
 
 test-rust-qkp-negative-bin: lib
-	cargo build --locked --offline --manifest-path sdks/rust/Cargo.toml --features qkp-admin-auth-preview --bin qkp_admin_negative --jobs 30
+	CARGO_TARGET_DIR="$(QIHSE_RUST_ADMIN_TARGET_DIR)" cargo build --locked --offline --manifest-path sdks/rust/Cargo.toml --features qkp-admin-auth-preview --bin qkp_admin_negative --jobs 60
 
 test-admin-cli: admin-cli redis-server test-admin-protocol test-rust-qkp-negative-bin
 	$(CC) $(CFLAGS) -o tests/test_qkp_admin tests/test_qkp_admin.c -L. -lqihse $(LDFLAGS)
-	QIHSE_RUST_ADMIN_NEGATIVE_BIN=sdks/rust/target/debug/qkp_admin_negative LD_LIBRARY_PATH=. ./tests/test_qkp_admin
+	QIHSE_RUST_ADMIN_NEGATIVE_BIN="$(QIHSE_RUST_ADMIN_TARGET_DIR)/debug/qkp_admin_negative" LD_LIBRARY_PATH=. ./tests/test_qkp_admin
 
 test-serial: test-admin-cli
 
@@ -815,9 +822,12 @@ test-ct-multigroup-promotion: cluster-daemon keygen
 
 test-serial: test-ct-lane-promotion-recovery test-ct-group-failover-tick test-ct-multigroup-promotion
 
-.PHONY: test-ct-group-config test-ct-lane-commands test-ct-multigroup test-ct-group-admission-recovery
+.PHONY: test-ct-group-config test-ct-lane-commands test-ct-multigroup test-ct-group-admission-recovery test-ct-empty-group-recovery
 test-ct-group-admission-recovery: cluster-daemon keygen
 	LD_LIBRARY_PATH=. python3 tests/ct_group_admission_recovery_drill.py
+
+test-ct-empty-group-recovery: cluster-daemon keygen
+	LD_LIBRARY_PATH=. python3 tests/ct_empty_group_recovery_drill.py
 test-ct-group-config:
 	$(CC) $(CFLAGS) -UNDEBUG -o tests/test_ct_group_config \
 	    tests/test_ct_group_config.c src/spinnaker/qihse_ct_group_config.c
@@ -830,7 +840,11 @@ test-ct-lane-commands: lib
 test-ct-multigroup: cluster-daemon keygen
 	LD_LIBRARY_PATH=. python3 tests/ct_multigroup_drill.py
 
-test-serial: test-ct-group-config test-ct-lane-commands test-ct-multigroup test-ct-group-admission-recovery
+# CI may invoke the bounded three-daemon OPS.3 slice without the full suite.
+.PHONY: test-ops3-disposable-cluster
+test-ops3-disposable-cluster: test-qkp-access-negative test-ct-multigroup
+
+test-serial: test-ct-group-config test-ct-lane-commands test-ct-multigroup test-ct-group-admission-recovery test-ct-empty-group-recovery
 
 .PHONY: test-consensus-authority-forward test-consensus-authority-auth
 test-consensus-authority-forward: lib
@@ -1102,11 +1116,10 @@ test-container-lifecycle: lib
 	$(CC) $(CFLAGS) -o tests/test_container_lifecycle tests/test_container_lifecycle.c -L. -lqihse $(LDFLAGS)
 	LD_LIBRARY_PATH=. ./tests/test_container_lifecycle
 
-# Standalone bounded regressions do not require a complete engine build.
-test-http-lifecycle:
+test-http-lifecycle: lib
 	@mkdir -p build && chmod 0700 build
-	$(CC) $(CFLAGS) -o build/test_http_lifecycle tests/test_http_lifecycle.c -pthread
-	./build/test_http_lifecycle
+	$(CC) $(CFLAGS) -o build/test_http_lifecycle tests/test_http_lifecycle.c -pthread -L. -lqihse -lcrypto $(LDFLAGS)
+	LD_LIBRARY_PATH=. ./build/test_http_lifecycle
 
 test-cluster-bus-bind:
 	@mkdir -p build && chmod 0700 build
@@ -1132,6 +1145,19 @@ test-container-key-gate: lib
 test-http-adapters: lib
 	$(CC) $(CFLAGS) -o tests/test_http_adapters tests/test_http_adapters.c -L. -lqihse $(LDFLAGS)
 	LD_LIBRARY_PATH=. ./tests/test_http_adapters
+
+# Rust authenticated HTTP transport against the real principal-bound loopback
+# Influx SELECT server (real TSDB + auth principals). Uses an isolated Cargo
+# target directory so concurrent workers cannot corrupt the shared target.
+RUST_HTTP_TARGET_DIR ?= $(CURDIR)/build/rust-http-parity
+RUST_CARGO ?= cargo
+.PHONY: test-rust-http-influx-bin test-rust-http-influx
+test-rust-http-influx-bin:
+	CARGO_TARGET_DIR=$(RUST_HTTP_TARGET_DIR) $(RUST_CARGO) build --locked --offline --manifest-path sdks/rust/Cargo.toml --bin http_influx_negative --jobs 60
+
+test-rust-http-influx: lib test-rust-http-influx-bin
+	$(CC) $(CFLAGS) -o tests/test_rust_http_influx tests/test_rust_http_influx.c -L. -lqihse $(LDFLAGS)
+	QIHSE_RUST_HTTP_NEGATIVE_BIN=$(RUST_HTTP_TARGET_DIR)/debug/http_influx_negative LD_LIBRARY_PATH=. ./tests/test_rust_http_influx
 
 test-object-acl: lib
 	$(CC) $(CFLAGS) -o tests/test_object_acl tests/test_object_acl.c -L. -lqihse $(LDFLAGS)
@@ -1251,14 +1277,26 @@ test-browser: lib
 
 # Python→Rust browser port (rust/qihse-rs, feature python-port): hermetic unit
 # lanes — scripted fleets, a loopback RESP mock, synthetic ES256 ceremonies; no
-# engine, keys or data dirs, loopback ephemeral ports only.
+# engine, keys or data dirs, loopback ephemeral ports only. The added
+# python_storage test runs against the real engine in a private auth/data dir.
 .PHONY: test-rust-browser-unit
 # `--lib` is filtered to python_browser:: because the crate's pre-existing
 # native in-module tests (tests::test_kv_store) abort without audit init.
-test-rust-browser-unit: lib
-	LD_LIBRARY_PATH="$(CURDIR)$${LD_LIBRARY_PATH:+:$${LD_LIBRARY_PATH}}" cargo test --locked --offline --manifest-path rust/qihse-rs/Cargo.toml --features python-port --lib --jobs 30 -- python_browser::
-	LD_LIBRARY_PATH="$(CURDIR)$${LD_LIBRARY_PATH:+:$${LD_LIBRARY_PATH}}" cargo test --locked --offline --manifest-path rust/qihse-rs/Cargo.toml --features python-port --test python_browser --test python_browser_webauthn --test python_browser_bridge --jobs 30
-	LD_LIBRARY_PATH="$(CURDIR)$${LD_LIBRARY_PATH:+:$${LD_LIBRARY_PATH}}" cargo test --locked --offline --manifest-path rust/qihse-rs/Cargo.toml --features python-port --bin qihse-browser --jobs 30
+test-rust-browser-unit: lib test-rust-vector-parity
+	LD_LIBRARY_PATH="$(CURDIR)$${LD_LIBRARY_PATH:+:$${LD_LIBRARY_PATH}}" cargo test --locked --offline --manifest-path rust/qihse-rs/Cargo.toml --features python-port --lib --jobs 60 -- python_browser::
+	LD_LIBRARY_PATH="$(CURDIR)$${LD_LIBRARY_PATH:+:$${LD_LIBRARY_PATH}}" cargo test --locked --offline --manifest-path rust/qihse-rs/Cargo.toml --features python-port --test python_browser --test python_browser_webauthn --test python_browser_bridge --jobs 60
+	LD_LIBRARY_PATH="$(CURDIR)$${LD_LIBRARY_PATH:+:$${LD_LIBRARY_PATH}}" cargo test --locked --offline --manifest-path rust/qihse-rs/Cargo.toml --features python-port --test python_storage --jobs 60
+	LD_LIBRARY_PATH="$(CURDIR)$${LD_LIBRARY_PATH:+:$${LD_LIBRARY_PATH}}" cargo test --locked --offline --manifest-path rust/qihse-rs/Cargo.toml --features python-port --bin qihse-browser --jobs 60
+
+# Isolated native-backed vector persistence and principal-scope regression.
+RUST_VECTOR_TARGET_DIR ?= $(CURDIR)/build/rust-python-vector
+RUST_VECTOR_RUSTUP ?= $(HOME)/.cargo/bin/rustup
+RUST_VECTOR_TOOLCHAIN ?= stable
+RUST_VECTOR_CARGO ?= $(shell "$(RUST_VECTOR_RUSTUP)" which cargo --toolchain "$(RUST_VECTOR_TOOLCHAIN)" 2>/dev/null || command -v cargo)
+RUST_VECTOR_RUSTC ?= $(shell "$(RUST_VECTOR_RUSTUP)" which rustc --toolchain "$(RUST_VECTOR_TOOLCHAIN)" 2>/dev/null || command -v rustc)
+.PHONY: test-rust-vector-parity
+test-rust-vector-parity: lib
+	RUSTC="$(RUST_VECTOR_RUSTC)" LD_LIBRARY_PATH="$(CURDIR)$${LD_LIBRARY_PATH:+:$${LD_LIBRARY_PATH}}" CARGO_TARGET_DIR="$(RUST_VECTOR_TARGET_DIR)" $(RUST_VECTOR_CARGO) test --locked --offline --manifest-path rust/qihse-rs/Cargo.toml --features python-port --test python_vector --jobs 60
 
 # Invariant-3 gate for the Rust browser bridge: the same C fixture
 # (low-clearance ANALYST, tenant principal, classified sentinels) drives the
@@ -1267,7 +1305,7 @@ test-rust-browser-unit: lib
 # fixture engine and hammers the operator account server-side.
 .PHONY: test-rust-browser
 test-rust-browser: lib
-	cargo build --locked --offline --manifest-path rust/qihse-rs/Cargo.toml --features python-port --bin qihse_browser_negative --jobs 30
+	cargo build --locked --offline --manifest-path rust/qihse-rs/Cargo.toml --features python-port --bin qihse_browser_negative --jobs 60
 	$(CC) $(CFLAGS) -o tests/qihse_browser_fixture tests/qihse_browser_fixture.c -L. -lqihse $(LDFLAGS)
 	QIHSE_BROWSER_TEST_RUNNER="$(CURDIR)/rust/qihse-rs/target/debug/qihse_browser_negative" LD_LIBRARY_PATH=. ./tests/qihse_browser_fixture 0
 
@@ -1276,7 +1314,7 @@ test-rust-browser: lib
 .PHONY: test-keystone-proof-real-resp
 test-keystone-proof-real-resp:
 	test -f libqihse.so
-	cargo test --locked --offline --manifest-path rust/qihse-rs/Cargo.toml --features python-port --lib --jobs 40 --no-run
+	cargo test --locked --offline --manifest-path rust/qihse-rs/Cargo.toml --features python-port --lib --jobs 60 --no-run
 	$(CC) $(CFLAGS) -o tests/qihse_browser_fixture tests/qihse_browser_fixture.c -L. -lqihse $(LDFLAGS)
 	QIHSE_BROWSER_TEST_RUNNER="sh tests/run_keystone_proof_real_resp.sh" LD_LIBRARY_PATH=. ./tests/qihse_browser_fixture 0
 
@@ -1292,9 +1330,10 @@ test-resp-preview-bounds: lib
 # clearance + SCI sentinels and the runner checks v1 denial independently.
 .PHONY: test-rust-api
 test-rust-api: lib test-resp-preview-bounds
-	cargo build --locked --offline --manifest-path rust/qihse-rs/Cargo.toml --features python-port --bin qihse_browser_negative --jobs 30
+	cargo build --locked --offline --manifest-path rust/qihse-rs/Cargo.toml --features python-port --bin qihse_browser_negative --jobs 60
 	$(CC) $(CFLAGS) -o tests/qihse_browser_fixture tests/qihse_browser_fixture.c -L. -lqihse $(LDFLAGS)
 	QIHSE_BROWSER_TEST_RUNNER="$(CURDIR)/rust/qihse-rs/target/debug/qihse_browser_negative --v1" LD_LIBRARY_PATH=. ./tests/qihse_browser_fixture 0
+	QIHSE_BROWSER_TEST_RUNNER="$(CURDIR)/rust/qihse-rs/target/debug/qihse_browser_negative" LD_LIBRARY_PATH=. ./tests/qihse_browser_fixture 0
 
 # W2.4: NODE_CAP payloads as durable federation/node/<uuid> records.
 test-node-cap-records: lib
@@ -1322,7 +1361,7 @@ test-federation-transport: lib
 .PHONY: test-rust-mesh-native
 test-rust-mesh-native: lib
 	$(CC) $(CFLAGS) -Wno-unused-function -shared -o tests/libqihse_mesh_fixture.so tests/qihse_mesh_native_fixture.c -L. -lqihse -Wl,--disable-new-dtags -Wl,-rpath,$(CURDIR) $(LDFLAGS)
-	RUSTFLAGS="--cfg mesh_native_fixture --check-cfg=cfg(mesh_native_fixture) -L native=$(CURDIR) -L native=$(CURDIR)/tests -C link-arg=-Wl,--disable-new-dtags -C link-arg=-Wl,-rpath,$(CURDIR) -C link-arg=-Wl,-rpath,$(CURDIR)/tests" cargo test --locked --offline --manifest-path rust/qihse-mesh/Cargo.toml --features native-federation --lib native_verified_link_over_real_federation_tls --jobs 30
+	RUSTFLAGS="--cfg mesh_native_fixture --check-cfg=cfg(mesh_native_fixture) -L native=$(CURDIR) -L native=$(CURDIR)/tests -C link-arg=-Wl,--disable-new-dtags -C link-arg=-Wl,-rpath,$(CURDIR) -C link-arg=-Wl,-rpath,$(CURDIR)/tests" cargo test --locked --offline --manifest-path rust/qihse-mesh/Cargo.toml --features native-federation --lib native_verified_link_over_real_federation_tls --jobs 60
 
 test-federation-ca: lib
 	$(CC) $(CFLAGS) -o tests/test_federation_ca tests/test_federation_ca.c \
@@ -1375,7 +1414,7 @@ test-controller-qkp: lib cluster-daemon tests/rust_controller_qkp_fixture
 	$(CC) $(CFLAGS) -Wl,--wrap=qihse_qkp_session_free -o tests/test_controller_qkp tests/test_controller_qkp.c src/controller/qihse_controller.c -L. -lqihse $(LDFLAGS)
 	LD_LIBRARY_PATH=. ./tests/test_controller_qkp
 	PYTHONPATH=python LD_LIBRARY_PATH=. python3 python/tests/test_controller_qkp.py
-	LD_LIBRARY_PATH="$(CURDIR)$${LD_LIBRARY_PATH:+:$${LD_LIBRARY_PATH}}" cargo test --locked --offline --manifest-path rust/qihse-rs/Cargo.toml --features python-port --bin qihse-browser --test controller_qkp --jobs 30
+	LD_LIBRARY_PATH="$(CURDIR)$${LD_LIBRARY_PATH:+:$${LD_LIBRARY_PATH}}" cargo test --locked --offline --manifest-path rust/qihse-rs/Cargo.toml --features python-port --bin qihse-browser --test controller_qkp --jobs 60
 
 test-consensus: lib
 	$(CC) $(CFLAGS) -o tests/test_consensus tests/test_consensus.c src/federation/qihse_consensus.c -L. -lqihse $(LDFLAGS)
@@ -1528,6 +1567,40 @@ test-aimem-hax-store-limit: lib
 test-aimem-handoff-labels: lib
 	$(CC) $(CFLAGS) -o tests/test_aimem_handoff_labels tests/test_aimem_handoff_labels.c -L. -lqihse $(LDFLAGS)
 	LD_LIBRARY_PATH=. ./tests/test_aimem_handoff_labels
+
+.PHONY: test-supermemory-handoff test-supermemory-profile test-supermemory-knowledge test-supermemory-handoff-qkp test-supermemory-profile-qkp test-supermemory-knowledge-qkp
+test-supermemory-handoff:
+	python3 -m unittest discover -s plugins/supermemory/tests -p 'test_mcp_server.py' -v
+
+test-supermemory-profile:
+	python3 -m unittest discover -s plugins/supermemory/tests -p 'test_profile.py' -v
+
+test-supermemory-knowledge:
+	python3 -m unittest discover -s plugins/supermemory/tests -p 'test_knowledge.py' -v
+
+test-supermemory-handoff-qkp: lib
+	$(CC) $(CFLAGS) -o build/supermemory_handoff_qkp_fixture tests/supermemory_handoff_qkp_fixture.c -L. -lqihse $(LDFLAGS)
+	PYTHONDONTWRITEBYTECODE=1 LD_LIBRARY_PATH=. python3 tests/test_supermemory_handoff_qkp.py
+
+test-supermemory-profile-qkp: lib
+	$(CC) $(CFLAGS) -o build/supermemory_handoff_qkp_fixture tests/supermemory_handoff_qkp_fixture.c -L. -lqihse $(LDFLAGS)
+	PYTHONDONTWRITEBYTECODE=1 LD_LIBRARY_PATH=. python3 tests/test_supermemory_profile_qkp.py
+
+test-supermemory-knowledge-qkp: lib
+	$(CC) $(CFLAGS) -o build/supermemory_handoff_qkp_fixture tests/supermemory_handoff_qkp_fixture.c -L. -lqihse $(LDFLAGS)
+	PYTHONDONTWRITEBYTECODE=1 LD_LIBRARY_PATH=. python3 tests/test_supermemory_knowledge_qkp.py
+
+build/aimem_provenance_qkp_fixture: tests/supermemory_handoff_qkp_fixture.c lib
+	$(CC) $(CFLAGS) -o $@ $< -L. -lqihse $(LDFLAGS)
+
+.PHONY: test-aimem-provenance-qkp test-rust-aimem-provenance-qkp
+test-aimem-provenance-qkp: build/aimem_provenance_qkp_fixture
+	PYTHONDONTWRITEBYTECODE=1 LD_LIBRARY_PATH=. python3 tests/test_aimem_provenance_qkp.py
+
+test-rust-aimem-provenance-qkp: build/aimem_provenance_qkp_fixture
+	LD_LIBRARY_PATH="$(CURDIR)" $(RUST_CARGO) test --locked --offline --jobs 30 --manifest-path rust/qihse-rs/Cargo.toml --features python-port --test python_remote provenance_ -- --include-ignored
+
+test-serial: test-rust-aimem-provenance-qkp
 
 test-kv-change-meta-auth: lib
 	$(CC) $(CFLAGS) -o tests/test_kv_change_meta_auth tests/test_kv_change_meta_auth.c -L. -lqihse $(LDFLAGS)
@@ -1720,11 +1793,42 @@ fuzz-uwp: tests/fuzz_uwp
 tests/fuzz_uwp: tests/fuzz_uwp.c libqihse.so
 	$(CC) $(CFLAGS) -I. -I./include tests/fuzz_uwp.c -L. -lqihse -lpthread -lm -o tests/fuzz_uwp
 
+.PHONY: test-vector-cli
+test-vector-cli: lib keygen
+	python3 -m unittest discover -s tests -p 'test_vector_cli.py' -v
+
+# One fast command for the whole authenticated vector boundary: all focused
+# native vector targets run in parallel (~3-4 min wall, no full suite).
+.PHONY: test-vector-boundary
+test-vector-boundary:
+	$(MAKE) -j30 test-vector-native-authorization test-vector-store-preflight \
+	    test-vector-wal-admission test-vector-adapter-concurrency test-vector-spill-recovery \
+	    test-vector-tenant-isolation test-vector-candidate-rerank test-vector-derived-lifecycle \
+	    test-hnsw-allocation-failures test-graph-vector test-resp-hybrid test-persist
+
+test-serial: test-vector-cli
+
 test-persist: lib
 	$(CC) $(CFLAGS) -o tests/qihse_vector_db_persistence_test \
 	    tests/qihse_vector_db_persistence_test.c \
 	    -L. -lqihse $(LDFLAGS)
 	LD_LIBRARY_PATH=. ./tests/qihse_vector_db_persistence_test
+
+.PHONY: test-vector-native-authorization
+test-vector-native-authorization: lib
+	$(CC) $(CFLAGS) -o tests/test_vector_native_authorization \
+	    tests/test_vector_native_authorization.c \
+	    -L. -lqihse $(LDFLAGS)
+	LD_LIBRARY_PATH=. ./tests/test_vector_native_authorization
+
+.PHONY: test-vector-store-preflight
+test-vector-store-preflight: lib
+	$(CC) $(CFLAGS) -I. -o tests/test_vector_store_loader_preflight \
+	    tests/test_vector_store_loader_preflight.c \
+	    -L. -lqihse $(LDFLAGS)
+	LD_LIBRARY_PATH=. ./tests/test_vector_store_loader_preflight
+
+test-serial: test-vector-native-authorization test-vector-store-preflight
 
 test-edge-persistence: lib
 	$(CC) $(CFLAGS) -o tests/qihse_edge_persistence_test \
@@ -1736,8 +1840,8 @@ test-serial: test-auth-privilege-boundary test-object-acl test-aggregate-hardene
 
 test-serial: test-build-verification test-aimem-scope-index test-aimem-knowledge test-aimem-idem-migration
 test-serial: test-aimem-hax-store-limit
-test-serial: test-aimem-handoff-labels
-test-serial: test-aimem-scoped-auth-matrix
+test-serial: test-aimem-handoff-labels test-supermemory-handoff test-supermemory-profile test-supermemory-knowledge test-supermemory-handoff-qkp test-supermemory-profile-qkp test-supermemory-knowledge-qkp
+test-serial: test-aimem-scoped-auth-matrix test-task-context-auth
 test-serial: test-kv-change-meta-auth
 test-serial: test-kv-delete-receipt
 test-serial: test-aimem-forget-scoped-receipt
@@ -1757,9 +1861,13 @@ GOLD_WORKLOAD_BINS := $(shell sed -n '/^[[:space:]]*#/d; s/.*[[:space:]]bin=\([^
 
 # Build shared artifacts once, then run only audited independent tests in
 # parallel OS processes. All other `test-serial:` prerequisites run serially;
-# the nested-make gold pack runs last. Override with TEST_JOBS=1..32.
+# the nested-make gold pack runs last. Both schedulers use exactly 60 jobs.
+# The CT1 host-auth/disposition targets are daemon tests that contend with the
+# parallel lane, so they ride the suite's serial lane instead of make's -j60
+# prerequisite graph (which would run them concurrently with test-parallel).
 .PHONY: test-serial test-parallel test-parallel-runner
-test: test-parallel test-ct1-recovery-host-auth test-ct1-source-hold-resp test-ct-target-epoch-fence test-ct1-target-disposition test-ct1-target-disposition-resp test-ct-source-floor test-ct1-source-floor-resp
+test: test-parallel
+test-serial: test-ct1-recovery-host-auth test-ct1-source-hold-resp test-ct-target-epoch-fence test-ct1-target-disposition test-ct1-target-disposition-resp test-ct-source-floor test-ct1-source-floor-resp
 test-parallel-runner:
 	PYTHONPATH=tests python3 -m unittest -v test_parallel_suite test_gold_parallel
 
@@ -1774,9 +1882,10 @@ test-trinary-trie-foreach:
 	$(CC) $(CFLAGS) -UNDEBUG -Wl,--wrap=malloc -o tests/test_trinary_trie_foreach tests/test_trinary_trie_foreach.c algorithms/qihse_trinary_trie.c
 	./tests/test_trinary_trie_foreach
 
-test-serial: test-public-api-install test-sql-cpp-headers test-python-pg-tls test-rust-pg-tls test-rust-sdk test-rust-qkp-preview test-machine-token-refresh test-rust-browser-unit test-rust-browser test-rust-api
+test-serial: test-public-api-install test-sql-cpp-headers test-python-pg-tls test-rust-pg-tls test-rust-sdk test-rust-qkp-preview test-machine-token-refresh test-rust-browser-unit test-rust-browser test-rust-api test-rust-http-influx
 test-parallel: lib admin-cli redis-server cluster-daemon tests/gold/gold_runner $(GOLD_WORKLOAD_BINS)
-	GOLD_PACK='$(GOLD_PACK)' python3 tests/run_parallel_suite.py $(if $(TEST_JOBS),--jobs $(TEST_JOBS))
+	@if [ -n "$(TEST_JOBS)" ] && [ "$(TEST_JOBS)" != 60 ]; then echo 'TEST_JOBS is fixed at 60' >&2; exit 2; fi
+	GOLD_PACK='$(GOLD_PACK)' python3 tests/run_parallel_suite.py --jobs 60
 
 test-schema-recovery: lib
 	$(CC) $(CFLAGS) -o tests/test_schema_recovery tests/test_schema_recovery.c -L. -lqihse $(LDFLAGS)
@@ -1800,10 +1909,10 @@ test-rust-pg-tls:
 	python3 -m pytest -q sdks/rust/tests/test_tls.py
 
 test-rust-sdk:
-	cargo test --locked --offline --manifest-path sdks/rust/Cargo.toml --jobs 30
+	cargo test --locked --offline --manifest-path sdks/rust/Cargo.toml --jobs 60
 
 test-rust-qkp-preview: lib
-	LD_LIBRARY_PATH="$(CURDIR)$${LD_LIBRARY_PATH:+:$${LD_LIBRARY_PATH}}" cargo test --locked --offline --manifest-path sdks/rust/Cargo.toml --features qkp-admin-auth-preview --jobs 30
+	LD_LIBRARY_PATH="$(CURDIR)$${LD_LIBRARY_PATH:+:$${LD_LIBRARY_PATH}}" cargo test --locked --offline --manifest-path sdks/rust/Cargo.toml --features qkp-admin-auth-preview --jobs 60
 
 test-machine-token-refresh: lib
 	python3 tests/test_machine_token_refresh.py
@@ -2140,7 +2249,7 @@ test-mongo-wire: lib
 # same over a real socket — with no protected payload byte in any reply.
 .PHONY: test-rust-mongo-negative-bin
 test-rust-mongo-negative-bin:
-	cargo build --locked --offline --manifest-path sdks/rust/Cargo.toml --bin mongo_negative --jobs 30
+	cargo build --locked --offline --manifest-path sdks/rust/Cargo.toml --bin mongo_negative --jobs 60
 
 test-mongo-wire-security: lib test-rust-mongo-negative-bin
 	$(CC) $(CFLAGS) -o tests/test_mongo_wire_security tests/test_mongo_wire_security.c -L. -lqihse $(LDFLAGS)
@@ -2261,7 +2370,11 @@ test-task-resp: lib
 	$(CC) $(CFLAGS) -o tests/test_task_resp tests/test_task_resp.c -L. -lqihse $(LDFLAGS)
 	LD_LIBRARY_PATH=. ./tests/test_task_resp
 
-test-task: test-task-queue test-task-worker test-task-scheduler test-task-resp
+test-task-context-auth: lib
+	$(CC) $(CFLAGS) -DQIHSE_TEST_RESP -o tests/test_task_context_auth tests/test_task_context_auth.c -L. -lqihse $(LDFLAGS)
+	LD_LIBRARY_PATH=. ./tests/test_task_context_auth
+
+test-task: test-task-queue test-task-worker test-task-scheduler test-task-resp test-task-context-auth
 
 test-cluster-rebalance: lib
 	$(CC) $(CFLAGS) -o tests/test_cluster_rebalance tests/test_cluster_rebalance.c -L. -lqihse $(LDFLAGS)
@@ -2771,7 +2884,7 @@ isa-info:
 clean:
 	rm -f $(OBJS) *.o libqihse.so qihse.dll qihse_benchmark qihse_benchmark_a00 \
 	    qihse_keygen qihse-federation-ca qihse-cluster-daemon qihse-machine-token qihse-backup tests/test_federation_ca tests/test_aimem_legacy_inventory tests/test_federation_crl tests/test_backup_auth tests/test_backup_cli tests/test_consensus tests/test_incremental_export \
-	    tests/qihse_vector_db_persistence_test tests/qihse_trinary_codec_test \
+	    tests/qihse_vector_db_persistence_test tests/test_vector_native_authorization tests/qihse_trinary_codec_test \
 	    tests/test_all_isa tests/test_vnni_bench tests/test_vnni_only \
 	    tests/test_avx2_only tests/test_avx512_direct tests/test_amx_only \
 	    tests/test_direct_execution tests/test_simple_exec tests/test_timeseries \
@@ -2867,8 +2980,8 @@ test-sqlite-vfs: qihse_vfs.so tests/test_sqlite_vfs.c
 # Requires json-c, OpenSSL and libzstd only for this optional executable.
 # This is NOT linked into HAX and adds no mandatory dependency to libqihse.so.
 .PHONY: test-codegraph
-CODEGRAPH_HELPERS := tools/qihse_codegraph_source.c tools/qihse_codegraph_projection.c tools/qihse_codegraph_generation.c tools/qihse_codegraph_generation_adapter.c tools/qihse_codegraph_checksum.c tools/qihse_codegraph_storage.c tools/qihse_codegraph_packed.c tools/qihse_codegraph_dictionary.c tools/qihse_codegraph_csr.c
-CODEGRAPH_HEADERS := $(CODEGRAPH_HELPERS:.c=.h) tools/qihse_codegraph_progress.h tools/qihse_codegraph_json.h tools/qihse_codegraph_chunked.h
+CODEGRAPH_HELPERS := tools/qihse_codegraph_source.c tools/qihse_codegraph_projection.c tools/qihse_codegraph_generation.c tools/qihse_codegraph_generation_adapter.c tools/qihse_codegraph_checksum.c tools/qihse_codegraph_storage.c tools/qihse_codegraph_packed.c tools/qihse_codegraph_dictionary.c tools/qihse_codegraph_csr.c tools/qihse_codegraph_stream.c
+CODEGRAPH_HEADERS := $(CODEGRAPH_HELPERS:.c=.h) tools/qihse_codegraph_progress.h tools/qihse_codegraph_json.h tools/qihse_codegraph_chunked.h tools/qihse_codegraph_zstd.h
 qihse-codegraph: tools/qihse_codegraph.c $(CODEGRAPH_HELPERS) $(CODEGRAPH_HEADERS) $(LIB_TARGET) | codegraph-xxh3
 	$(CC) -std=c11 -O2 -Wall -Wextra -D_GNU_SOURCE -I./include -I./core \
 	  $< $(CODEGRAPH_HELPERS) tools/codegraph_xxh3/build/libqihse_xxh3.a -o $@ -L. -lqihse $(shell pkg-config --cflags --libs json-c openssl libzstd) -pthread -lm -ldl \
@@ -2877,6 +2990,9 @@ qihse-codegraph: tools/qihse_codegraph.c $(CODEGRAPH_HELPERS) $(CODEGRAPH_HEADER
 test-codegraph: qihse-codegraph test-codegraph-xxh3 test-codegraph-codec test-codegraph-packed test-codegraph-dictionary test-codegraph-csr test-codegraph-progress-native test-codegraph-json test-codegraph-chunked test-codegraph-generations test-codegraph-persisted
 	python3 tests/test_codegraph_native.py --binary ./qihse-codegraph
 	python3 tests/test_codegraph_storage.py --binary ./qihse-codegraph
+	python3 tests/test_codegraph_stream.py --binary ./qihse-codegraph
+	python3 tests/test_codegraph_import_staging.py --binary ./qihse-codegraph
+	python3 tests/test_codegraph_status_timings.py --binary ./qihse-codegraph
 	python3 tests/test_codegraph_auto.py --binary ./qihse-codegraph
 	python3 tests/test_codegraph_ids128.py --binary ./qihse-codegraph
 	python3 tests/test_codegraph_snapshot_xxh3.py --binary ./qihse-codegraph
@@ -3062,10 +3178,10 @@ test-codegraph-dictionary: $(LIB_TARGET) | codegraph-xxh3
 # Standalone standard XXH3 backends used only for CodeGraph candidate identities.
 .PHONY: test-codegraph-xxh3 codegraph-xxh3
 codegraph-xxh3:
-	$(MAKE) -C tools/codegraph_xxh3 -j4 all
+	$(MAKE) -C tools/codegraph_xxh3 -j60 all
 
 test-codegraph-xxh3:
-	$(MAKE) -C tools/codegraph_xxh3 -j4 test
+	$(MAKE) -C tools/codegraph_xxh3 -j60 test
 
 # Opt-in structural-only C/Rust ABI smoke; no production library dependency.
 .PHONY: test-ct-recovery-abi

@@ -169,6 +169,34 @@ static bool compute_hmac_sha384(const void* data, size_t len, uint8_t out[48]) {
 #endif
 }
 
+bool qihse_ctr_wal_record_mac(const void* record, size_t size, uint8_t out[48]) {
+#ifndef _WIN32
+    static const char domain[] = "QIHSE-VECTOR-WAL-V2";
+    unsigned int length = 0u;
+    uint8_t digest[48];
+    bool ok = false;
+    if (!record || !out) { errno = EINVAL; return false; }
+    pthread_mutex_lock(&s_hmac_key_mutex);
+    if (load_hmac_key_locked()) {
+        HMAC_CTX* ctx = HMAC_CTX_new();
+        ok = ctx && HMAC_Init_ex(ctx, s_hmac_key, sizeof(s_hmac_key), EVP_sha384(), NULL) == 1 &&
+             HMAC_Update(ctx, (const unsigned char*)domain, sizeof(domain)) == 1 &&
+             HMAC_Update(ctx, (const unsigned char*)record, size) == 1 &&
+             HMAC_Final(ctx, digest, &length) == 1 && length == sizeof(digest);
+        HMAC_CTX_free(ctx);
+        if (!ok) errno = EIO;
+    }
+    pthread_mutex_unlock(&s_hmac_key_mutex);
+    if (ok) memcpy(out, digest, sizeof(digest));
+    OPENSSL_cleanse(digest, sizeof(digest));
+    return ok;
+#else
+    (void)record; (void)size; (void)out;
+    errno = ENOTSUP;
+    return false;
+#endif
+}
+
 /* ── Serialisation helpers ────────────────────────────────────────── */
 
 static void ctr_write_section_entry(uint8_t* p, const qihse_ctr_section_t* s) {
@@ -218,6 +246,43 @@ static bool ctr_pread(int fd, void* buf, size_t size, uint64_t offset) {
         done += (size_t)n;
     }
     return true;
+}
+
+bool qihse_ctr_wal_record_verify_at(const qihse_container_t* ctr, uint64_t offset,
+                                    uint64_t size, const uint8_t expected[48]) {
+#ifndef _WIN32
+    static const char domain[] = "QIHSE-VECTOR-WAL-V2";
+    uint8_t chunk[4096], digest[48];
+    unsigned int length = 0u;
+    bool ok = false;
+    if (!ctr || ctr->fd < 0 || !expected || size > INT64_MAX ||
+        offset > (uint64_t)INT64_MAX - size) { errno = EINVAL; return false; }
+    pthread_mutex_lock(&s_hmac_key_mutex);
+    if (load_hmac_key_locked()) {
+        HMAC_CTX* ctx = HMAC_CTX_new();
+        ok = ctx && HMAC_Init_ex(ctx, s_hmac_key, sizeof(s_hmac_key), EVP_sha384(), NULL) == 1 &&
+             HMAC_Update(ctx, (const unsigned char*)domain, sizeof(domain)) == 1;
+        for (uint64_t pos = 0u; ok && pos < size;) {
+            size_t n = size - pos > sizeof(chunk) ? sizeof(chunk) : (size_t)(size - pos);
+            ok = ctr_pread(ctr->fd, chunk, n, offset + pos) &&
+                 HMAC_Update(ctx, chunk, n) == 1;
+            pos += n;
+        }
+        if (ok) ok = HMAC_Final(ctx, digest, &length) == 1 &&
+                     length == sizeof(digest) &&
+                     CRYPTO_memcmp(digest, expected, sizeof(digest)) == 0;
+        HMAC_CTX_free(ctx);
+        if (!ok) errno = EBADMSG;
+    }
+    pthread_mutex_unlock(&s_hmac_key_mutex);
+    OPENSSL_cleanse(chunk, sizeof(chunk));
+    OPENSSL_cleanse(digest, sizeof(digest));
+    return ok;
+#else
+    (void)ctr; (void)offset; (void)size; (void)expected;
+    errno = ENOTSUP;
+    return false;
+#endif
 }
 
 static bool ctr_pwrite(int fd, const void* buf, size_t size, uint64_t offset) {

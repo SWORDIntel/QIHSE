@@ -4,6 +4,17 @@ on:
   push:
     paths:
       - '.github/workflows/rust-operations-api.yml'
+      - 'tests/test_vector_native_authorization.c'
+      - 'tests/rust_client_loader.mjs'
+      - 'tests/rust-client-components/**'
+      - 'tests/test_rust_asset_modes.mjs'
+      - 'portal/tests/**'
+      - 'core/**'
+      - 'algorithms/**'
+      - 'memory/include/**'
+      - 'tools/rust_browser_package.py'
+      - 'tests/test_rust_browser_package.py'
+      - 'docs/RUST_BROWSER_PACKAGE_MIGRATION.md'
       - 'rust/qihse-rs/**'
       - 'dashboard/**'
       - 'portal/src/Qihse.Studio.Client/**'
@@ -31,9 +42,37 @@ on:
       - 'tests/test_resp_preview_bounds.c'
       - 'tests/test_aimem_resp.c'
       - 'vendor/liboqs/**'
+      - 'tools/qihse_execution_broker.c'
+      - 'python/qihse/execution_broker.py'
+      - 'tests/qihse_execution_broker_fixture.c'
+      - 'tests/test_qihse_execution_broker.py'
+      - 'tools/qihse_execution_provision.c'
+      - 'tests/test_qihse_execution_provision.py'
+      - 'tests/test_qihse_execution_page.py'
+      - 'plugins/supermemory/mcp_server.py'
+      - 'plugins/supermemory/aimem_profile.py'
+      - 'plugins/supermemory/aimem_knowledge.py'
+      - 'plugins/supermemory/tests/test_knowledge.py'
+      - 'plugins/supermemory/tests/test_mcp_server.py'
+      - 'plugins/supermemory/tests/test_profile.py'
+      - 'tests/supermemory_handoff_qkp_fixture.c'
+      - 'tests/test_supermemory_handoff_qkp.py'
+      - 'tests/test_supermemory_profile_qkp.py'
+      - 'tests/test_supermemory_knowledge_qkp.py'
   pull_request:
     paths:
       - '.github/workflows/rust-operations-api.yml'
+      - 'tests/test_vector_native_authorization.c'
+      - 'tests/rust_client_loader.mjs'
+      - 'tests/rust-client-components/**'
+      - 'tests/test_rust_asset_modes.mjs'
+      - 'portal/tests/**'
+      - 'core/**'
+      - 'algorithms/**'
+      - 'memory/include/**'
+      - 'tools/rust_browser_package.py'
+      - 'tests/test_rust_browser_package.py'
+      - 'docs/RUST_BROWSER_PACKAGE_MIGRATION.md'
       - 'rust/qihse-rs/**'
       - 'dashboard/**'
       - 'portal/src/Qihse.Studio.Client/**'
@@ -61,15 +100,75 @@ on:
       - 'tests/test_resp_preview_bounds.c'
       - 'tests/test_aimem_resp.c'
       - 'vendor/liboqs/**'
+      - 'tools/qihse_execution_broker.c'
+      - 'python/qihse/execution_broker.py'
+      - 'tests/qihse_execution_broker_fixture.c'
+      - 'tests/test_qihse_execution_broker.py'
+      - 'tools/qihse_execution_provision.c'
+      - 'tests/test_qihse_execution_provision.py'
+      - 'tests/test_qihse_execution_page.py'
+      - 'plugins/supermemory/mcp_server.py'
+      - 'plugins/supermemory/aimem_profile.py'
+      - 'plugins/supermemory/aimem_knowledge.py'
+      - 'plugins/supermemory/tests/test_knowledge.py'
+      - 'plugins/supermemory/tests/test_mcp_server.py'
+      - 'plugins/supermemory/tests/test_profile.py'
+      - 'tests/supermemory_handoff_qkp_fixture.c'
+      - 'tests/test_supermemory_handoff_qkp.py'
+      - 'tests/test_supermemory_profile_qkp.py'
+      - 'tests/test_supermemory_knowledge_qkp.py'
   workflow_dispatch:
 
 jobs:
+  selected-consumers:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '24'
+          cache: npm
+          cache-dependency-path: |
+            dashboard/package-lock.json
+            portal/src/Qihse.Studio.Client/package-lock.json
+      - name: Package verifier negative tests
+        run: python3 tests/test_rust_browser_package.py
+      - name: Dashboard selected consumer tests and isolated assets
+        working-directory: dashboard
+        run: |
+          npm ci --no-audit --no-fund
+          npm test
+          npm run build:rust
+      - name: Studio selected consumer tests and isolated assets
+        working-directory: portal/src/Qihse.Studio.Client
+        run: |
+          npm ci --no-audit --no-fund
+          npm test
+          npm run test:slotmap
+          npm run build:rust
+      - name: Mounted selected-entry lifecycle and authorization-refusal states
+        working-directory: tests/rust-client-components
+        run: |
+          npm ci --no-audit --no-fund
+          npm test
+      - name: Rust asset-mode isolation and same-origin boundary
+        run: node --experimental-strip-types --test tests/test_rust_asset_modes.mjs
+      - name: Retain isolated selected assets
+        uses: actions/upload-artifact@v4
+        with:
+          name: rust-selected-consumer-assets
+          path: |
+            dashboard/dist-rust
+            portal/src/Qihse.Studio.Client/dist-rust
+          if-no-files-found: error
   real-engine-negative:
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v4
         with:
           submodules: recursive
+      - name: Select supported stable Rust (lockfile requires Rust 1.88 or newer)
+        uses: dtolnay/rust-toolchain@stable
       - name: Install build dependencies
         run: |
           sudo apt-get update
@@ -90,13 +189,68 @@ jobs:
         run: PYTHONDONTWRITEBYTECODE=1 PYTHONPATH=python python3 python/tests/test_browser_preview_bounds.py
       - name: Rust browser, HTTP and dump CLI unit boundaries
         run: make test-rust-browser-unit
+      - name: Native vector persisted low-clearance and tenant authorization gate
+        run: make test-vector-native-authorization
+      - name: Native vector snapshot overwrite and orphan-byte denial gate
+        run: make test-vector-store-preflight
       - name: Python real-engine browser authorization oracle
         run: make test-browser
+      - name: Authenticated execution broker batch and low-clearance gate
+        run: |
+          mkdir -p build/qbroker
+          gcc -std=c11 -Wall -Wextra -Werror -Iinclude -Icore \
+            -o build/qbroker/qihse-execution-broker tools/qihse_execution_broker.c \
+            -L. -lqihse -lcrypto -pthread -Wl,--disable-new-dtags -Wl,-rpath,'$ORIGIN/../..'
+          gcc -std=c11 -Wall -Wextra -Werror -Iinclude -Icore \
+            -o build/qbroker/qihse-execution-fixture tests/qihse_execution_broker_fixture.c \
+            -L. -lqihse -lcrypto -pthread -Wl,--disable-new-dtags -Wl,-rpath,'$ORIGIN/../..'
+          PYTHONDONTWRITEBYTECODE=1 PYTHONPATH=python python3 tests/test_qihse_execution_broker.py
+      - name: Authenticated execution page low-clearance gate
+        run: |
+          mkdir -p build/qpage
+          gcc -std=c11 -Wall -Wextra -Werror -Iinclude -Icore \
+            -o build/qpage/qihse-execution-broker tools/qihse_execution_broker.c \
+            -L. -lqihse -lcrypto -pthread -Wl,--disable-new-dtags -Wl,-rpath,'$ORIGIN/../..'
+          gcc -std=c11 -Wall -Wextra -Werror -Iinclude -Icore \
+            -o build/qpage/qihse-execution-fixture tests/qihse_execution_broker_fixture.c \
+            -L. -lqihse -lcrypto -pthread -Wl,--disable-new-dtags -Wl,-rpath,'$ORIGIN/../..'
+          PYTHONDONTWRITEBYTECODE=1 PYTHONPATH=python python3 tests/test_qihse_execution_page.py
+      - name: Isolated execution authority provisioning and recovery gate
+        run: |
+          mkdir -p build/qauth
+          gcc -std=c11 -Wall -Wextra -Werror -Iinclude -Icore \
+            -o build/qauth/qihse-execution-provision tools/qihse_execution_provision.c \
+            -L. -lqihse -lcrypto -pthread -Wl,--disable-new-dtags -Wl,-rpath,'$ORIGIN/../..'
+          gcc -std=c11 -Wall -Wextra -Werror -Iinclude -Icore \
+            -o build/qauth/qihse-execution-broker tools/qihse_execution_broker.c \
+            -L. -lqihse -lcrypto -pthread -Wl,--disable-new-dtags -Wl,-rpath,'$ORIGIN/../..'
+          PYTHONDONTWRITEBYTECODE=1 PYTHONPATH=python python3 tests/test_qihse_execution_provision.py
       - name: Rust legacy thermal real-engine authorization gate
         run: make test-rust-browser
       - name: RESP SCAN cursor low-clearance and SCI authorization gate
         run: make test-aimem-resp
+      - name: SM-14, SM-15 and SM-20 MCP handoff/profile/knowledge authorization gates
+        run: make test-supermemory-handoff test-supermemory-profile test-supermemory-knowledge test-aimem-handoff-labels test-supermemory-handoff-qkp test-supermemory-profile-qkp test-supermemory-knowledge-qkp test-aimem-provenance-qkp
+      - name: Native Rust AIMEM provenance clearance gate
+        run: make test-rust-aimem-provenance-qkp
       - name: Real-engine v1 and experimental v2 authorization gate
         run: make test-rust-api
       - name: Rust QKP1 low-clearance and pinned-peer authorization gate
         run: make test-controller-qkp
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '24'
+      - name: Build and verify paired Rust browser candidate (no install)
+        run: |
+          python3 tools/rust_browser_package.py build --output artifacts/rust-browser-ci/package
+          python3 tools/rust_browser_package.py verify --output artifacts/rust-browser-ci/package --check-source
+      - name: Retain candidate and packaging evidence
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: rust-browser-native-candidate
+          path: |
+            artifacts/rust-browser-ci/package
+            artifacts/rust-browser-ci/package-build/build.log
+            artifacts/rust-browser-ci/verify.log
+          if-no-files-found: error

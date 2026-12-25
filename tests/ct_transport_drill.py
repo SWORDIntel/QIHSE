@@ -270,6 +270,26 @@ def _free_tcp_port() -> int:
 
 
 def _free_udp_port(exclude=()) -> int:
+    """Pick a bus port above the guarded service range.
+
+    QIHSE_CT_UDP_BASE pins a deterministic block so concurrent drill fixtures
+    on one host (gold runner) cannot collide on their UDP bus ports.
+    """
+    env_base = os.environ.get("QIHSE_CT_UDP_BASE")
+    if env_base:
+        base = int(env_base)
+        for port in range(base, base + 64):
+            if port in exclude:
+                continue
+            with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as sock:
+                try:
+                    sock.bind(("127.0.0.1", port))
+                    return port
+                except OSError as exc:
+                    if exc.errno != errno.EADDRINUSE:
+                        raise
+                    continue
+        raise OSError(errno.EADDRINUSE, "no free UDP port in pinned block")
     # Keep fixture bus traffic above the host's guarded UDP service range;
     # ephemeral port 0 can land in a firewall rate-limit/reject rule.
     for _ in range(128):

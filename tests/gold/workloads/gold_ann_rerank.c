@@ -244,7 +244,7 @@ static int check_graph_ann(gold_ann_t* ann) {
 
     /* Check 3: a deleted row must disappear from the ANN path. */
     uint64_t victim = ann->ids[truth[0]];
-    if (!qihse_vector_db_delete_by_id(ann->db, victim))
+    if (!qihse_vector_db_delete_by_id_user(ann->db, ann->user, victim))
         return fail("delete_by_id failed");
     srand(12345u);
     if (!qihse_vector_db_build_graph(ann->db, GOLD_M, GOLD_EF))

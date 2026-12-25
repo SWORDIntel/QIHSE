@@ -101,10 +101,19 @@ _lib.qihse_vector_db_create.restype = _VectorDB_p
 _lib.qihse_vector_db_open.argtypes = [ctypes.c_int, ctypes.c_void_p, ctypes.c_char_p, ctypes.c_uint32]
 _lib.qihse_vector_db_open.restype = _VectorDB_p
 
+_lib.qihse_vector_db_create_user.argtypes = [ctypes.c_int, ctypes.c_void_p, ctypes.c_char_p, ctypes.c_void_p]
+_lib.qihse_vector_db_create_user.restype = _VectorDB_p
+
+_lib.qihse_vector_db_open_user.argtypes = [ctypes.c_int, ctypes.c_void_p, ctypes.c_char_p, ctypes.c_uint32, ctypes.c_void_p]
+_lib.qihse_vector_db_open_user.restype = _VectorDB_p
+
 _lib.qihse_vector_db_destroy.argtypes = [_VectorDB_p]
 _lib.qihse_vector_db_destroy.restype = None
 _lib.qihse_vector_db_close.argtypes = [_VectorDB_p]
 _lib.qihse_vector_db_close.restype = ctypes.c_bool
+
+_lib.qihse_vector_db_close_user.argtypes = [_VectorDB_p, ctypes.c_void_p]
+_lib.qihse_vector_db_close_user.restype = ctypes.c_bool
 
 _lib.qihse_vector_db_add_vectors.argtypes = [
     _VectorDB_p,
@@ -116,6 +125,20 @@ _lib.qihse_vector_db_add_vectors.argtypes = [
     ctypes.POINTER(ctypes.c_size_t),
 ]
 _lib.qihse_vector_db_add_vectors.restype = ctypes.c_bool
+
+_lib.qihse_vector_db_add_vectors_user.argtypes = [
+    _VectorDB_p,
+    ctypes.c_void_p,
+    ctypes.POINTER(ctypes.c_float),
+    ctypes.c_size_t,
+    ctypes.c_size_t,
+    ctypes.POINTER(ctypes.c_uint64),
+    ctypes.POINTER(ctypes.c_void_p),
+    ctypes.POINTER(ctypes.c_size_t),
+    ctypes.c_uint16,
+    ctypes.c_uint16,
+]
+_lib.qihse_vector_db_add_vectors_user.restype = ctypes.c_bool
 
 class CVectorQuery(ctypes.Structure):
     _fields_ = [
@@ -198,6 +221,12 @@ _lib.qihse_vector_db_build_int4.restype = ctypes.c_bool
 _lib.qihse_vector_db_flush.argtypes = [_VectorDB_p]
 _lib.qihse_vector_db_flush.restype = ctypes.c_bool
 
+_lib.qihse_vector_db_flush_user.argtypes = [_VectorDB_p, ctypes.c_void_p]
+_lib.qihse_vector_db_flush_user.restype = ctypes.c_bool
+
+_lib.qihse_vector_db_checkpoint_user.argtypes = [_VectorDB_p, ctypes.c_void_p]
+_lib.qihse_vector_db_checkpoint_user.restype = ctypes.c_bool
+
 _lib.qihse_vector_db_run_memory_maintenance.argtypes = [_VectorDB_p]
 _lib.qihse_vector_db_run_memory_maintenance.restype = ctypes.c_bool
 
@@ -228,6 +257,38 @@ _lib.qihse_auth_is_operator_password_default.argtypes = []
 _lib.qihse_auth_is_operator_password_default.restype = ctypes.c_bool
 
 _lib.qihse_auth_init()
+
+_operator = None
+
+
+def _operator_principal():
+    """Return the authenticated system operator principal.
+
+    File-backed vector handles require a live system-tenant principal. Operator-
+    only auth init pre-seeds the operator (user 0) active but without a password
+    verifier; bootstrap it once from QIHSE_OPERATOR_PASSWORD and never invent a
+    credential. Fails closed when no password is available.
+    """
+    global _operator
+    if _operator is not None:
+        return _operator
+    if _lib.qihse_auth_is_operator_password_default():
+        password = os.environ.get("QIHSE_OPERATOR_PASSWORD")
+        if not password:
+            raise RuntimeError(
+                "QIHSE_OPERATOR_PASSWORD is required to bootstrap the operator "
+                "principal for file-backed vector access"
+            )
+        if not _lib.qihse_auth_bootstrap_operator(password.encode("utf-8")):
+            raise RuntimeError(
+                "Failed to bootstrap the operator principal from "
+                "QIHSE_OPERATOR_PASSWORD"
+            )
+    principal = _lib.qihse_auth_get_user(0)
+    if not principal:
+        raise RuntimeError("QIHSE operator principal unavailable after auth init")
+    _operator = principal
+    return principal
 
 _lib.qihse_start_pg_wire_server.argtypes = [_VectorDB_p, ctypes.c_uint16, ctypes.c_char_p]
 _lib.qihse_start_pg_wire_server.restype = ctypes.c_bool
@@ -261,17 +322,25 @@ class VectorQuery:
 
 
 class VectorDB:
-    def __init__(self, ptr: _VectorDB_p):
+    def __init__(self, ptr: _VectorDB_p, file_backed: bool = False, user=None):
         self._ptr = ptr
+        self._file_backed = file_backed
+        self._user = user
         self._dims = 0
         self._lock = threading.RLock()
 
     @staticmethod
     def create(path: str, dims: int) -> "VectorDB":
-        ptr = _lib.qihse_vector_db_create(0, None, path.encode("utf-8"))
+        if path is None:
+            ptr = _lib.qihse_vector_db_create(0, None, None)
+            if not ptr:
+                raise RuntimeError("Failed to create ephemeral VectorDB")
+            return VectorDB(ptr)
+        user = _operator_principal()
+        ptr = _lib.qihse_vector_db_create_user(0, None, path.encode("utf-8"), user)
         if not ptr:
             raise RuntimeError(f"Failed to create VectorDB at {path}")
-        db = VectorDB(ptr)
+        db = VectorDB(ptr, file_backed=True, user=user)
         db._dims = dims
         return db
 
@@ -280,12 +349,17 @@ class VectorDB:
         """Open an existing VectorDB.
 
         Args:
-            path: Path to .qdb file
+            path: Path to .qdb file (None for an ephemeral in-memory store)
             read_only: Open in read-only mode (required for mmap)
             mmap: Memory-map the file instead of copying into RAM.
                   Requires read_only=True. Drops search-time RSS from
                   ~3 GB to ~0 (kernel page cache manages it).
         """
+        if path is None:
+            ptr = _lib.qihse_vector_db_open(0, None, None, 0)
+            if not ptr:
+                raise RuntimeError("Failed to open ephemeral VectorDB")
+            return VectorDB(ptr)
         flags = QIHSE_VDB_OPEN_FILE_BACKED
         if read_only:
             flags |= QIHSE_VDB_OPEN_READ_ONLY
@@ -293,15 +367,20 @@ class VectorDB:
             if not read_only:
                 raise ValueError("mmap requires read_only=True")
             flags |= QIHSE_VDB_OPEN_MMAP
-        ptr = _lib.qihse_vector_db_open(0, None, path.encode("utf-8"), flags)
+        user = _operator_principal()
+        ptr = _lib.qihse_vector_db_open_user(0, None, path.encode("utf-8"), flags, user)
         if not ptr:
             raise RuntimeError(f"Failed to open VectorDB at {path}")
-        return VectorDB(ptr)
+        return VectorDB(ptr, file_backed=True, user=user)
 
     def close(self):
         with self._lock:
             if self._ptr:
-                if not _lib.qihse_vector_db_close(self._ptr):
+                if self._file_backed:
+                    ok = _lib.qihse_vector_db_close_user(self._ptr, self._user)
+                else:
+                    ok = _lib.qihse_vector_db_close(self._ptr)
+                if not ok:
                     self._ptr = None
                     raise RuntimeError("Failed to flush and close VectorDB")
                 self._ptr = None
@@ -338,15 +417,29 @@ class VectorDB:
                     meta_ptrs[i] = ctypes.cast(ctypes.create_string_buffer(m), ctypes.c_void_p)
                     meta_sizes[i] = len(m)
     
-            ok = _lib.qihse_vector_db_add_vectors(
-                self._ptr,
-                vectors.ctypes.data_as(ctypes.POINTER(ctypes.c_float)),
-                n,
-                dims,
-                ids_arr,
-                meta_ptrs,
-                meta_sizes,
-            )
+            if self._file_backed:
+                ok = _lib.qihse_vector_db_add_vectors_user(
+                    self._ptr,
+                    self._user,
+                    vectors.ctypes.data_as(ctypes.POINTER(ctypes.c_float)),
+                    n,
+                    dims,
+                    ids_arr,
+                    meta_ptrs,
+                    meta_sizes,
+                    0,  # QIHSE_CLASS_UNCLASSIFIED
+                    0,  # QIHSE_SCI_NONE
+                )
+            else:
+                ok = _lib.qihse_vector_db_add_vectors(
+                    self._ptr,
+                    vectors.ctypes.data_as(ctypes.POINTER(ctypes.c_float)),
+                    n,
+                    dims,
+                    ids_arr,
+                    meta_ptrs,
+                    meta_sizes,
+                )
             if not ok:
                 raise RuntimeError("Failed to add vectors")
 
@@ -390,8 +483,15 @@ class VectorDB:
             c_query.include_metadata = False
             c_query.use_trinary_candidates = False
             c_query.candidate_count = top_k * 2
-            # Use provided mode, default to GRAPH (HNSW + float32 rerank)
-            c_query.query_mode = int(mode) if mode is not None else 4
+            # Use the provided mode, or default to GRAPH (HNSW + float32 rerank)
+            # for ephemeral handles. File-backed handles do not load the graph
+            # sidecar at open, so they default to exact FLOAT32 search.
+            if mode is not None:
+                c_query.query_mode = int(mode)
+            elif self._file_backed:
+                c_query.query_mode = 0  # QIHSE_VDB_QUERY_FLOAT32
+            else:
+                c_query.query_mode = 4  # QIHSE_VDB_QUERY_GRAPH
             c_query.candidate_pool_size = top_k * 20
             c_query.distance_metric = metric.value
             c_query.metadata_filter = None
@@ -512,7 +612,15 @@ class VectorDB:
                 _lib.qihse_vector_db_free_edge_records(output, count)
 
     def build_graph(self, M: int = 16, ef_construction: int = 200) -> None:
-        """Build the graph index sidecar."""
+        """Build the graph index sidecar.
+
+        File-backed handles derive and persist their sidecars through the
+        authenticated flush path and never load the unlabelled graph sidecar;
+        the native build_graph entry point denies file-backed handles (EACCES),
+        so this is a no-op for them.
+        """
+        if self._file_backed:
+            return
         with self._lock:
             ok = _lib.qihse_vector_db_build_graph(self._ptr, M, ef_construction)
             if not ok:
@@ -549,7 +657,10 @@ class VectorDB:
     def flush(self) -> None:
         """Persist all pending changes to disk."""
         with self._lock:
-            ok = _lib.qihse_vector_db_flush(self._ptr)
+            if self._file_backed:
+                ok = _lib.qihse_vector_db_flush_user(self._ptr, self._user)
+            else:
+                ok = _lib.qihse_vector_db_flush(self._ptr)
             if not ok:
                 raise RuntimeError("Flush failed")
 

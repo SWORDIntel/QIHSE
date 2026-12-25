@@ -26,6 +26,7 @@
 #include "qihse_abi.h"
 #include "qihse_memory.h"
 #include "qihse_vector_db.h"
+#include "persistence/qihse_vector_store.h"
 #include "qihse_auth.h"
 
 #include <errno.h>
@@ -90,13 +91,16 @@ static void remove_db(const char* path) {
     unlink(tmp);
 }
 
-static int add_one(qihse_vector_db_t db, const float* vector, uint64_t id,
+static int add_one(qihse_vector_db_t db, qihse_user_t* user,
+                   const float* vector, uint64_t id,
                    const char* metadata, size_t metadata_size) {
     const uint64_t ids[1] = {id};
     const void* metas[1] = {metadata};
     const size_t sizes[1] = {metadata_size};
-    return qihse_vector_db_add_vectors(db, vector, 1, GOLD_DIMS, ids, metas,
-                                       sizes) ? 0 : -1;
+    return qihse_vector_db_add_vectors_user(db, user, vector, 1, GOLD_DIMS,
+                                            ids, metas, sizes,
+                                            QIHSE_CLASS_UNCLASSIFIED,
+                                            QIHSE_SCI_NONE) ? 0 : -1;
 }
 
 /* Search for one exact row; returns the result count, or a negative error. */
@@ -131,15 +135,17 @@ static int check_close_reopen(gold_env_t* env) {
 
     remove_db(GOLD_DB_PATH);
     qihse_vector_db_t db =
-        qihse_vector_db_create(QIHSE_VECTOR_DB_INMEMORY, env->uma, GOLD_DB_PATH);
+        qihse_vector_db_create_user(QIHSE_VECTOR_DB_INMEMORY, env->uma,
+                                    GOLD_DB_PATH, env->user);
     if (!db) return fail("create (close/reopen) returned NULL");
-    if (add_one(db, vector, 101, metadata, sizeof(metadata)) != 0)
+    if (add_one(db, env->user, vector, 101, metadata, sizeof(metadata)) != 0)
         return fail("add before close failed");
-    if (!qihse_vector_db_flush(db)) return fail("flush before close failed");
-    if (!qihse_vector_db_close(db)) return fail("close failed");
+    if (!qihse_vector_db_flush_user(db, env->user)) return fail("flush before close failed");
+    if (!qihse_vector_db_close_user(db, env->user)) return fail("close failed");
 
-    db = qihse_vector_db_open(QIHSE_VECTOR_DB_INMEMORY, env->uma, GOLD_DB_PATH,
-                              QIHSE_VDB_OPEN_FILE_BACKED);
+    db = qihse_vector_db_open_user(QIHSE_VECTOR_DB_INMEMORY, env->uma,
+                                   GOLD_DB_PATH, QIHSE_VDB_OPEN_FILE_BACKED,
+                                   env->user);
     if (!db) return fail("reopen returned NULL");
 
     qihse_vector_result_t result;
@@ -149,7 +155,7 @@ static int check_close_reopen(gold_env_t* env) {
                 "gold_persistence_roundtrip: FAIL: reopened search returned %d "
                 "(expected 1); the durable row is not searchable after reopen\n",
                 count);
-        qihse_vector_db_close(db);
+        qihse_vector_db_close_user(db, env->user);
         return 1;
     }
     if (result.id != 101) return fail("reopened row has the wrong id");
@@ -161,7 +167,7 @@ static int check_close_reopen(gold_env_t* env) {
         return fail("reopened row lost its metadata bytes");
     free_result(&result);
 
-    if (!qihse_vector_db_close(db)) return fail("close after reopen failed");
+    if (!qihse_vector_db_close_user(db, env->user)) return fail("close after reopen failed");
     remove_db(GOLD_DB_PATH);
     printf("  check 1: durable add survived close + reopen (id, vector, metadata)\n");
     return 0;
@@ -178,11 +184,11 @@ static int check_wal_replay(gold_env_t* env) {
     if (pid == 0) {
         /* Child: accepted write, durable WAL flush, then _exit() so that no
          * close/checkpoint/atexit path can publish a snapshot. */
-        qihse_vector_db_t db = qihse_vector_db_create(QIHSE_VECTOR_DB_INMEMORY,
-                                                      env->uma, GOLD_WAL_PATH);
+        qihse_vector_db_t db = qihse_vector_db_create_user(
+            QIHSE_VECTOR_DB_INMEMORY, env->uma, GOLD_WAL_PATH, env->user);
         if (!db) _exit(11);
-        if (add_one(db, vector, 202, metadata, sizeof(metadata)) != 0) _exit(12);
-        if (!qihse_vector_db_flush(db)) _exit(13);
+        if (add_one(db, env->user, vector, 202, metadata, sizeof(metadata)) != 0) _exit(12);
+        if (!qihse_vector_db_flush_user(db, env->user)) _exit(13);
         _exit(0);
     }
     int status = 0;
@@ -194,9 +200,10 @@ static int check_wal_replay(gold_env_t* env) {
         return 1;
     }
 
-    qihse_vector_db_t db = qihse_vector_db_open(QIHSE_VECTOR_DB_INMEMORY,
-                                                env->uma, GOLD_WAL_PATH,
-                                                QIHSE_VDB_OPEN_FILE_BACKED);
+    qihse_vector_db_t db = qihse_vector_db_open_user(QIHSE_VECTOR_DB_INMEMORY,
+                                                     env->uma, GOLD_WAL_PATH,
+                                                     QIHSE_VDB_OPEN_FILE_BACKED,
+                                                     env->user);
     if (!db) return fail("reopen after simulated crash returned NULL");
 
     qihse_vector_result_t result;
@@ -206,12 +213,12 @@ static int check_wal_replay(gold_env_t* env) {
                 "gold_persistence_roundtrip: FAIL: after a writer that exited "
                 "without close, the WAL-replayed row is not searchable "
                 "(search returned %d)\n", count);
-        qihse_vector_db_close(db);
+        qihse_vector_db_close_user(db, env->user);
         return 1;
     }
     if (result.id != 202) return fail("WAL-replayed row has the wrong id");
     free_result(&result);
-    if (!qihse_vector_db_close(db)) return fail("close after WAL replay failed");
+    if (!qihse_vector_db_close_user(db, env->user)) return fail("close after WAL replay failed");
     remove_db(GOLD_WAL_PATH);
     printf("  check 2: unflushed-but-durable add replayed from the WAL\n");
     return 0;
@@ -224,17 +231,19 @@ static int check_delete_persists(gold_env_t* env) {
 
     remove_db(GOLD_DB_PATH);
     qihse_vector_db_t db =
-        qihse_vector_db_create(QIHSE_VECTOR_DB_INMEMORY, env->uma, GOLD_DB_PATH);
+        qihse_vector_db_create_user(QIHSE_VECTOR_DB_INMEMORY, env->uma,
+                                    GOLD_DB_PATH, env->user);
     if (!db) return fail("create (delete) returned NULL");
-    if (add_one(db, vector, 303, metadata, sizeof(metadata)) != 0)
+    if (add_one(db, env->user, vector, 303, metadata, sizeof(metadata)) != 0)
         return fail("add before delete failed");
-    if (!qihse_vector_db_delete_by_id(db, 303))
+    if (!qihse_vector_db_delete_by_id_user(db, env->user, 303))
         return fail("delete_by_id failed");
-    if (!qihse_vector_db_flush(db)) return fail("flush after delete failed");
-    if (!qihse_vector_db_close(db)) return fail("close after delete failed");
+    if (!qihse_vector_db_flush_user(db, env->user)) return fail("flush after delete failed");
+    if (!qihse_vector_db_close_user(db, env->user)) return fail("close after delete failed");
 
-    db = qihse_vector_db_open(QIHSE_VECTOR_DB_INMEMORY, env->uma, GOLD_DB_PATH,
-                              QIHSE_VDB_OPEN_FILE_BACKED);
+    db = qihse_vector_db_open_user(QIHSE_VECTOR_DB_INMEMORY, env->uma,
+                                   GOLD_DB_PATH, QIHSE_VDB_OPEN_FILE_BACKED,
+                                   env->user);
     if (!db) return fail("reopen after delete returned NULL");
     qihse_vector_result_t result;
     int count = search_one(db, vector, env->user, &result);
@@ -243,10 +252,10 @@ static int check_delete_persists(gold_env_t* env) {
                 "gold_persistence_roundtrip: FAIL: deleted row is visible "
                 "after reopen (search returned %d)\n", count);
         free_result(&result);
-        qihse_vector_db_close(db);
+        qihse_vector_db_close_user(db, env->user);
         return 1;
     }
-    if (!qihse_vector_db_close(db)) return fail("close after delete reopen failed");
+    if (!qihse_vector_db_close_user(db, env->user)) return fail("close after delete reopen failed");
     remove_db(GOLD_DB_PATH);
     printf("  check 3: committed delete stayed deleted across reopen\n");
     return 0;

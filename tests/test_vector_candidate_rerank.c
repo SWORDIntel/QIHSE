@@ -122,9 +122,7 @@ static void test_selectors(qihse_user_t *operator_user) {
     qihse_vector_db_destroy(db);
 }
 
-static void test_candidate_clearance(const char *root, qihse_user_t *operator_user) {
-    char path[512];
-    assert(snprintf(path, sizeof(path), "%s/candidate-clearance.qdb", root) < (int)sizeof(path));
+static void test_candidate_clearance(qihse_user_t *operator_user) {
     qihse_user_t *guest = qihse_auth_create_user(operator_user, 771u,
         QIHSE_ROLE_GUEST, QIHSE_CLASS_UNCLASSIFIED, QIHSE_SCI_NONE,
         "CandidateClearanceGuest123!", false);
@@ -136,35 +134,26 @@ static void test_candidate_clearance(const char *root, qihse_user_t *operator_us
      * one must still return the visible row for the guest, whose permitted
      * row has the better exact DOT score. */
     const float protected_vectors[4] = {100.0f, 100.0f, 101.0f, -100.0f};
+    const uint64_t protected_ids[2] = {900u, 901u};
     const char protected_metadata[] = "protected\0public";
-    qihse_index_row_t rows[2] = {0};
-    rows[0].vector_id = 900u;
-    rows[0].row_flags = QIHSE_ROW_F_LIVE;
-    rows[0].commit_generation = 1u;
-    rows[0].classification = QIHSE_CLASS_SECRET;
-    rows[0].sci_compartment = QIHSE_SCI_SI;
-    rows[0].metadata_size = sizeof("protected");
-    rows[1].vector_id = 901u;
-    rows[1].vector_offset = 2u * sizeof(float);
-    rows[1].row_flags = QIHSE_ROW_F_LIVE;
-    rows[1].commit_generation = 1u;
-    rows[1].classification = QIHSE_CLASS_UNCLASSIFIED;
-    rows[1].sci_compartment = QIHSE_SCI_NONE;
-    rows[1].metadata_offset = sizeof("protected");
-    rows[1].metadata_size = sizeof("public");
-    qihse_vector_store_flush_t flush = {0};
-    flush.vector_dims = 2u;
-    flush.commit_generation = 1u;
-    flush.rows = rows;
-    flush.row_count = 2u;
-    flush.vectors = protected_vectors;
-    flush.vector_bytes = sizeof(protected_vectors);
-    flush.metadata = protected_metadata;
-    flush.metadata_bytes = sizeof(protected_metadata);
-    assert(qihse_vector_store_flush(path, &flush));
-    qihse_vector_db_t db = qihse_vector_db_open(QIHSE_VECTOR_DB_INMEMORY,
-        NULL, path, QIHSE_VDB_OPEN_FILE_BACKED);
-    assert(db && qihse_vector_db_build_binary(db) && qihse_vector_db_build_int8(db));
+    const void *protected_meta[2] = { protected_metadata,
+                                      protected_metadata + sizeof("protected") };
+    const size_t protected_meta_sizes[2] = { sizeof("protected"),
+                                             sizeof("public") };
+    /* Derived sidecars (INT8/binary) are unlabelled and denied on
+     * file-backed handles, so classified rows are seeded through the
+     * labelled *_user insert path on an ephemeral handle. */
+    qihse_vector_db_t db = qihse_vector_db_create(QIHSE_VECTOR_DB_INMEMORY, NULL, NULL);
+    assert(db);
+    assert(qihse_vector_db_add_vectors_user(db, operator_user,
+        &protected_vectors[0], 1u, 2u, &protected_ids[0],
+        &protected_meta[0], &protected_meta_sizes[0],
+        QIHSE_CLASS_SECRET, QIHSE_SCI_SI));
+    assert(qihse_vector_db_add_vectors_user(db, operator_user,
+        &protected_vectors[2], 1u, 2u, &protected_ids[1],
+        &protected_meta[1], &protected_meta_sizes[1],
+        QIHSE_CLASS_UNCLASSIFIED, QIHSE_SCI_NONE));
+    assert(qihse_vector_db_build_binary(db) && qihse_vector_db_build_int8(db));
 
     qihse_vector_query_t query = {0};
     query.query_vector = needle;
@@ -225,7 +214,7 @@ int main(void) {
     qihse_user_t *operator_user = qihse_auth_get_user(0u);
     assert(operator_user);
     test_selectors(operator_user);
-    test_candidate_clearance(root, operator_user);
+    test_candidate_clearance(operator_user);
     qihse_auth_shutdown_rate_limiter();
     qihse_auth_shutdown_volume_limiter();
     qihse_audit_shutdown();

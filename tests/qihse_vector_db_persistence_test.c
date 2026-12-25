@@ -2,6 +2,8 @@
 #define _GNU_SOURCE
 #endif
 
+#include <sys/stat.h>
+
 #include "../core/qihse_abi.h"
 #include "../memory/include/qihse_memory.h"
 #include "qihse_vector_db.h"
@@ -19,27 +21,69 @@
 #include <string.h>
 #include <unistd.h>
 
-/*
- * Forward declarations for the PR-1 persistence API. The declarations are
- * intentionally repeated here while the test lands separately from the header
- * update; they must match qihse_vector_db.h when the implementation is wired.
- */
-qihse_vector_db_t qihse_vector_db_open(
-    qihse_vector_db_backend_t backend,
-    qihse_uma_manager_t uma,
-    const char* db_path,
-    uint32_t flags
-);
-bool qihse_vector_db_flush(qihse_vector_db_t vdb);
-bool qihse_vector_db_checkpoint(qihse_vector_db_t vdb);
-bool qihse_vector_db_compact(qihse_vector_db_t vdb);
-bool qihse_vector_db_close(qihse_vector_db_t vdb);
-
 #define QIHSE_TEST_OPEN_CREATE      (1u << 0)
 #define QIHSE_TEST_OPEN_READ_ONLY   (1u << 1)
 #define QIHSE_TEST_OPEN_TRUNCATE    (1u << 2)
 #define QIHSE_TEST_OPEN_FILE_BACKED (1u << 3)
 #define QIHSE_TEST_OPEN_MMAP        (1u << 4)
+
+/* Every file-backed fixture operation is bound to the test's authenticated
+ * system-tenant operator. No context-free persistence path is exercised. */
+static qihse_user_t* fixture_user(void) { return qihse_auth_get_user(0u); }
+
+static bool fixture_add(qihse_vector_db_t db, const float* vectors,
+                        size_t count, size_t dims, const uint64_t* ids,
+                        const void* const* metadata, const size_t* metadata_sizes) {
+    return qihse_vector_db_add_vectors_user(db, fixture_user(), vectors, count,
+        dims, ids, metadata, metadata_sizes,
+        QIHSE_CLASS_UNCLASSIFIED, QIHSE_SCI_NONE);
+}
+
+static qihse_vector_db_t fixture_create(qihse_vector_db_backend_t backend,
+                                        qihse_uma_manager_t uma, const char* path) {
+    return qihse_vector_db_create_user(backend, uma, path, fixture_user());
+}
+
+static qihse_vector_db_t fixture_open(qihse_vector_db_backend_t backend,
+                                      qihse_uma_manager_t uma, const char* path,
+                                      uint32_t flags) {
+    return qihse_vector_db_open_user(backend, uma, path, flags, fixture_user());
+}
+
+static bool fixture_flush(qihse_vector_db_t db) {
+    return qihse_vector_db_flush_user(db, fixture_user());
+}
+
+static bool fixture_checkpoint(qihse_vector_db_t db) {
+    return qihse_vector_db_checkpoint_user(db, fixture_user());
+}
+
+static bool fixture_close(qihse_vector_db_t db) {
+    bool ok = qihse_vector_db_close_user(db, fixture_user());
+    if (!ok) perror("authenticated vector close");
+    return ok;
+}
+
+static bool fixture_delete_by_id(qihse_vector_db_t db, uint64_t id) {
+    return qihse_vector_db_delete_by_id_user(db, fixture_user(), id);
+}
+
+static bool fixture_update_by_id(qihse_vector_db_t db, uint64_t id,
+                                 const float* vector, size_t dims,
+                                 const void* metadata, size_t metadata_size) {
+    return qihse_vector_db_update_by_id_user(db, fixture_user(), id, vector,
+                                               dims, metadata, metadata_size);
+}
+
+static bool fixture_upsert_by_ids(qihse_vector_db_t db, const uint64_t* ids,
+                                  const float* vectors, size_t count, size_t dims,
+                                  const void* const* metadata,
+                                  const size_t* metadata_sizes,
+                                  size_t* inserted, size_t* updated) {
+    return qihse_vector_db_upsert_by_ids_user(db, fixture_user(), ids, vectors,
+                                               count, dims, metadata,
+                                               metadata_sizes, inserted, updated);
+}
 
 #define ARRAY_LEN(a) (sizeof(a) / sizeof((a)[0]))
 #define TEST_ASSERT(cond, msg) \
@@ -94,6 +138,7 @@ static bool ctr_write_u64le_in_section(const char* qdb_path, uint16_t section_id
 static bool ctr_write_trinary_section(const char* qdb_path,
                                        const uint8_t* payload, size_t payload_size);
 
+static bool test_empty_create_close_reopen_insert(void);
 static bool test_create_insert_close_reopen_search(void);
 static bool test_sparse_ids_hydrate_vector_and_metadata(void);
 static bool test_binary_metadata_survives_restart(void);
@@ -182,6 +227,8 @@ int main(void) {
     if (mkdtemp(qdd)) setenv("QIHSE_DATA_DIR", qdd, 1);
 }
     const test_case_t tests[] = {
+        {"empty create -> close -> reopen -> insert -> search",
+         test_empty_create_close_reopen_insert},
         {"create -> insert -> close -> reopen -> search",
          test_create_insert_close_reopen_search},
         {"sparse IDs hydrate correct vector and metadata",
@@ -194,7 +241,7 @@ int main(void) {
          test_wal_replays_unflushed_add},
         {"WAL replays unflushed delete/update/upsert mutations",
          test_wal_replays_unflushed_delete_update_upsert},
-        {"torn WAL tail is ignored and truncated on writable open",
+        {"torn WAL tail is quarantined and truncated on writable open",
          test_torn_wal_tail_ignored_and_truncated},
         {"checkpoint publishes snapshot and clears WAL",
          test_checkpoint_publishes_snapshot_and_clears_wal},
@@ -425,6 +472,8 @@ static void remove_tree(const char* path) {
     char tmp[512];
     snprintf(tmp, sizeof(tmp), "%s.tmp", path);
     unlink(tmp);
+    snprintf(tmp, sizeof(tmp), "%s.wal-quarantine", path);
+    unlink(tmp);
 }
 
 static void free_results(qihse_vector_result_t* results, size_t count) {
@@ -446,7 +495,7 @@ static bool add_one(qihse_vector_db_t vdb,
     const void* metadata_items[] = {metadata};
     const size_t metadata_sizes[] = {metadata_size};
 
-    return qihse_vector_db_add_vectors(
+    return fixture_add(
         vdb,
         vector,
         1,
@@ -482,8 +531,8 @@ static bool close_db(qihse_vector_db_t vdb) {
     if (!vdb) {
         return true;
     }
-    TEST_ASSERT(qihse_vector_db_flush(vdb), "flush should succeed");
-    TEST_ASSERT(qihse_vector_db_close(vdb), "close should succeed");
+    TEST_ASSERT(fixture_flush(vdb), "flush should succeed");
+    TEST_ASSERT(fixture_close(vdb), "close should succeed");
     return true;
 }
 
@@ -674,6 +723,45 @@ static bool ctr_write_trinary_section(const char* qdb_path,
     return ok;
 }
 
+static bool test_empty_create_close_reopen_insert(void) {
+    test_env_t env;
+    TEST_ASSERT(env_init(&env), "environment should initialize");
+    char* path = make_temp_db_path("empty_create_reopen");
+    TEST_ASSERT(path != NULL, "temp db path should be created");
+
+    qihse_vector_db_t db = fixture_create(QIHSE_VECTOR_DB_INMEMORY, env.uma, path);
+    TEST_ASSERT(db != NULL, "empty create should succeed");
+    TEST_ASSERT(fixture_close(db), "empty create should publish a manifest");
+    uint64_t manifest_bytes = 0u;
+    TEST_ASSERT(ctr_section_length(path, QIHSE_CTR_SEC_MANIFEST, &manifest_bytes) &&
+                manifest_bytes != 0u, "empty database should have a manifest");
+
+    db = fixture_open(QIHSE_VECTOR_DB_INMEMORY, env.uma, path,
+                              QIHSE_TEST_OPEN_FILE_BACKED | QIHSE_TEST_OPEN_READ_ONLY);
+    TEST_ASSERT(db != NULL, "empty database should reopen read-only");
+    TEST_ASSERT(fixture_close(db), "empty read-only database should close");
+    db = fixture_open(QIHSE_VECTOR_DB_INMEMORY, env.uma, path,
+                              QIHSE_TEST_OPEN_FILE_BACKED);
+    TEST_ASSERT(db != NULL, "empty database should reopen writable");
+    const float vector[] = {1.0f, 0.0f, 0.0f};
+    TEST_ASSERT(add_one(db, vector, ARRAY_LEN(vector), 101, NULL, 0u),
+                "insert after reopening empty database should succeed");
+    TEST_ASSERT(fixture_close(db), "inserted database should close");
+
+    db = fixture_open(QIHSE_VECTOR_DB_INMEMORY, env.uma, path,
+                              QIHSE_TEST_OPEN_FILE_BACKED);
+    TEST_ASSERT(db != NULL, "database should reopen after insertion");
+    qihse_vector_result_t result;
+    TEST_ASSERT(search_one(db, vector, ARRAY_LEN(vector), false, false, &result) == 1 &&
+                result.id == 101, "search should find inserted vector");
+    free_results(&result, 1u);
+    TEST_ASSERT(fixture_close(db), "database should close after search");
+    remove_tree(path);
+    free(path);
+    env_destroy(&env);
+    return true;
+}
+
 static bool test_create_insert_close_reopen_search(void) {
     test_env_t env;
     TEST_ASSERT(env_init(&env), "environment should initialize");
@@ -685,13 +773,13 @@ static bool test_create_insert_close_reopen_search(void) {
     const char metadata[] = "first";
 
     qihse_vector_db_t db =
-        qihse_vector_db_create(QIHSE_VECTOR_DB_INMEMORY, env.uma, path);
+        fixture_create(QIHSE_VECTOR_DB_INMEMORY, env.uma, path);
     TEST_ASSERT(db != NULL, "create should return a database");
     TEST_ASSERT(add_one(db, vector, ARRAY_LEN(vector), 101, metadata, sizeof(metadata)),
                 "insert before close should succeed");
     TEST_ASSERT(close_db(db), "created database should close");
 
-    db = qihse_vector_db_open(
+    db = fixture_open(
         QIHSE_VECTOR_DB_INMEMORY,
         env.uma,
         path,
@@ -737,14 +825,14 @@ static bool test_sparse_ids_hydrate_vector_and_metadata(void) {
     const size_t meta_sizes[] = {sizeof(meta0), sizeof(meta1), sizeof(meta2)};
 
     qihse_vector_db_t db =
-        qihse_vector_db_create(QIHSE_VECTOR_DB_INMEMORY, env.uma, path);
+        fixture_create(QIHSE_VECTOR_DB_INMEMORY, env.uma, path);
     TEST_ASSERT(db != NULL, "create should return a database");
-    TEST_ASSERT(qihse_vector_db_add_vectors(db, &vectors[0][0], ARRAY_LEN(vectors),
+    TEST_ASSERT(fixture_add(db, &vectors[0][0], ARRAY_LEN(vectors),
                                             ARRAY_LEN(vectors[0]), ids, metas, meta_sizes),
                 "sparse-id insert should succeed");
     TEST_ASSERT(close_db(db), "database should close");
 
-    db = qihse_vector_db_open(
+    db = fixture_open(
         QIHSE_VECTOR_DB_INMEMORY,
         env.uma,
         path,
@@ -784,13 +872,13 @@ static bool test_binary_metadata_survives_restart(void) {
     };
 
     qihse_vector_db_t db =
-        qihse_vector_db_create(QIHSE_VECTOR_DB_INMEMORY, env.uma, path);
+        fixture_create(QIHSE_VECTOR_DB_INMEMORY, env.uma, path);
     TEST_ASSERT(db != NULL, "create should return a database");
     TEST_ASSERT(add_one(db, vector, ARRAY_LEN(vector), 555, metadata, sizeof(metadata)),
                 "binary metadata insert should succeed");
     TEST_ASSERT(close_db(db), "database should close");
 
-    db = qihse_vector_db_open(
+    db = fixture_open(
         QIHSE_VECTOR_DB_INMEMORY,
         env.uma,
         path,
@@ -823,7 +911,7 @@ static bool test_null_db_path_ephemeral_searchable(void) {
     const char metadata[] = "ephemeral";
 
     qihse_vector_db_t db =
-        qihse_vector_db_create(QIHSE_VECTOR_DB_INMEMORY, env.uma, NULL);
+        fixture_create(QIHSE_VECTOR_DB_INMEMORY, env.uma, NULL);
     TEST_ASSERT(db != NULL, "NULL path create should return an ephemeral database");
     TEST_ASSERT(add_one(db, vector, ARRAY_LEN(vector), 707, metadata, sizeof(metadata)),
                 "ephemeral insert should succeed");
@@ -855,7 +943,7 @@ static bool test_wal_replays_unflushed_add(void) {
     const char metadata[] = "wal-durable";
 
     qihse_vector_db_t writer =
-        qihse_vector_db_create(QIHSE_VECTOR_DB_INMEMORY, env.uma, path);
+        fixture_create(QIHSE_VECTOR_DB_INMEMORY, env.uma, path);
     TEST_ASSERT(writer != NULL, "writer create should return a database");
     TEST_ASSERT(add_one(writer, vector, ARRAY_LEN(vector), 424242, metadata, sizeof(metadata)),
                 "add should succeed and append WAL before flush");
@@ -866,7 +954,7 @@ static bool test_wal_replays_unflushed_add(void) {
     TEST_ASSERT(writer_stats.needs_flush, "unflushed writer should report pending durable snapshot");
     TEST_ASSERT(writer_stats.wal_bytes_pending > 0, "unflushed writer should have WAL bytes pending");
 
-    qihse_vector_db_t recovered = qihse_vector_db_open(
+    qihse_vector_db_t recovered = fixture_open(
         QIHSE_VECTOR_DB_INMEMORY,
         env.uma,
         path,
@@ -893,8 +981,8 @@ static bool test_wal_replays_unflushed_add(void) {
                 "recovered WAL metadata bytes should match");
     free_results(&result, 1);
 
-    TEST_ASSERT(qihse_vector_db_close(recovered), "read-only recovered database should close");
-    TEST_ASSERT(qihse_vector_db_close(writer), "writer close should checkpoint WAL into snapshot");
+    TEST_ASSERT(fixture_close(recovered), "read-only recovered database should close");
+    TEST_ASSERT(fixture_close(writer), "writer close should checkpoint WAL into snapshot");
 
     remove_tree(path);
     free(path);
@@ -928,7 +1016,7 @@ static bool test_wal_replays_unflushed_delete_update_upsert(void) {
     };
 
     qihse_vector_db_t db =
-        qihse_vector_db_create(QIHSE_VECTOR_DB_INMEMORY, env.uma, path);
+        fixture_create(QIHSE_VECTOR_DB_INMEMORY, env.uma, path);
     TEST_ASSERT(db != NULL, "create should return a database");
     TEST_ASSERT(add_one(db, deleted, ARRAY_LEN(deleted), 9601, NULL, 0),
                 "delete target insert should succeed");
@@ -938,22 +1026,22 @@ static bool test_wal_replays_unflushed_delete_update_upsert(void) {
                 "upsert target insert should succeed");
     TEST_ASSERT(close_db(db), "base snapshot should close before WAL mutations");
 
-    db = qihse_vector_db_open(
+    db = fixture_open(
         QIHSE_VECTOR_DB_INMEMORY,
         env.uma,
         path,
         QIHSE_TEST_OPEN_FILE_BACKED
     );
     TEST_ASSERT(db != NULL, "writer reopen should return a database");
-    TEST_ASSERT(qihse_vector_db_delete_by_id(db, 9601),
+    TEST_ASSERT(fixture_delete_by_id(db, 9601),
                 "delete mutation should append WAL");
-    TEST_ASSERT(qihse_vector_db_update_by_id(db, 9602, updated_new,
+    TEST_ASSERT(fixture_update_by_id(db, 9602, updated_new,
                                              ARRAY_LEN(updated_new),
                                              updated_meta, sizeof(updated_meta)),
                 "update mutation should append WAL");
     size_t inserted_count = 0;
     size_t updated_count = 0;
-    TEST_ASSERT(qihse_vector_db_upsert_by_ids(db, upsert_ids, &upsert_vectors[0][0],
+    TEST_ASSERT(fixture_upsert_by_ids(db, upsert_ids, &upsert_vectors[0][0],
                                               ARRAY_LEN(upsert_ids),
                                               ARRAY_LEN(upsert_vectors[0]),
                                               upsert_metas, upsert_meta_sizes,
@@ -963,7 +1051,7 @@ static bool test_wal_replays_unflushed_delete_update_upsert(void) {
                 "upsert should report one insert and one update");
     qihse_vector_db_destroy(db);
 
-    db = qihse_vector_db_open(
+    db = fixture_open(
         QIHSE_VECTOR_DB_INMEMORY,
         env.uma,
         path,
@@ -1019,7 +1107,7 @@ static bool test_wal_replays_unflushed_delete_update_upsert(void) {
                 "WAL upsert insert metadata bytes should match");
     free_results(&result, 1);
 
-    TEST_ASSERT(qihse_vector_db_close(db), "read-only replayed database should close");
+    TEST_ASSERT(fixture_close(db), "read-only replayed database should close");
     remove_tree(path);
     free(path);
     env_destroy(&env);
@@ -1037,13 +1125,13 @@ static bool test_torn_wal_tail_ignored_and_truncated(void) {
     const float torn[] = {0.0f, 1.0f, 0.0f};
 
     qihse_vector_db_t db =
-        qihse_vector_db_create(QIHSE_VECTOR_DB_INMEMORY, env.uma, path);
+        fixture_create(QIHSE_VECTOR_DB_INMEMORY, env.uma, path);
     TEST_ASSERT(db != NULL, "create should return a database");
     TEST_ASSERT(add_one(db, stable, ARRAY_LEN(stable), 5150, NULL, 0),
                 "stable vector insert should succeed");
     TEST_ASSERT(close_db(db), "stable snapshot should close");
 
-    db = qihse_vector_db_open(
+    db = fixture_open(
         QIHSE_VECTOR_DB_INMEMORY,
         env.uma,
         path,
@@ -1061,13 +1149,19 @@ static bool test_torn_wal_tail_ignored_and_truncated(void) {
     TEST_ASSERT(ctr_truncate_wal(path, wal_size - 1u),
                 "test should create a torn WAL tail");
 
-    db = qihse_vector_db_open(
+    db = fixture_open(
         QIHSE_VECTOR_DB_INMEMORY,
         env.uma,
         path,
         QIHSE_TEST_OPEN_FILE_BACKED
     );
-    TEST_ASSERT(db != NULL, "writable open should recover by truncating torn WAL tail");
+    TEST_ASSERT(db != NULL, "writable open should quarantine and truncate torn WAL tail");
+
+    char qpath[512];
+    snprintf(qpath, sizeof(qpath), "%s.wal-quarantine", path);
+    struct stat qst;
+    TEST_ASSERT(stat(qpath, &qst) == 0 && qst.st_size >= (off_t)wal_size,
+                "torn WAL bytes should be preserved in the quarantine file");
 
     qihse_vector_db_persistence_stats_t stats;
     TEST_ASSERT(qihse_vector_db_get_persistence_stats(db, &stats),
@@ -1087,7 +1181,7 @@ static bool test_torn_wal_tail_ignored_and_truncated(void) {
     TEST_ASSERT(count == 0, "torn WAL row should not be visible after recovery");
     free_results(&result, 1);
 
-    TEST_ASSERT(qihse_vector_db_close(db), "recovered database should close");
+    TEST_ASSERT(fixture_close(db), "recovered database should close");
     remove_tree(path);
     free(path);
     env_destroy(&env);
@@ -1105,7 +1199,7 @@ static bool test_checkpoint_publishes_snapshot_and_clears_wal(void) {
     const char metadata[] = "checkpoint-published";
 
     qihse_vector_db_t db =
-        qihse_vector_db_create(QIHSE_VECTOR_DB_INMEMORY, env.uma, path);
+        fixture_create(QIHSE_VECTOR_DB_INMEMORY, env.uma, path);
     TEST_ASSERT(db != NULL, "create should return a database");
     TEST_ASSERT(add_one(db, vector, ARRAY_LEN(vector), 6161, metadata, sizeof(metadata)),
                 "checkpoint fixture insert should append WAL");
@@ -1117,7 +1211,7 @@ static bool test_checkpoint_publishes_snapshot_and_clears_wal(void) {
     TEST_ASSERT(stats.wal_bytes_pending > 0u,
                 "uncheckpointed insert should have pending WAL bytes");
 
-    TEST_ASSERT(qihse_vector_db_checkpoint(db), "checkpoint should publish snapshot");
+    TEST_ASSERT(fixture_checkpoint(db), "checkpoint should publish snapshot");
     TEST_ASSERT(qihse_vector_db_get_persistence_stats(db, &stats),
                 "stats should be available after checkpoint");
     TEST_ASSERT(!stats.needs_flush, "checkpoint should clear dirty snapshot state");
@@ -1129,9 +1223,9 @@ static bool test_checkpoint_publishes_snapshot_and_clears_wal(void) {
     TEST_ASSERT(ctr_section_length(path, QIHSE_CTR_SEC_WAL, &wal_size_after),
                 "WAL section should be readable after checkpoint truncation");
     TEST_ASSERT(wal_size_after == 0u, "checkpoint should truncate WAL section to zero bytes");
-    TEST_ASSERT(qihse_vector_db_close(db), "checkpointed database should close");
+    TEST_ASSERT(fixture_close(db), "checkpointed database should close");
 
-    db = qihse_vector_db_open(
+    db = fixture_open(
         QIHSE_VECTOR_DB_INMEMORY,
         env.uma,
         path,
@@ -1159,7 +1253,7 @@ static bool test_checkpoint_publishes_snapshot_and_clears_wal(void) {
                 "checkpointed metadata bytes should match");
     free_results(&result, 1);
 
-    TEST_ASSERT(qihse_vector_db_close(db), "read-only checkpointed database should close");
+    TEST_ASSERT(fixture_close(db), "read-only checkpointed database should close");
     remove_tree(path);
     free(path);
     env_destroy(&env);
@@ -1179,7 +1273,7 @@ static bool test_checkpoint_ignores_stale_complete_wal(void) {
     size_t stale_wal_size = 0u;
 
     qihse_vector_db_t db =
-        qihse_vector_db_create(QIHSE_VECTOR_DB_INMEMORY, env.uma, path);
+        fixture_create(QIHSE_VECTOR_DB_INMEMORY, env.uma, path);
     TEST_ASSERT(db != NULL, "create should return a database");
     TEST_ASSERT(add_one(db, vector, ARRAY_LEN(vector), 6171, metadata, sizeof(metadata)),
                 "checkpoint stale WAL fixture insert should append WAL");
@@ -1187,14 +1281,14 @@ static bool test_checkpoint_ignores_stale_complete_wal(void) {
                 "test should capture complete pre-checkpoint WAL section");
     TEST_ASSERT(stale_wal_size > 0u, "captured WAL should contain the insert record");
 
-    TEST_ASSERT(qihse_vector_db_checkpoint(db), "checkpoint should publish snapshot");
-    TEST_ASSERT(qihse_vector_db_close(db), "checkpointed database should close");
+    TEST_ASSERT(fixture_checkpoint(db), "checkpoint should publish snapshot");
+    TEST_ASSERT(fixture_close(db), "checkpointed database should close");
     TEST_ASSERT(ctr_write_section(path, QIHSE_CTR_SEC_WAL, stale_wal, stale_wal_size),
                 "test should restore stale complete WAL section after checkpoint");
     free(stale_wal);
     stale_wal = NULL;
 
-    db = qihse_vector_db_open(
+    db = fixture_open(
         QIHSE_VECTOR_DB_INMEMORY,
         env.uma,
         path,
@@ -1222,7 +1316,7 @@ static bool test_checkpoint_ignores_stale_complete_wal(void) {
                 "checkpointed metadata should survive stale WAL");
     free_results(&result, 1);
 
-    TEST_ASSERT(qihse_vector_db_close(db), "stale-WAL database should close");
+    TEST_ASSERT(fixture_close(db), "stale-WAL database should close");
     remove_tree(path);
     free(path);
     env_destroy(&env);
@@ -1240,13 +1334,13 @@ static bool test_read_only_mmap_reopen_searches(void) {
     const char metadata[] = "mmap";
 
     qihse_vector_db_t db =
-        qihse_vector_db_create(QIHSE_VECTOR_DB_INMEMORY, env.uma, path);
+        fixture_create(QIHSE_VECTOR_DB_INMEMORY, env.uma, path);
     TEST_ASSERT(db != NULL, "create should return a database");
     TEST_ASSERT(add_one(db, vector, ARRAY_LEN(vector), 909090, metadata, sizeof(metadata)),
                 "insert before mmap reopen should succeed");
     TEST_ASSERT(close_db(db), "database should close before mmap reopen");
 
-    db = qihse_vector_db_open(
+    db = fixture_open(
         QIHSE_VECTOR_DB_INMEMORY,
         env.uma,
         path,
@@ -1274,7 +1368,7 @@ static bool test_read_only_mmap_reopen_searches(void) {
                 "mmap metadata bytes should hydrate from metadata store");
     free_results(&result, 1);
 
-    TEST_ASSERT(qihse_vector_db_close(db), "mmap database should close");
+    TEST_ASSERT(fixture_close(db), "mmap database should close");
     remove_tree(path);
     free(path);
     env_destroy(&env);
@@ -1290,7 +1384,7 @@ static bool test_corrupt_vectors_section_payload_rejected(void) {
 
     const float vector[] = {1.0f, 0.0f, 0.0f};
     qihse_vector_db_t db =
-        qihse_vector_db_create(QIHSE_VECTOR_DB_INMEMORY, env.uma, path);
+        fixture_create(QIHSE_VECTOR_DB_INMEMORY, env.uma, path);
     TEST_ASSERT(db != NULL, "create should return a database");
     TEST_ASSERT(add_one(db, vector, ARRAY_LEN(vector), 9001, NULL, 0),
                 "insert before corrupting qvec should succeed");
@@ -1300,7 +1394,7 @@ static bool test_corrupt_vectors_section_payload_rejected(void) {
     TEST_ASSERT(ctr_corrupt_section_byte(path, QIHSE_CTR_SEC_VECTORS, 0, (uint8_t)'X'),
                 "test should corrupt VECTORS section payload");
 
-    db = qihse_vector_db_open(
+    db = fixture_open(
         QIHSE_VECTOR_DB_INMEMORY,
         env.uma,
         path,
@@ -1328,9 +1422,9 @@ static bool test_truncated_vectors_qvec_payload_rejected(void) {
     const uint64_t ids[] = {9011, 9012};
 
     qihse_vector_db_t db =
-        qihse_vector_db_create(QIHSE_VECTOR_DB_INMEMORY, env.uma, path);
+        fixture_create(QIHSE_VECTOR_DB_INMEMORY, env.uma, path);
     TEST_ASSERT(db != NULL, "create should return a database");
-    TEST_ASSERT(qihse_vector_db_add_vectors(db, &vectors[0][0], ARRAY_LEN(vectors),
+    TEST_ASSERT(fixture_add(db, &vectors[0][0], ARRAY_LEN(vectors),
                                             ARRAY_LEN(vectors[0]), ids, NULL, NULL),
                 "insert before truncating qvec payload should succeed");
     TEST_ASSERT(close_db(db), "database should close before qvec payload truncation");
@@ -1343,7 +1437,7 @@ static bool test_truncated_vectors_qvec_payload_rejected(void) {
                                          (off_t)(qvec_size - 1u), 0xFFu),
                 "test should corrupt last byte of VECTORS section payload");
 
-    db = qihse_vector_db_open(
+    db = fixture_open(
         QIHSE_VECTOR_DB_INMEMORY,
         env.uma,
         path,
@@ -1368,7 +1462,7 @@ static bool test_corrupt_metadata_qmeta_rejected(void) {
     const char metadata[] = "authoritative-metadata";
 
     qihse_vector_db_t db =
-        qihse_vector_db_create(QIHSE_VECTOR_DB_INMEMORY, env.uma, path);
+        fixture_create(QIHSE_VECTOR_DB_INMEMORY, env.uma, path);
     TEST_ASSERT(db != NULL, "create should return a database");
     TEST_ASSERT(add_one(db, vector, ARRAY_LEN(vector), 9005, metadata, sizeof(metadata)),
                 "insert before corrupting metadata should succeed");
@@ -1377,7 +1471,7 @@ static bool test_corrupt_metadata_qmeta_rejected(void) {
     TEST_ASSERT(ctr_corrupt_section_byte(path, QIHSE_CTR_SEC_METADATA, 0, (uint8_t)'X'),
                 "test should corrupt METADATA section magic");
 
-    db = qihse_vector_db_open(
+    db = fixture_open(
         QIHSE_VECTOR_DB_INMEMORY,
         env.uma,
         path,
@@ -1402,7 +1496,7 @@ static bool test_truncated_metadata_qmeta_payload_rejected(void) {
     const char metadata[] = "authoritative-metadata-truncated";
 
     qihse_vector_db_t db =
-        qihse_vector_db_create(QIHSE_VECTOR_DB_INMEMORY, env.uma, path);
+        fixture_create(QIHSE_VECTOR_DB_INMEMORY, env.uma, path);
     TEST_ASSERT(db != NULL, "create should return a database");
     TEST_ASSERT(add_one(db, vector, ARRAY_LEN(vector), 9013, metadata, sizeof(metadata)),
                 "insert before truncating metadata payload should succeed");
@@ -1416,7 +1510,7 @@ static bool test_truncated_metadata_qmeta_payload_rejected(void) {
                                          (off_t)(qmeta_size - 1u), 0xFFu),
                 "test should corrupt last byte of METADATA section payload");
 
-    db = qihse_vector_db_open(
+    db = fixture_open(
         QIHSE_VECTOR_DB_INMEMORY,
         env.uma,
         path,
@@ -1441,7 +1535,7 @@ static bool test_corrupt_index_qidx_magic_rejected(void) {
     const char metadata[] = "index-corruption";
 
     qihse_vector_db_t db =
-        qihse_vector_db_create(QIHSE_VECTOR_DB_INMEMORY, env.uma, path);
+        fixture_create(QIHSE_VECTOR_DB_INMEMORY, env.uma, path);
     TEST_ASSERT(db != NULL, "create should return a database");
     TEST_ASSERT(add_one(db, vector, ARRAY_LEN(vector), 9014, metadata, sizeof(metadata)),
                 "insert before corrupting qidx should succeed");
@@ -1450,7 +1544,7 @@ static bool test_corrupt_index_qidx_magic_rejected(void) {
     TEST_ASSERT(ctr_corrupt_section_byte(path, QIHSE_CTR_SEC_INDEX, 0, (uint8_t)'X'),
                 "test should corrupt INDEX section magic");
 
-    db = qihse_vector_db_open(
+    db = fixture_open(
         QIHSE_VECTOR_DB_INMEMORY,
         env.uma,
         path,
@@ -1473,7 +1567,7 @@ static bool test_corrupt_index_qidx_count_mismatch_rejected(void) {
 
     const float vector[] = {0.7f, 0.1f, 0.2f};
     qihse_vector_db_t db =
-        qihse_vector_db_create(QIHSE_VECTOR_DB_INMEMORY, env.uma, path);
+        fixture_create(QIHSE_VECTOR_DB_INMEMORY, env.uma, path);
     TEST_ASSERT(db != NULL, "create should return a database");
     TEST_ASSERT(add_one(db, vector, ARRAY_LEN(vector), 9015, NULL, 0),
                 "insert before index count mutation should succeed");
@@ -1482,7 +1576,7 @@ static bool test_corrupt_index_qidx_count_mismatch_rejected(void) {
     TEST_ASSERT(ctr_write_u64le_in_section(path, QIHSE_CTR_SEC_INDEX, 16, 2u),
                 "test should mutate INDEX section row-count");
 
-    db = qihse_vector_db_open(
+    db = fixture_open(
         QIHSE_VECTOR_DB_INMEMORY,
         env.uma,
         path,
@@ -1505,7 +1599,7 @@ static bool test_corrupt_index_qidx_row_bytes_rejected(void) {
 
     const float vector[] = {0.3f, 0.6f, 0.9f};
     qihse_vector_db_t db =
-        qihse_vector_db_create(QIHSE_VECTOR_DB_INMEMORY, env.uma, path);
+        fixture_create(QIHSE_VECTOR_DB_INMEMORY, env.uma, path);
     TEST_ASSERT(db != NULL, "create should return a database");
     TEST_ASSERT(add_one(db, vector, ARRAY_LEN(vector), 9016, NULL, 0),
                 "insert before index row-bytes mutation should succeed");
@@ -1514,7 +1608,7 @@ static bool test_corrupt_index_qidx_row_bytes_rejected(void) {
     TEST_ASSERT(ctr_corrupt_section_byte(path, QIHSE_CTR_SEC_INDEX, 12, 0xffu),
                 "test should corrupt INDEX section row-bytes field");
 
-    db = qihse_vector_db_open(
+    db = fixture_open(
         QIHSE_VECTOR_DB_INMEMORY,
         env.uma,
         path,
@@ -1542,9 +1636,9 @@ static bool test_legacy_manifest_index_row_mismatch_rejected(void) {
     const uint64_t ids[] = {9201, 9202};
 
     qihse_vector_db_t db =
-        qihse_vector_db_create(QIHSE_VECTOR_DB_INMEMORY, env.uma, path);
+        fixture_create(QIHSE_VECTOR_DB_INMEMORY, env.uma, path);
     TEST_ASSERT(db != NULL, "create should return a database");
-    TEST_ASSERT(qihse_vector_db_add_vectors(db, &vectors[0][0], ARRAY_LEN(vectors),
+    TEST_ASSERT(fixture_add(db, &vectors[0][0], ARRAY_LEN(vectors),
                                             ARRAY_LEN(vectors[0]), ids, NULL, NULL),
                 "manifest index-row fixture insert should succeed");
     TEST_ASSERT(close_db(db), "database should close before index row-count mutation");
@@ -1553,7 +1647,7 @@ static bool test_legacy_manifest_index_row_mismatch_rejected(void) {
     TEST_ASSERT(ctr_write_u64le_in_section(path, QIHSE_CTR_SEC_INDEX, 16, 3u),
                 "test should mutate INDEX section row-count");
 
-    db = qihse_vector_db_open(
+    db = fixture_open(
         QIHSE_VECTOR_DB_INMEMORY,
         env.uma,
         path,
@@ -1576,7 +1670,7 @@ static bool test_manifest_index_checksum_mismatch_rejected(void) {
 
     const float vector[] = {0.5f, 0.4f, 0.1f};
     qihse_vector_db_t db =
-        qihse_vector_db_create(QIHSE_VECTOR_DB_INMEMORY, env.uma, path);
+        fixture_create(QIHSE_VECTOR_DB_INMEMORY, env.uma, path);
     TEST_ASSERT(db != NULL, "create should return a database");
     TEST_ASSERT(add_one(db, vector, ARRAY_LEN(vector), 9017, NULL, 0),
                 "insert before manifest checksum mutation should succeed");
@@ -1586,7 +1680,7 @@ static bool test_manifest_index_checksum_mismatch_rejected(void) {
     TEST_ASSERT(ctr_write_u64le_in_section(path, QIHSE_CTR_SEC_MANIFEST, 56, 0u),
                 "test should mutate MANIFEST section index CRC64");
 
-    db = qihse_vector_db_open(
+    db = fixture_open(
         QIHSE_VECTOR_DB_INMEMORY,
         env.uma,
         path,
@@ -1616,7 +1710,7 @@ static bool test_partial_compaction_tmp_fallback_on_restart(void) {
     const char metadata[] = "compaction-reopen";
 
     qihse_vector_db_t db =
-        qihse_vector_db_create(QIHSE_VECTOR_DB_INMEMORY, env.uma, path);
+        fixture_create(QIHSE_VECTOR_DB_INMEMORY, env.uma, path);
     TEST_ASSERT(db != NULL, "create should return a database");
     TEST_ASSERT(add_one(db, vectors[0], ARRAY_LEN(vectors[0]), ids[0], metadata, sizeof(metadata)),
                 "compaction row insert should succeed");
@@ -1624,7 +1718,7 @@ static bool test_partial_compaction_tmp_fallback_on_restart(void) {
                 "second compaction row insert should succeed");
     TEST_ASSERT(add_one(db, vectors[2], ARRAY_LEN(vectors[2]), ids[2], metadata, sizeof(metadata)),
                 "third compaction row insert should succeed");
-    TEST_ASSERT(qihse_vector_db_delete_by_id(db, ids[1]),
+    TEST_ASSERT(fixture_delete_by_id(db, ids[1]),
                 "delete before compact should create compaction opportunity");
 
     TEST_ASSERT(qihse_vector_db_compact(db), "compact should complete");
@@ -1635,7 +1729,7 @@ static bool test_partial_compaction_tmp_fallback_on_restart(void) {
     TEST_ASSERT(stats.live_vectors == 2u, "compacted fixture should keep two live rows");
     TEST_ASSERT(close_db(db), "database should close after compact");
 
-    db = qihse_vector_db_open(
+    db = fixture_open(
         QIHSE_VECTOR_DB_INMEMORY,
         env.uma,
         path,
@@ -1662,7 +1756,7 @@ static bool test_partial_compaction_tmp_fallback_on_restart(void) {
     TEST_ASSERT(result.id == 9303, "reopen should preserve third live row id");
     free_results(&result, 1);
 
-    TEST_ASSERT(qihse_vector_db_close(db), "read-only compaction database should close");
+    TEST_ASSERT(fixture_close(db), "read-only compaction database should close");
     remove_tree(path);
     free(path);
     env_destroy(&env);
@@ -1678,7 +1772,7 @@ static bool test_truncated_index_qidx_rejected(void) {
 
     const float vector[] = {0.0f, 1.0f, 0.0f};
     qihse_vector_db_t db =
-        qihse_vector_db_create(QIHSE_VECTOR_DB_INMEMORY, env.uma, path);
+        fixture_create(QIHSE_VECTOR_DB_INMEMORY, env.uma, path);
     TEST_ASSERT(db != NULL, "create should return a database");
     TEST_ASSERT(add_one(db, vector, ARRAY_LEN(vector), 9002, NULL, 0),
                 "insert before truncating qidx should succeed");
@@ -1692,7 +1786,7 @@ static bool test_truncated_index_qidx_rejected(void) {
     TEST_ASSERT(ctr_corrupt_section_byte(path, QIHSE_CTR_SEC_INDEX, 0, (uint8_t)'Z'),
                 "test should corrupt INDEX section header magic");
 
-    db = qihse_vector_db_open(
+    db = fixture_open(
         QIHSE_VECTOR_DB_INMEMORY,
         env.uma,
         path,
@@ -1715,7 +1809,7 @@ static bool test_truncated_manifest_rejected(void) {
 
     const float vector[] = {0.0f, 1.0f, 0.0f};
     qihse_vector_db_t db =
-        qihse_vector_db_create(QIHSE_VECTOR_DB_INMEMORY, env.uma, path);
+        fixture_create(QIHSE_VECTOR_DB_INMEMORY, env.uma, path);
     TEST_ASSERT(db != NULL, "create should return a database");
     TEST_ASSERT(add_one(db, vector, ARRAY_LEN(vector), 9003, NULL, 0),
                 "insert before truncating manifest should succeed");
@@ -1725,7 +1819,7 @@ static bool test_truncated_manifest_rejected(void) {
     TEST_ASSERT(ctr_corrupt_section_byte(path, QIHSE_CTR_SEC_MANIFEST, 0, (uint8_t)'Z'),
                 "test should corrupt MANIFEST section header magic");
 
-    db = qihse_vector_db_open(
+    db = fixture_open(
         QIHSE_VECTOR_DB_INMEMORY,
         env.uma,
         path,
@@ -1753,14 +1847,14 @@ static bool test_stale_manifest_tmp_ignored_after_checkpoint(void) {
     const char metadata[] = "checkpoint-roundtrip";
 
     qihse_vector_db_t db =
-        qihse_vector_db_create(QIHSE_VECTOR_DB_INMEMORY, env.uma, path);
+        fixture_create(QIHSE_VECTOR_DB_INMEMORY, env.uma, path);
     TEST_ASSERT(db != NULL, "create should return a database");
     TEST_ASSERT(add_one(db, vector, ARRAY_LEN(vector), 9006, metadata, sizeof(metadata)),
                 "insert before checkpoint should succeed");
-    TEST_ASSERT(qihse_vector_db_checkpoint(db), "checkpoint should publish valid snapshot");
-    TEST_ASSERT(qihse_vector_db_close(db), "checkpointed database should close");
+    TEST_ASSERT(fixture_checkpoint(db), "checkpoint should publish valid snapshot");
+    TEST_ASSERT(fixture_close(db), "checkpointed database should close");
 
-    db = qihse_vector_db_open(
+    db = fixture_open(
         QIHSE_VECTOR_DB_INMEMORY,
         env.uma,
         path,
@@ -1788,7 +1882,7 @@ static bool test_stale_manifest_tmp_ignored_after_checkpoint(void) {
                 "checkpointed metadata should survive reopen");
     free_results(&result, 1);
 
-    TEST_ASSERT(qihse_vector_db_close(db), "reopened checkpointed database should close");
+    TEST_ASSERT(fixture_close(db), "reopened checkpointed database should close");
     remove_tree(path);
     free(path);
     env_destroy(&env);
@@ -1812,7 +1906,7 @@ static bool test_stale_snapshot_tmp_files_ignored_after_checkpoint(void) {
     const char second_metadata[] = "published-second";
 
     qihse_vector_db_t db =
-        qihse_vector_db_create(QIHSE_VECTOR_DB_INMEMORY, env.uma, path);
+        fixture_create(QIHSE_VECTOR_DB_INMEMORY, env.uma, path);
     TEST_ASSERT(db != NULL, "create should return a database");
     TEST_ASSERT(add_one(db, first, ARRAY_LEN(first), 9011,
                         first_metadata, sizeof(first_metadata)),
@@ -1820,11 +1914,11 @@ static bool test_stale_snapshot_tmp_files_ignored_after_checkpoint(void) {
     TEST_ASSERT(add_one(db, second, ARRAY_LEN(second), 9012,
                         second_metadata, sizeof(second_metadata)),
                 "second insert should succeed");
-    TEST_ASSERT(qihse_vector_db_checkpoint(db),
+    TEST_ASSERT(fixture_checkpoint(db),
                 "checkpoint should publish snapshot");
-    TEST_ASSERT(qihse_vector_db_close(db), "checkpointed database should close");
+    TEST_ASSERT(fixture_close(db), "checkpointed database should close");
 
-    db = qihse_vector_db_open(
+    db = fixture_open(
         QIHSE_VECTOR_DB_INMEMORY,
         env.uma,
         path,
@@ -1853,7 +1947,7 @@ static bool test_stale_snapshot_tmp_files_ignored_after_checkpoint(void) {
                 "second metadata should survive checkpoint reopen");
     free_results(&result, 1);
 
-    TEST_ASSERT(qihse_vector_db_close(db),
+    TEST_ASSERT(fixture_close(db),
                 "read-only two-row database should close");
     remove_tree(path);
     free(path);
@@ -1870,7 +1964,7 @@ static bool test_manifest_rejects_impossible_qmag_shape(void) {
 
     const float vector[] = {1.0f, -1.0f, 0.5f};
     qihse_vector_db_t db =
-        qihse_vector_db_create(QIHSE_VECTOR_DB_INMEMORY, env.uma, path);
+        fixture_create(QIHSE_VECTOR_DB_INMEMORY, env.uma, path);
     TEST_ASSERT(db != NULL, "create should return a database");
     TEST_ASSERT(add_one(db, vector, ARRAY_LEN(vector), 9004, NULL, 0),
                 "insert before corrupting qmag manifest metadata should succeed");
@@ -1880,7 +1974,7 @@ static bool test_manifest_rejects_impossible_qmag_shape(void) {
     TEST_ASSERT(ctr_write_u64le_in_section(path, QIHSE_CTR_SEC_MANIFEST, 136, 2u),
                 "test should make MANIFEST section qmag row bytes disagree with vector dimensions");
 
-    db = qihse_vector_db_open(
+    db = fixture_open(
         QIHSE_VECTOR_DB_INMEMORY,
         env.uma,
         path,
@@ -1906,13 +2000,13 @@ static bool test_read_only_open_searches_and_rejects_add(void) {
     const char metadata[] = "readonly";
 
     qihse_vector_db_t db =
-        qihse_vector_db_create(QIHSE_VECTOR_DB_INMEMORY, env.uma, path);
+        fixture_create(QIHSE_VECTOR_DB_INMEMORY, env.uma, path);
     TEST_ASSERT(db != NULL, "create should return a database");
     TEST_ASSERT(add_one(db, vector, ARRAY_LEN(vector), 11, metadata, sizeof(metadata)),
                 "initial insert should succeed");
     TEST_ASSERT(close_db(db), "database should close");
 
-    db = qihse_vector_db_open(
+    db = fixture_open(
         QIHSE_VECTOR_DB_INMEMORY,
         env.uma,
         path,
@@ -1947,7 +2041,7 @@ static bool test_duplicate_vector_id_rejected(void) {
     const float second[] = {0.0f, 1.0f, 0.0f};
 
     qihse_vector_db_t db =
-        qihse_vector_db_create(QIHSE_VECTOR_DB_INMEMORY, env.uma, path);
+        fixture_create(QIHSE_VECTOR_DB_INMEMORY, env.uma, path);
     TEST_ASSERT(db != NULL, "create should return a database");
     TEST_ASSERT(add_one(db, first, ARRAY_LEN(first), 31337, NULL, 0),
                 "first insert for id should succeed");
@@ -1979,7 +2073,7 @@ static bool test_mutations_preserve_labels_and_authorize_preimages(void) {
         rows[i].vector_id = ids[i];
         rows[i].vector_offset = i * sizeof(original[0]);
         rows[i].commit_generation = 1u;
-        rows[i].row_flags = QIHSE_ROW_F_LIVE;
+        rows[i].row_flags = QIHSE_ROW_F_LIVE | QIHSE_ROW_F_LABELLED;
     }
     rows[0].classification = QIHSE_CLASS_SECRET;
     rows[0].sci_compartment = QIHSE_SCI_SI;
@@ -1991,6 +2085,8 @@ static bool test_mutations_preserve_labels_and_authorize_preimages(void) {
     rows[1].metadata_size = sizeof("t:8/private");
     rows[2].classification = QIHSE_CLASS_UNCLASSIFIED;
     rows[2].sci_compartment = QIHSE_SCI_NONE;
+    rows[2].metadata_offset = sizeof(tenant_tags) - 1u;
+    rows[2].metadata_size = 0u;
     qihse_vector_store_flush_t initial;
     memset(&initial, 0, sizeof(initial));
     initial.vector_dims = 2u;
@@ -2000,11 +2096,11 @@ static bool test_mutations_preserve_labels_and_authorize_preimages(void) {
     initial.vectors = original;
     initial.vector_bytes = sizeof(original);
     initial.metadata = tenant_tags;
-    initial.metadata_bytes = sizeof(tenant_tags);
-    TEST_ASSERT(qihse_vector_store_flush(path, &initial),
+    initial.metadata_bytes = sizeof(tenant_tags) - 1u;
+    TEST_ASSERT(qihse_vector_store_flush_user(path, fixture_user(), &initial),
                 "classified vector snapshot should be written");
 
-    qihse_vector_db_t db = qihse_vector_db_open(
+    qihse_vector_db_t db = fixture_open(
         QIHSE_VECTOR_DB_INMEMORY, env.uma, path,
         QIHSE_TEST_OPEN_FILE_BACKED);
     TEST_ASSERT(db != NULL, "classified snapshot should open for mutation");
@@ -2017,6 +2113,16 @@ static bool test_mutations_preserve_labels_and_authorize_preimages(void) {
         "MutationMissingSci123!", false);
     TEST_ASSERT(op && low_clearance && missing_sci,
                 "operator and negative-test principals should exist");
+    errno = 0;
+    TEST_ASSERT(qihse_vector_db_open_user(QIHSE_VECTOR_DB_INMEMORY, env.uma,
+        path, QIHSE_TEST_OPEN_FILE_BACKED, low_clearance) == NULL &&
+        errno == EACCES,
+        "low-clearance open must not materialize the SECRET snapshot");
+    errno = 0;
+    TEST_ASSERT(qihse_vector_db_open_user(QIHSE_VECTOR_DB_INMEMORY, env.uma,
+        path, QIHSE_TEST_OPEN_FILE_BACKED, missing_sci) == NULL &&
+        errno == EACCES,
+        "missing-SCI open must not materialize the SECRET snapshot");
     void* initial_tag = NULL;
     size_t initial_tag_size = 0u;
     bool initial_tag_ok = qihse_vector_db_get_metadata_by_id_user(db, op, ids[0],
@@ -2092,7 +2198,7 @@ static bool test_mutations_preserve_labels_and_authorize_preimages(void) {
 
     /* Simulate process loss after committed WAL writes, before snapshot flush. */
     qihse_vector_db_destroy(db);
-    db = qihse_vector_db_open(QIHSE_VECTOR_DB_INMEMORY, env.uma, path,
+    db = fixture_open(QIHSE_VECTOR_DB_INMEMORY, env.uma, path,
                               QIHSE_TEST_OPEN_FILE_BACKED);
     TEST_ASSERT(db != NULL, "unflushed mutation WAL should replay");
     errno = 0;
@@ -2142,7 +2248,7 @@ static bool test_mutations_preserve_labels_and_authorize_preimages(void) {
     TEST_ASSERT(qihse_vector_db_get_persistence_stats(db, &before),
                 "pre-duplicate mutation stats should be available");
     errno = 0;
-    TEST_ASSERT(!qihse_vector_db_add_vectors(db, &duplicate_vectors[0][0],
+    TEST_ASSERT(!fixture_add(db, &duplicate_vectors[0][0],
         ARRAY_LEN(duplicate_ids), 2u, duplicate_ids, NULL, NULL) &&
         errno == EEXIST,
         "duplicate IDs within one add batch must be rejected before WAL");
@@ -2152,7 +2258,7 @@ static bool test_mutations_preserve_labels_and_authorize_preimages(void) {
         after.wal_bytes_pending == before.wal_bytes_pending,
         "rejected duplicate batch must leave row counts and WAL unchanged");
     qihse_vector_db_destroy(db);
-    db = qihse_vector_db_open(QIHSE_VECTOR_DB_INMEMORY, env.uma, path,
+    db = fixture_open(QIHSE_VECTOR_DB_INMEMORY, env.uma, path,
                               QIHSE_TEST_OPEN_FILE_BACKED);
     TEST_ASSERT(db != NULL, "database should reopen after duplicate rejection");
     errno = 0;
@@ -2188,9 +2294,9 @@ static bool test_corrupt_idmap_rebuilds_high_ids(void) {
     };
 
     qihse_vector_db_t db =
-        qihse_vector_db_create(QIHSE_VECTOR_DB_INMEMORY, env.uma, path);
+        fixture_create(QIHSE_VECTOR_DB_INMEMORY, env.uma, path);
     TEST_ASSERT(db != NULL, "create should return a database");
-    TEST_ASSERT(qihse_vector_db_add_vectors(db, &vectors[0][0], ARRAY_LEN(vectors),
+    TEST_ASSERT(fixture_add(db, &vectors[0][0], ARRAY_LEN(vectors),
                                             ARRAY_LEN(vectors[0]), ids, NULL, NULL),
                 "high-ID insert should succeed");
     TEST_ASSERT(close_db(db), "database should close before idmap corruption");
@@ -2198,7 +2304,7 @@ static bool test_corrupt_idmap_rebuilds_high_ids(void) {
     TEST_ASSERT(ctr_corrupt_section_byte(path, QIHSE_CTR_SEC_IDMAP, 0, (uint8_t)'Z'),
                 "test should corrupt IDMAP section magic");
 
-    db = qihse_vector_db_open(
+    db = fixture_open(
         QIHSE_VECTOR_DB_INMEMORY,
         env.uma,
         path,
@@ -2221,11 +2327,11 @@ static bool test_corrupt_idmap_rebuilds_high_ids(void) {
                 "high-ID search should hydrate the correct vector");
     free_results(&result, 1);
 
-    TEST_ASSERT(qihse_vector_db_flush(db), "flush should rewrite rebuilt idmap sidecar");
+    TEST_ASSERT(fixture_flush(db), "flush should rewrite rebuilt idmap sidecar");
     TEST_ASSERT(qihse_vector_db_get_persistence_stats(db, &stats),
                 "persistence stats should be available after flush");
     TEST_ASSERT(!stats.idmap_dirty, "idmap should be clean after flush");
-    TEST_ASSERT(qihse_vector_db_close(db), "database should close after idmap rebuild");
+    TEST_ASSERT(fixture_close(db), "database should close after idmap rebuild");
 
     remove_tree(path);
     free(path);
@@ -2244,7 +2350,7 @@ static bool test_invalid_idmap_row_index_rebuilds_on_reopen(void) {
     const uint64_t id = 8123u;
 
     qihse_vector_db_t db =
-        qihse_vector_db_create(QIHSE_VECTOR_DB_INMEMORY, env.uma, path);
+        fixture_create(QIHSE_VECTOR_DB_INMEMORY, env.uma, path);
     TEST_ASSERT(db != NULL, "create should return a database");
     TEST_ASSERT(add_one(db, vector, ARRAY_LEN(vector), id, NULL, 0),
                 "idmap row index fixture insert should succeed");
@@ -2263,7 +2369,7 @@ static bool test_invalid_idmap_row_index_rebuilds_on_reopen(void) {
     TEST_ASSERT(ctr_write_section(path, QIHSE_CTR_SEC_IDMAP, idmap_bytes, sizeof(idmap_bytes)),
                 "test should write IDMAP section with an out-of-range row index");
 
-    db = qihse_vector_db_open(
+    db = fixture_open(
         QIHSE_VECTOR_DB_INMEMORY,
         env.uma,
         path,
@@ -2283,7 +2389,7 @@ static bool test_invalid_idmap_row_index_rebuilds_on_reopen(void) {
     TEST_ASSERT(result.id == id, "row id should survive invalid idmap reopen");
     free_results(&result, 1);
 
-    TEST_ASSERT(qihse_vector_db_close(db), "read-only invalid-idmap database should close");
+    TEST_ASSERT(fixture_close(db), "read-only invalid-idmap database should close");
     remove_tree(path);
     free(path);
     env_destroy(&env);
@@ -2300,7 +2406,7 @@ static bool test_missing_vectors_qtri_accepted(void) {
     const float vector[] = {0.0f, 1.0f, 0.0f};
 
     qihse_vector_db_t db =
-        qihse_vector_db_create(QIHSE_VECTOR_DB_INMEMORY, env.uma, path);
+        fixture_create(QIHSE_VECTOR_DB_INMEMORY, env.uma, path);
     TEST_ASSERT(db != NULL, "create should return a database");
     TEST_ASSERT(add_one(db, vector, ARRAY_LEN(vector), 8080, NULL, 0),
                 "FLOAT32 insert should succeed");
@@ -2310,7 +2416,7 @@ static bool test_missing_vectors_qtri_accepted(void) {
      * No file removal needed — the TRINARY section was never written for a
      * plain FLOAT32 insert-and-close sequence.                            */
 
-    db = qihse_vector_db_open(
+    db = fixture_open(
         QIHSE_VECTOR_DB_INMEMORY,
         env.uma,
         path,
@@ -2351,7 +2457,7 @@ static bool test_corrupt_vectors_qtri_accepted_and_reported(void) {
     const float vector[] = {0.0f, 0.0f, 1.0f};
 
     qihse_vector_db_t db =
-        qihse_vector_db_create(QIHSE_VECTOR_DB_INMEMORY, env.uma, path);
+        fixture_create(QIHSE_VECTOR_DB_INMEMORY, env.uma, path);
     TEST_ASSERT(db != NULL, "create should return a database");
     TEST_ASSERT(add_one(db, vector, ARRAY_LEN(vector), 8081, NULL, 0),
                 "FLOAT32 insert should succeed before qtri corruption");
@@ -2361,7 +2467,7 @@ static bool test_corrupt_vectors_qtri_accepted_and_reported(void) {
     TEST_ASSERT(ctr_write_trinary_section(path, invalid_tryte, sizeof(invalid_tryte)),
                 "test should write TRINARY section containing an invalid tryte");
 
-    db = qihse_vector_db_open(
+    db = fixture_open(
         QIHSE_VECTOR_DB_INMEMORY,
         env.uma,
         path,
@@ -2381,7 +2487,7 @@ static bool test_corrupt_vectors_qtri_accepted_and_reported(void) {
     TEST_ASSERT(result.id == 8081, "FLOAT32 DB should preserve id despite corrupt qtri");
     free_results(&result, 1);
 
-    TEST_ASSERT(qihse_vector_db_close(db), "read-only database should close after corrupt qtri check");
+    TEST_ASSERT(fixture_close(db), "read-only database should close after corrupt qtri check");
     remove_tree(path);
     free(path);
     env_destroy(&env);
@@ -2502,9 +2608,9 @@ static bool create_sign_friendly_qtri_db(test_env_t* env, char** out_path) {
     TEST_ASSERT(path != NULL, "temp db path should be created");
 
     qihse_vector_db_t db =
-        qihse_vector_db_create(QIHSE_VECTOR_DB_INMEMORY, env->uma, path);
+        fixture_create(QIHSE_VECTOR_DB_INMEMORY, env->uma, path);
     TEST_ASSERT(db != NULL, "create should return a database for qtri search");
-    TEST_ASSERT(qihse_vector_db_add_vectors(db, &vectors[0][0], ARRAY_LEN(vectors),
+    TEST_ASSERT(fixture_add(db, &vectors[0][0], ARRAY_LEN(vectors),
                                             ARRAY_LEN(vectors[0]), ids, NULL, NULL),
                 "sign-friendly fixture insert should succeed");
     TEST_ASSERT(close_db(db), "database should close and write qtri sidecar");
@@ -2532,9 +2638,9 @@ static bool create_qmag_policy_db(test_env_t* env, char** out_path) {
     TEST_ASSERT(path != NULL, "temp db path should be created");
 
     qihse_vector_db_t db =
-        qihse_vector_db_create(QIHSE_VECTOR_DB_INMEMORY, env->uma, path);
+        fixture_create(QIHSE_VECTOR_DB_INMEMORY, env->uma, path);
     TEST_ASSERT(db != NULL, "create should return a database for qmag policy tests");
-    TEST_ASSERT(qihse_vector_db_add_vectors(db, &vectors[0][0], ARRAY_LEN(vectors),
+    TEST_ASSERT(fixture_add(db, &vectors[0][0], ARRAY_LEN(vectors),
                                             ARRAY_LEN(vectors[0]), ids, NULL, NULL),
                 "qmag policy fixture insert should succeed");
     TEST_ASSERT(close_db(db), "database should close and write qmag policy sidecars");
@@ -2561,9 +2667,9 @@ static bool create_low_active_qmag_policy_db(test_env_t* env, char** out_path) {
     TEST_ASSERT(path != NULL, "temp db path should be created");
 
     qihse_vector_db_t db =
-        qihse_vector_db_create(QIHSE_VECTOR_DB_INMEMORY, env->uma, path);
+        fixture_create(QIHSE_VECTOR_DB_INMEMORY, env->uma, path);
     TEST_ASSERT(db != NULL, "create should return a low-active qmag policy database");
-    TEST_ASSERT(qihse_vector_db_add_vectors(db, vectors, ROWS, DIMS, ids, NULL, NULL),
+    TEST_ASSERT(fixture_add(db, vectors, ROWS, DIMS, ids, NULL, NULL),
                 "low-active qmag policy fixture insert should succeed");
     TEST_ASSERT(close_db(db), "database should close and write low-active qmag sidecars");
 
@@ -2593,9 +2699,9 @@ static bool create_high_top_k_qmag_policy_db(test_env_t* env, char** out_path) {
     TEST_ASSERT(path != NULL, "temp db path should be created");
 
     qihse_vector_db_t db =
-        qihse_vector_db_create(QIHSE_VECTOR_DB_INMEMORY, env->uma, path);
+        fixture_create(QIHSE_VECTOR_DB_INMEMORY, env->uma, path);
     TEST_ASSERT(db != NULL, "create should return a high-top_k qmag policy database");
-    TEST_ASSERT(qihse_vector_db_add_vectors(db, vectors, ROWS, DIMS, ids, NULL, NULL),
+    TEST_ASSERT(fixture_add(db, vectors, ROWS, DIMS, ids, NULL, NULL),
                 "high-top_k qmag policy fixture insert should succeed");
     TEST_ASSERT(close_db(db), "database should close and write high-top_k qmag sidecars");
 
@@ -2621,9 +2727,9 @@ static bool create_dense_high_active_qmag_policy_db(test_env_t* env, char** out_
     TEST_ASSERT(path != NULL, "temp db path should be created");
 
     qihse_vector_db_t db =
-        qihse_vector_db_create(QIHSE_VECTOR_DB_INMEMORY, env->uma, path);
+        fixture_create(QIHSE_VECTOR_DB_INMEMORY, env->uma, path);
     TEST_ASSERT(db != NULL, "create should return a dense high-active qmag policy database");
-    TEST_ASSERT(qihse_vector_db_add_vectors(db, vectors, ROWS, DIMS, ids, NULL, NULL),
+    TEST_ASSERT(fixture_add(db, vectors, ROWS, DIMS, ids, NULL, NULL),
                 "dense high-active qmag policy fixture insert should succeed");
     TEST_ASSERT(close_db(db),
                 "database should close and write dense high-active qmag sidecars");
@@ -2647,9 +2753,9 @@ static bool create_positive_sign_collapse_qtri_db(test_env_t* env, char** out_pa
     TEST_ASSERT(path != NULL, "temp db path should be created");
 
     qihse_vector_db_t db =
-        qihse_vector_db_create(QIHSE_VECTOR_DB_INMEMORY, env->uma, path);
+        fixture_create(QIHSE_VECTOR_DB_INMEMORY, env->uma, path);
     TEST_ASSERT(db != NULL, "create should return a database for positive qtri search");
-    TEST_ASSERT(qihse_vector_db_add_vectors(db, vectors, ROWS, DIMS, ids, NULL, NULL),
+    TEST_ASSERT(fixture_add(db, vectors, ROWS, DIMS, ids, NULL, NULL),
                 "positive-only fixture insert should succeed");
     TEST_ASSERT(close_db(db), "database should close and write positive qtri sidecar");
 
@@ -2677,15 +2783,15 @@ static bool test_trinary_rerank_hydrates_requested_payloads(void) {
     const size_t meta_sizes[] = {sizeof(meta0), sizeof(meta1), sizeof(meta2)};
 
     qihse_vector_db_t db =
-        qihse_vector_db_create(QIHSE_VECTOR_DB_INMEMORY, env.uma, path);
+        fixture_create(QIHSE_VECTOR_DB_INMEMORY, env.uma, path);
     TEST_ASSERT(db != NULL, "create should return a database");
-    TEST_ASSERT(qihse_vector_db_add_vectors(db, &vectors[0][0], ARRAY_LEN(vectors),
+    TEST_ASSERT(fixture_add(db, &vectors[0][0], ARRAY_LEN(vectors),
                                             ARRAY_LEN(vectors[0]), ids,
                                             metas, meta_sizes),
                 "payload hydration fixture insert should succeed");
     TEST_ASSERT(close_db(db), "database should close and write trinary sidecars");
 
-    db = qihse_vector_db_open(
+    db = fixture_open(
         QIHSE_VECTOR_DB_INMEMORY,
         env.uma,
         path,
@@ -2775,7 +2881,7 @@ static bool test_trinary_rerank_hydrates_requested_payloads(void) {
                 "qmag trinary rerank should hydrate requested metadata bytes");
     free_results(&qmag_result, 1u);
 
-    TEST_ASSERT(qihse_vector_db_close(db), "payload hydration fixture should close");
+    TEST_ASSERT(fixture_close(db), "payload hydration fixture should close");
     remove_tree(path);
     free(path);
     env_destroy(&env);
@@ -2790,7 +2896,7 @@ static bool test_trinary_candidate_search_matches_float32_top_ids(void) {
     TEST_ASSERT(create_sign_friendly_qtri_db(&env, &path),
                 "sign-friendly qtri DB fixture should be created");
 
-    qihse_vector_db_t db = qihse_vector_db_open(
+    qihse_vector_db_t db = fixture_open(
         QIHSE_VECTOR_DB_INMEMORY,
         env.uma,
         path,
@@ -2823,7 +2929,7 @@ static bool test_trinary_candidate_search_matches_float32_top_ids(void) {
 
     free_results(float32_results, ARRAY_LEN(float32_results));
     free_results(qtri_results, ARRAY_LEN(qtri_results));
-    TEST_ASSERT(qihse_vector_db_close(db), "read-only qtri fixture should close");
+    TEST_ASSERT(fixture_close(db), "read-only qtri fixture should close");
     remove_tree(path);
     free(path);
     env_destroy(&env);
@@ -2841,7 +2947,7 @@ static bool test_default_search_ignores_missing_or_corrupt_qtri(void) {
     TEST_ASSERT(ctr_write_section(path, QIHSE_CTR_SEC_TRINARY, NULL, 0),
                 "test should remove vectors.qtri");
 
-    qihse_vector_db_t db = qihse_vector_db_open(
+    qihse_vector_db_t db = fixture_open(
         QIHSE_VECTOR_DB_INMEMORY,
         env.uma,
         path,
@@ -2855,13 +2961,13 @@ static bool test_default_search_ignores_missing_or_corrupt_qtri(void) {
     TEST_ASSERT(count == 1, "default FLOAT32 search should work with missing qtri");
     TEST_ASSERT(result.id == 9101, "default FLOAT32 search should return expected ID");
     free_results(&result, 1u);
-    TEST_ASSERT(qihse_vector_db_close(db), "missing-qtri database should close");
+    TEST_ASSERT(fixture_close(db), "missing-qtri database should close");
 
     const uint8_t invalid_tryte[] = {0xff, 0x00};
     TEST_ASSERT(ctr_write_section(path, QIHSE_CTR_SEC_TRINARY, invalid_tryte, sizeof(invalid_tryte)),
                 "test should write corrupt qtri sidecar");
 
-    db = qihse_vector_db_open(
+    db = fixture_open(
         QIHSE_VECTOR_DB_INMEMORY,
         env.uma,
         path,
@@ -2873,7 +2979,7 @@ static bool test_default_search_ignores_missing_or_corrupt_qtri(void) {
     TEST_ASSERT(result.id == 9101, "default FLOAT32 search should ignore corrupt qtri");
     free_results(&result, 1u);
 
-    TEST_ASSERT(qihse_vector_db_close(db), "corrupt-qtri database should close");
+    TEST_ASSERT(fixture_close(db), "corrupt-qtri database should close");
     remove_tree(path);
     free(path);
     env_destroy(&env);
@@ -2891,7 +2997,7 @@ static bool test_trinary_candidate_search_rejects_missing_or_corrupt_qtri(void) 
     TEST_ASSERT(ctr_write_section(path, QIHSE_CTR_SEC_TRINARY, NULL, 0),
                 "test should remove vectors.qtri");
 
-    qihse_vector_db_t db = qihse_vector_db_open(
+    qihse_vector_db_t db = fixture_open(
         QIHSE_VECTOR_DB_INMEMORY,
         env.uma,
         path,
@@ -2903,12 +3009,12 @@ static bool test_trinary_candidate_search_rejects_missing_or_corrupt_qtri(void) 
     qihse_vector_result_t result;
     int count = search_many_qtri(db, query, ARRAY_LEN(query), 1u, 3u, &result, 1u);
     TEST_ASSERT(count < 0, "opt-in qtri search should reject missing qtri");
-    TEST_ASSERT(qihse_vector_db_close(db), "missing-qtri opt-in fixture should close");
+    TEST_ASSERT(fixture_close(db), "missing-qtri opt-in fixture should close");
 
     const uint8_t invalid_tryte[] = {0xff, 0x00};
     TEST_ASSERT(ctr_write_section(path, QIHSE_CTR_SEC_TRINARY, invalid_tryte, sizeof(invalid_tryte)),
                 "test should write corrupt qtri sidecar");
-    db = qihse_vector_db_open(
+    db = fixture_open(
         QIHSE_VECTOR_DB_INMEMORY,
         env.uma,
         path,
@@ -2918,7 +3024,7 @@ static bool test_trinary_candidate_search_rejects_missing_or_corrupt_qtri(void) 
     count = search_many_qtri(db, query, ARRAY_LEN(query), 1u, 3u, &result, 1u);
     TEST_ASSERT(count < 0, "opt-in qtri search should reject corrupt qtri");
 
-    TEST_ASSERT(qihse_vector_db_close(db), "corrupt-qtri opt-in fixture should close");
+    TEST_ASSERT(fixture_close(db), "corrupt-qtri opt-in fixture should close");
     remove_tree(path);
     free(path);
     env_destroy(&env);
@@ -2933,7 +3039,7 @@ static bool test_trinary_candidate_search_validates_counts(void) {
     TEST_ASSERT(create_sign_friendly_qtri_db(&env, &path),
                 "count-validation fixture should be created");
 
-    qihse_vector_db_t db = qihse_vector_db_open(
+    qihse_vector_db_t db = fixture_open(
         QIHSE_VECTOR_DB_INMEMORY,
         env.uma,
         path,
@@ -2956,7 +3062,7 @@ static bool test_trinary_candidate_search_validates_counts(void) {
                                  results, 2u) < 0,
                 "opt-in qtri search should reject max_results < top_k");
 
-    TEST_ASSERT(qihse_vector_db_close(db), "count-validation fixture should close");
+    TEST_ASSERT(fixture_close(db), "count-validation fixture should close");
     remove_tree(path);
     free(path);
     env_destroy(&env);
@@ -2971,7 +3077,7 @@ static bool test_explicit_scalar_default_candidate_pool_searches(void) {
     TEST_ASSERT(create_sign_friendly_qtri_db(&env, &path),
                 "scalar-default fixture should be created");
 
-    qihse_vector_db_t db = qihse_vector_db_open(
+    qihse_vector_db_t db = fixture_open(
         QIHSE_VECTOR_DB_INMEMORY,
         env.uma,
         path,
@@ -3000,7 +3106,7 @@ static bool test_explicit_scalar_default_candidate_pool_searches(void) {
 
     free_results(float32_results, ARRAY_LEN(float32_results));
     free_results(qtri_results, ARRAY_LEN(qtri_results));
-    TEST_ASSERT(qihse_vector_db_close(db), "scalar-default fixture should close");
+    TEST_ASSERT(fixture_close(db), "scalar-default fixture should close");
     remove_tree(path);
     free(path);
     env_destroy(&env);
@@ -3026,15 +3132,15 @@ static bool test_tombstone_heavy_small_qtri_pool_skips_deleted_rows(void) {
     }
 
     qihse_vector_db_t db =
-        qihse_vector_db_create(QIHSE_VECTOR_DB_INMEMORY, env.uma, path);
+        fixture_create(QIHSE_VECTOR_DB_INMEMORY, env.uma, path);
     TEST_ASSERT(db != NULL, "create should return a database");
-    TEST_ASSERT(qihse_vector_db_add_vectors(db, vectors, ROWS, DIMS, ids, NULL, NULL),
+    TEST_ASSERT(fixture_add(db, vectors, ROWS, DIMS, ids, NULL, NULL),
                 "tombstone-heavy fixture insert should succeed");
     for (size_t row = 0; row + 1u < ROWS; row++) {
-        TEST_ASSERT(qihse_vector_db_delete_by_id(db, ids[row]),
+        TEST_ASSERT(fixture_delete_by_id(db, ids[row]),
                     "tombstone-heavy fixture delete should succeed");
     }
-    TEST_ASSERT(qihse_vector_db_checkpoint(db),
+    TEST_ASSERT(fixture_checkpoint(db),
                 "checkpoint should publish tombstone-heavy physical rows");
 
     qihse_vector_db_persistence_stats_t stats;
@@ -3048,7 +3154,7 @@ static bool test_tombstone_heavy_small_qtri_pool_skips_deleted_rows(void) {
                 "checkpointed tombstone-heavy fixture should have valid qtri");
     TEST_ASSERT(close_db(db), "tombstone-heavy fixture should close");
 
-    db = qihse_vector_db_open(
+    db = fixture_open(
         QIHSE_VECTOR_DB_INMEMORY,
         env.uma,
         path,
@@ -3066,7 +3172,7 @@ static bool test_tombstone_heavy_small_qtri_pool_skips_deleted_rows(void) {
                 "explicit one-row qtri pool should return the remaining live row");
     free_results(&result, 1u);
 
-    TEST_ASSERT(qihse_vector_db_close(db), "tombstone-heavy fixture should close");
+    TEST_ASSERT(fixture_close(db), "tombstone-heavy fixture should close");
     remove_tree(path);
     free(path);
     env_destroy(&env);
@@ -3081,7 +3187,7 @@ static bool test_scalar_default_pool_handles_positive_sign_collapse(void) {
     TEST_ASSERT(create_positive_sign_collapse_qtri_db(&env, &path),
                 "positive sign-collapse fixture should be created");
 
-    qihse_vector_db_t db = qihse_vector_db_open(
+    qihse_vector_db_t db = fixture_open(
         QIHSE_VECTOR_DB_INMEMORY,
         env.uma,
         path,
@@ -3110,7 +3216,7 @@ static bool test_scalar_default_pool_handles_positive_sign_collapse(void) {
 
     free_results(float32_results, ARRAY_LEN(float32_results));
     free_results(qtri_results, ARRAY_LEN(qtri_results));
-    TEST_ASSERT(qihse_vector_db_close(db), "positive sign-collapse fixture should close");
+    TEST_ASSERT(fixture_close(db), "positive sign-collapse fixture should close");
     remove_tree(path);
     free(path);
     env_destroy(&env);
@@ -3125,7 +3231,7 @@ static bool test_qmag_sidecar_persists_and_magnitude_query_matches_float32(void)
     TEST_ASSERT(create_sign_friendly_qtri_db(&env, &path),
                 "qmag fixture should be created");
 
-    qihse_vector_db_t db = qihse_vector_db_open(
+    qihse_vector_db_t db = fixture_open(
         QIHSE_VECTOR_DB_INMEMORY,
         env.uma,
         path,
@@ -3170,7 +3276,7 @@ static bool test_qmag_sidecar_persists_and_magnitude_query_matches_float32(void)
 
     free_results(float32_results, ARRAY_LEN(float32_results));
     free_results(qmag_results, ARRAY_LEN(qmag_results));
-    TEST_ASSERT(qihse_vector_db_close(db), "read-only qmag fixture should close");
+    TEST_ASSERT(fixture_close(db), "read-only qmag fixture should close");
     remove_tree(path);
     free(path);
     env_destroy(&env);
@@ -3185,7 +3291,7 @@ static bool test_qmag_default_candidate_pool_searches(void) {
     TEST_ASSERT(create_sign_friendly_qtri_db(&env, &path),
                 "qmag-default fixture should be created");
 
-    qihse_vector_db_t db = qihse_vector_db_open(
+    qihse_vector_db_t db = fixture_open(
         QIHSE_VECTOR_DB_INMEMORY,
         env.uma,
         path,
@@ -3213,7 +3319,7 @@ static bool test_qmag_default_candidate_pool_searches(void) {
 
     free_results(float32_results, ARRAY_LEN(float32_results));
     free_results(qmag_results, ARRAY_LEN(qmag_results));
-    TEST_ASSERT(qihse_vector_db_close(db), "qmag-default fixture should close");
+    TEST_ASSERT(fixture_close(db), "qmag-default fixture should close");
     remove_tree(path);
     free(path);
     env_destroy(&env);
@@ -3228,7 +3334,7 @@ static bool test_qmag_sparse_default_policy_matches_float32(void) {
     TEST_ASSERT(create_qmag_policy_db(&env, &path),
                 "qmag sparse policy fixture should be created");
 
-    qihse_vector_db_t db = qihse_vector_db_open(
+    qihse_vector_db_t db = fixture_open(
         QIHSE_VECTOR_DB_INMEMORY,
         env.uma,
         path,
@@ -3263,7 +3369,7 @@ static bool test_qmag_sparse_default_policy_matches_float32(void) {
 
     free_results(float32_results, ARRAY_LEN(float32_results));
     free_results(qmag_results, ARRAY_LEN(qmag_results));
-    TEST_ASSERT(qihse_vector_db_close(db), "qmag sparse policy fixture should close");
+    TEST_ASSERT(fixture_close(db), "qmag sparse policy fixture should close");
     remove_tree(path);
     free(path);
     env_destroy(&env);
@@ -3278,7 +3384,7 @@ static bool test_qmag_dense_default_policy_matches_float32(void) {
     TEST_ASSERT(create_qmag_policy_db(&env, &path),
                 "qmag dense policy fixture should be created");
 
-    qihse_vector_db_t db = qihse_vector_db_open(
+    qihse_vector_db_t db = fixture_open(
         QIHSE_VECTOR_DB_INMEMORY,
         env.uma,
         path,
@@ -3305,7 +3411,7 @@ static bool test_qmag_dense_default_policy_matches_float32(void) {
 
     free_results(float32_results, ARRAY_LEN(float32_results));
     free_results(qmag_results, ARRAY_LEN(qmag_results));
-    TEST_ASSERT(qihse_vector_db_close(db), "qmag dense policy fixture should close");
+    TEST_ASSERT(fixture_close(db), "qmag dense policy fixture should close");
     remove_tree(path);
     free(path);
     env_destroy(&env);
@@ -3320,7 +3426,7 @@ static bool test_qmag_adaptive_pool_top_k_boundaries(void) {
     TEST_ASSERT(create_qmag_policy_db(&env, &path),
                 "qmag adaptive pool fixture should be created");
 
-    qihse_vector_db_t db = qihse_vector_db_open(
+    qihse_vector_db_t db = fixture_open(
         QIHSE_VECTOR_DB_INMEMORY,
         env.uma,
         path,
@@ -3361,7 +3467,7 @@ static bool test_qmag_adaptive_pool_top_k_boundaries(void) {
     free_results(qmag_one, ARRAY_LEN(qmag_one));
     free_results(float32_many, ARRAY_LEN(float32_many));
     free_results(qmag_many, ARRAY_LEN(qmag_many));
-    TEST_ASSERT(qihse_vector_db_close(db), "qmag adaptive pool fixture should close");
+    TEST_ASSERT(fixture_close(db), "qmag adaptive pool fixture should close");
     remove_tree(path);
     free(path);
     env_destroy(&env);
@@ -3377,7 +3483,7 @@ static bool test_qmag_100_case_small_row_default_falls_back_to_float32(void) {
     TEST_ASSERT(create_qmag_policy_db(&env, &path),
                 "small-row qmag policy fixture should be created");
 
-    qihse_vector_db_t db = qihse_vector_db_open(
+    qihse_vector_db_t db = fixture_open(
         QIHSE_VECTOR_DB_INMEMORY,
         env.uma,
         path,
@@ -3413,7 +3519,7 @@ static bool test_qmag_100_case_small_row_default_falls_back_to_float32(void) {
 
     free_results(float32_results, ARRAY_LEN(float32_results));
     free_results(qmag_results, ARRAY_LEN(qmag_results));
-    TEST_ASSERT(qihse_vector_db_close(db), "small-row qmag fixture should close");
+    TEST_ASSERT(fixture_close(db), "small-row qmag fixture should close");
     remove_tree(path);
     free(path);
     env_destroy(&env);
@@ -3429,7 +3535,7 @@ static bool test_qmag_100_case_dense_high_active_default_falls_back_to_float32(v
     TEST_ASSERT(create_dense_high_active_qmag_policy_db(&env, &path),
                 "dense high-active qmag policy fixture should be created");
 
-    qihse_vector_db_t db = qihse_vector_db_open(
+    qihse_vector_db_t db = fixture_open(
         QIHSE_VECTOR_DB_INMEMORY,
         env.uma,
         path,
@@ -3469,7 +3575,7 @@ static bool test_qmag_100_case_dense_high_active_default_falls_back_to_float32(v
 
     free_results(float32_results, ARRAY_LEN(float32_results));
     free_results(qmag_results, ARRAY_LEN(qmag_results));
-    TEST_ASSERT(qihse_vector_db_close(db), "dense high-active qmag fixture should close");
+    TEST_ASSERT(fixture_close(db), "dense high-active qmag fixture should close");
     remove_tree(path);
     free(path);
     env_destroy(&env);
@@ -3485,7 +3591,7 @@ static bool test_qmag_100_case_sparse_low_pressure_default_matches_float32(void)
     TEST_ASSERT(create_low_active_qmag_policy_db(&env, &path),
                 "sparse low-pressure qmag policy fixture should be created");
 
-    qihse_vector_db_t db = qihse_vector_db_open(
+    qihse_vector_db_t db = fixture_open(
         QIHSE_VECTOR_DB_INMEMORY,
         env.uma,
         path,
@@ -3521,7 +3627,7 @@ static bool test_qmag_100_case_sparse_low_pressure_default_matches_float32(void)
 
     free_results(float32_results, ARRAY_LEN(float32_results));
     free_results(qmag_results, ARRAY_LEN(qmag_results));
-    TEST_ASSERT(qihse_vector_db_close(db), "sparse low-pressure qmag fixture should close");
+    TEST_ASSERT(fixture_close(db), "sparse low-pressure qmag fixture should close");
     remove_tree(path);
     free(path);
     env_destroy(&env);
@@ -3537,7 +3643,7 @@ static bool test_qmag_100_case_explicit_pool_runs_when_default_falls_back(void) 
     TEST_ASSERT(create_high_top_k_qmag_policy_db(&env, &path),
                 "explicit qmag 100-case fallback fixture should be created");
 
-    qihse_vector_db_t db = qihse_vector_db_open(
+    qihse_vector_db_t db = fixture_open(
         QIHSE_VECTOR_DB_INMEMORY,
         env.uma,
         path,
@@ -3572,7 +3678,7 @@ static bool test_qmag_100_case_explicit_pool_runs_when_default_falls_back(void) 
 
     free_results(default_results, ARRAY_LEN(default_results));
     free_results(explicit_results, ARRAY_LEN(explicit_results));
-    TEST_ASSERT(qihse_vector_db_close(db), "explicit qmag 100-case fixture should close");
+    TEST_ASSERT(fixture_close(db), "explicit qmag 100-case fixture should close");
     remove_tree(path);
     free(path);
     env_destroy(&env);
@@ -3588,7 +3694,7 @@ static bool test_qmag_low_active_low_top_k_default_policy_matches_float32(void) 
     TEST_ASSERT(create_low_active_qmag_policy_db(&env, &path),
                 "low-active qmag default policy fixture should be created");
 
-    qihse_vector_db_t db = qihse_vector_db_open(
+    qihse_vector_db_t db = fixture_open(
         QIHSE_VECTOR_DB_INMEMORY,
         env.uma,
         path,
@@ -3624,7 +3730,7 @@ static bool test_qmag_low_active_low_top_k_default_policy_matches_float32(void) 
 
     free_results(float32_results, ARRAY_LEN(float32_results));
     free_results(qmag_results, ARRAY_LEN(qmag_results));
-    TEST_ASSERT(qihse_vector_db_close(db), "low-active qmag policy fixture should close");
+    TEST_ASSERT(fixture_close(db), "low-active qmag policy fixture should close");
     remove_tree(path);
     free(path);
     env_destroy(&env);
@@ -3640,7 +3746,7 @@ static bool test_qmag_high_top_k_default_policy_falls_back_to_float32(void) {
     TEST_ASSERT(create_high_top_k_qmag_policy_db(&env, &path),
                 "high-top_k qmag default policy fixture should be created");
 
-    qihse_vector_db_t db = qihse_vector_db_open(
+    qihse_vector_db_t db = fixture_open(
         QIHSE_VECTOR_DB_INMEMORY,
         env.uma,
         path,
@@ -3676,7 +3782,7 @@ static bool test_qmag_high_top_k_default_policy_falls_back_to_float32(void) {
 
     free_results(float32_results, ARRAY_LEN(float32_results));
     free_results(qmag_results, ARRAY_LEN(qmag_results));
-    TEST_ASSERT(qihse_vector_db_close(db), "high-top_k qmag policy fixture should close");
+    TEST_ASSERT(fixture_close(db), "high-top_k qmag policy fixture should close");
     remove_tree(path);
     free(path);
     env_destroy(&env);
@@ -3695,7 +3801,7 @@ static bool test_qmag_default_policy_monotonic_active_and_top_k_boundaries(void)
     TEST_ASSERT(create_low_active_qmag_policy_db(&env, &path),
                 "low-active monotonic policy fixture should be created");
 
-    qihse_vector_db_t db = qihse_vector_db_open(
+    qihse_vector_db_t db = fixture_open(
         QIHSE_VECTOR_DB_INMEMORY,
         env.uma,
         path,
@@ -3805,7 +3911,7 @@ static bool test_qmag_default_policy_monotonic_active_and_top_k_boundaries(void)
     free_results(qmag_low_pressure, ARRAY_LEN(qmag_low_pressure));
     free_results(float32_high_pressure, ARRAY_LEN(float32_high_pressure));
     free_results(qmag_high_pressure, ARRAY_LEN(qmag_high_pressure));
-    TEST_ASSERT(qihse_vector_db_close(db), "low-active monotonic policy fixture should close");
+    TEST_ASSERT(fixture_close(db), "low-active monotonic policy fixture should close");
     remove_tree(path);
     free(path);
     env_destroy(&env);
@@ -3821,7 +3927,7 @@ static bool test_explicit_qmag_pool_bypasses_default_performance_gate(void) {
     TEST_ASSERT(create_high_top_k_qmag_policy_db(&env, &path),
                 "explicit qmag gate-bypass fixture should be created");
 
-    qihse_vector_db_t db = qihse_vector_db_open(
+    qihse_vector_db_t db = fixture_open(
         QIHSE_VECTOR_DB_INMEMORY,
         env.uma,
         path,
@@ -3856,7 +3962,7 @@ static bool test_explicit_qmag_pool_bypasses_default_performance_gate(void) {
 
     free_results(default_results, ARRAY_LEN(default_results));
     free_results(explicit_results, ARRAY_LEN(explicit_results));
-    TEST_ASSERT(qihse_vector_db_close(db), "explicit qmag gate-bypass fixture should close");
+    TEST_ASSERT(fixture_close(db), "explicit qmag gate-bypass fixture should close");
     remove_tree(path);
     free(path);
     env_destroy(&env);
@@ -3874,7 +3980,7 @@ static bool test_default_search_ignores_missing_or_corrupt_qmag(void) {
     TEST_ASSERT(ctr_write_section(path, QIHSE_CTR_SEC_MAGNITUDE, NULL, 0),
                 "test should remove vectors.qmag");
 
-    qihse_vector_db_t db = qihse_vector_db_open(
+    qihse_vector_db_t db = fixture_open(
         QIHSE_VECTOR_DB_INMEMORY,
         env.uma,
         path,
@@ -3897,13 +4003,13 @@ static bool test_default_search_ignores_missing_or_corrupt_qmag(void) {
     free_results(&result, 1u);
     count = search_many_qmag(db, query, ARRAY_LEN(query), 1u, 5u, &result, 1u);
     TEST_ASSERT(count < 0, "opt-in qmag search should reject missing qmag");
-    TEST_ASSERT(qihse_vector_db_close(db), "missing-qmag database should close");
+    TEST_ASSERT(fixture_close(db), "missing-qmag database should close");
 
     const uint8_t corrupt_qmag[] = {0xff, 0x00};
     TEST_ASSERT(ctr_write_section(path, QIHSE_CTR_SEC_MAGNITUDE, corrupt_qmag, sizeof(corrupt_qmag)),
                 "test should write corrupt qmag sidecar");
 
-    db = qihse_vector_db_open(
+    db = fixture_open(
         QIHSE_VECTOR_DB_INMEMORY,
         env.uma,
         path,
@@ -3921,7 +4027,7 @@ static bool test_default_search_ignores_missing_or_corrupt_qmag(void) {
     count = search_many_qmag(db, query, ARRAY_LEN(query), 1u, 5u, &result, 1u);
     TEST_ASSERT(count < 0, "opt-in qmag search should reject corrupt qmag");
 
-    TEST_ASSERT(qihse_vector_db_close(db), "corrupt-qmag database should close");
+    TEST_ASSERT(fixture_close(db), "corrupt-qmag database should close");
     remove_tree(path);
     free(path);
     env_destroy(&env);
@@ -3936,7 +4042,7 @@ static bool test_qmag_stale_reported_and_opt_in_rejected(void) {
     TEST_ASSERT(create_sign_friendly_qtri_db(&env, &path),
                 "qmag stale fixture should be created");
 
-    qihse_vector_db_t db = qihse_vector_db_open(
+    qihse_vector_db_t db = fixture_open(
         QIHSE_VECTOR_DB_INMEMORY,
         env.uma,
         path,
@@ -3945,7 +4051,7 @@ static bool test_qmag_stale_reported_and_opt_in_rejected(void) {
     TEST_ASSERT(db != NULL, "qmag stale fixture should reopen writable");
 
     const float replacement[] = {-2.0f, -1.0f, -3.0f, 1.0f, 3.0f, 2.0f};
-    TEST_ASSERT(qihse_vector_db_update_by_id(db, 9102u, replacement,
+    TEST_ASSERT(fixture_update_by_id(db, 9102u, replacement,
                                              ARRAY_LEN(replacement), NULL, 0),
                 "qmag stale fixture update should succeed");
 
@@ -3969,7 +4075,7 @@ static bool test_qmag_stale_reported_and_opt_in_rejected(void) {
                              &result, 1u);
     TEST_ASSERT(count < 0, "opt-in qmag search should reject stale qmag");
 
-    TEST_ASSERT(qihse_vector_db_close(db), "qmag stale fixture should close");
+    TEST_ASSERT(fixture_close(db), "qmag stale fixture should close");
     remove_tree(path);
     free(path);
     env_destroy(&env);
@@ -3995,7 +4101,7 @@ static bool test_qmag_mutations_compact_and_reopen_refresh_candidates(void) {
     const uint64_t upsert_ids[] = {92003u, 92005u};
 
     qihse_vector_db_t db =
-        qihse_vector_db_create(QIHSE_VECTOR_DB_INMEMORY, env.uma, path);
+        fixture_create(QIHSE_VECTOR_DB_INMEMORY, env.uma, path);
     TEST_ASSERT(db != NULL, "create should return a database");
     TEST_ASSERT(add_one(db, deleted, ARRAY_LEN(deleted), 92001u, NULL, 0),
                 "qmag delete target insert should succeed");
@@ -4007,7 +4113,7 @@ static bool test_qmag_mutations_compact_and_reopen_refresh_candidates(void) {
                 "qmag stable row insert should succeed");
     TEST_ASSERT(close_db(db), "database should close and write initial qmag sidecar");
 
-    db = qihse_vector_db_open(
+    db = fixture_open(
         QIHSE_VECTOR_DB_INMEMORY,
         env.uma,
         path,
@@ -4015,14 +4121,14 @@ static bool test_qmag_mutations_compact_and_reopen_refresh_candidates(void) {
     );
     TEST_ASSERT(db != NULL, "qmag mutation fixture should reopen writable");
 
-    TEST_ASSERT(qihse_vector_db_delete_by_id(db, 92001u),
+    TEST_ASSERT(fixture_delete_by_id(db, 92001u),
                 "qmag delete mutation should succeed");
-    TEST_ASSERT(qihse_vector_db_update_by_id(db, 92002u, updated_new,
+    TEST_ASSERT(fixture_update_by_id(db, 92002u, updated_new,
                                              ARRAY_LEN(updated_new), NULL, 0),
                 "qmag update mutation should succeed");
     size_t inserted_count = 0;
     size_t updated_count = 0;
-    TEST_ASSERT(qihse_vector_db_upsert_by_ids(db, upsert_ids, &upsert_vectors[0][0],
+    TEST_ASSERT(fixture_upsert_by_ids(db, upsert_ids, &upsert_vectors[0][0],
                                               ARRAY_LEN(upsert_ids),
                                               ARRAY_LEN(upsert_vectors[0]),
                                               NULL, NULL,
@@ -4065,7 +4171,7 @@ static bool test_qmag_mutations_compact_and_reopen_refresh_candidates(void) {
                 "compact should preserve four live qmag rows");
     TEST_ASSERT(close_db(db), "compacted qmag mutation fixture should close");
 
-    db = qihse_vector_db_open(
+    db = fixture_open(
         QIHSE_VECTOR_DB_INMEMORY,
         env.uma,
         path,
@@ -4105,7 +4211,7 @@ static bool test_qmag_mutations_compact_and_reopen_refresh_candidates(void) {
     count = search_one(db, deleted, ARRAY_LEN(deleted), false, false, &result);
     TEST_ASSERT(count == 0, "deleted qmag row should stay absent after compact reopen");
 
-    TEST_ASSERT(qihse_vector_db_close(db), "read-only compacted qmag fixture should close");
+    TEST_ASSERT(fixture_close(db), "read-only compacted qmag fixture should close");
     remove_tree(path);
     free(path);
     env_destroy(&env);
@@ -4127,7 +4233,7 @@ static bool test_tombstone_heavy_small_qmag_pool_skips_deleted_and_old_rows(void
     const float stable[] = {0.0f, 0.0f, 0.0f, 12.0f};
 
     qihse_vector_db_t db =
-        qihse_vector_db_create(QIHSE_VECTOR_DB_INMEMORY, env.uma, path);
+        fixture_create(QIHSE_VECTOR_DB_INMEMORY, env.uma, path);
     TEST_ASSERT(db != NULL, "create should return a database");
     TEST_ASSERT(add_one(db, deleted_hot, ARRAY_LEN(deleted_hot), 92101u, NULL, 0),
                 "qmag deleted-hot row insert should succeed");
@@ -4143,16 +4249,16 @@ static bool test_tombstone_heavy_small_qmag_pool_skips_deleted_and_old_rows(void
                 "qmag stable row insert should succeed");
     TEST_ASSERT(close_db(db), "database should close and write qmag sidecar");
 
-    db = qihse_vector_db_open(
+    db = fixture_open(
         QIHSE_VECTOR_DB_INMEMORY,
         env.uma,
         path,
         QIHSE_TEST_OPEN_FILE_BACKED
     );
     TEST_ASSERT(db != NULL, "qmag live-row fixture should reopen writable");
-    TEST_ASSERT(qihse_vector_db_delete_by_id(db, 92101u),
+    TEST_ASSERT(fixture_delete_by_id(db, 92101u),
                 "qmag hot delete should succeed");
-    TEST_ASSERT(qihse_vector_db_update_by_id(db, 92102u, updated_new,
+    TEST_ASSERT(fixture_update_by_id(db, 92102u, updated_new,
                                              ARRAY_LEN(updated_new), NULL, 0),
                 "qmag hot update should succeed");
     TEST_ASSERT(qihse_vector_db_compact(db),
@@ -4169,7 +4275,7 @@ static bool test_tombstone_heavy_small_qmag_pool_skips_deleted_and_old_rows(void
                 "qmag live-row compact should prune one delete and one old update");
     TEST_ASSERT(close_db(db), "qmag live-row compact fixture should close");
 
-    db = qihse_vector_db_open(
+    db = fixture_open(
         QIHSE_VECTOR_DB_INMEMORY,
         env.uma,
         path,
@@ -4205,7 +4311,7 @@ static bool test_tombstone_heavy_small_qmag_pool_skips_deleted_and_old_rows(void
                 "small qmag pool should return replacement updated id");
     free_results(&result, 1u);
 
-    TEST_ASSERT(qihse_vector_db_close(db), "qmag live-row read-only fixture should close");
+    TEST_ASSERT(fixture_close(db), "qmag live-row read-only fixture should close");
     remove_tree(path);
     free(path);
     env_destroy(&env);
@@ -4230,7 +4336,7 @@ static bool test_old_128_byte_manifest_opens_with_qmag_absent(void) {
     TEST_ASSERT(ctr_write_section(path, QIHSE_CTR_SEC_MAGNITUDE, NULL, 0),
                 "test should remove qmag section");
 
-    qihse_vector_db_t db = qihse_vector_db_open(
+    qihse_vector_db_t db = fixture_open(
         QIHSE_VECTOR_DB_INMEMORY,
         env.uma,
         path,
@@ -4263,7 +4369,7 @@ static bool test_old_128_byte_manifest_opens_with_qmag_absent(void) {
     TEST_ASSERT(result.id == 9101, "old manifest search should return expected ID");
     free_results(&result, 1u);
 
-    TEST_ASSERT(qihse_vector_db_close(db), "old-manifest database should close");
+    TEST_ASSERT(fixture_close(db), "old-manifest database should close");
     remove_tree(path);
     free(path);
     env_destroy(&env);
@@ -4378,19 +4484,19 @@ static bool test_delete_by_id_persists_across_reopen(void) {
     const char live_meta[] = "live";
 
     qihse_vector_db_t db =
-        qihse_vector_db_create(QIHSE_VECTOR_DB_INMEMORY, env.uma, path);
+        fixture_create(QIHSE_VECTOR_DB_INMEMORY, env.uma, path);
     TEST_ASSERT(db != NULL, "create should return a database");
     TEST_ASSERT(add_one(db, deleted, ARRAY_LEN(deleted), 9001,
                         deleted_meta, sizeof(deleted_meta)),
                 "deleted-row insert should succeed");
     TEST_ASSERT(add_one(db, live, ARRAY_LEN(live), 9002, live_meta, sizeof(live_meta)),
                 "live-row insert should succeed");
-    TEST_ASSERT(qihse_vector_db_delete_by_id(db, 9001), "delete_by_id should delete live row");
-    TEST_ASSERT(!qihse_vector_db_delete_by_id(db, 9001),
+    TEST_ASSERT(fixture_delete_by_id(db, 9001), "delete_by_id should delete live row");
+    TEST_ASSERT(!fixture_delete_by_id(db, 9001),
                 "delete_by_id should reject already deleted row");
     TEST_ASSERT(close_db(db), "database should close after delete");
 
-    db = qihse_vector_db_open(
+    db = fixture_open(
         QIHSE_VECTOR_DB_INMEMORY,
         env.uma,
         path,
@@ -4432,24 +4538,24 @@ static bool test_update_by_id_replaces_vector_and_metadata(void) {
     const uint8_t replacement_meta[] = {0x75, 0x70, 0x64, 0x00, 0xff, 0x42};
 
     qihse_vector_db_t db =
-        qihse_vector_db_create(QIHSE_VECTOR_DB_INMEMORY, env.uma, path);
+        fixture_create(QIHSE_VECTOR_DB_INMEMORY, env.uma, path);
     TEST_ASSERT(db != NULL, "create should return a database");
     TEST_ASSERT(add_one(db, original, ARRAY_LEN(original), 9101,
                         original_meta, sizeof(original_meta)),
                 "original row insert should succeed");
-    TEST_ASSERT(qihse_vector_db_update_by_id(db, 9101, replacement,
+    TEST_ASSERT(fixture_update_by_id(db, 9101, replacement,
                                              ARRAY_LEN(replacement),
                                              replacement_meta,
                                              sizeof(replacement_meta)),
                 "update_by_id should replace existing row");
-    TEST_ASSERT(!qihse_vector_db_update_by_id(db, 999999, replacement,
+    TEST_ASSERT(!fixture_update_by_id(db, 999999, replacement,
                                               ARRAY_LEN(replacement),
                                               replacement_meta,
                                               sizeof(replacement_meta)),
                 "update_by_id should reject missing row");
     TEST_ASSERT(close_db(db), "database should close after update");
 
-    db = qihse_vector_db_open(
+    db = fixture_open(
         QIHSE_VECTOR_DB_INMEMORY,
         env.uma,
         path,
@@ -4500,12 +4606,12 @@ static bool test_upsert_by_ids_reports_insert_and_update_counts(void) {
     size_t updated_count = 777;
 
     qihse_vector_db_t db =
-        qihse_vector_db_create(QIHSE_VECTOR_DB_INMEMORY, env.uma, path);
+        fixture_create(QIHSE_VECTOR_DB_INMEMORY, env.uma, path);
     TEST_ASSERT(db != NULL, "create should return a database");
     TEST_ASSERT(add_one(db, original, ARRAY_LEN(original), ids[0], NULL, 0),
                 "initial upsert target insert should succeed");
 
-    TEST_ASSERT(qihse_vector_db_upsert_by_ids(db, ids, &upsert_vectors[0][0],
+    TEST_ASSERT(fixture_upsert_by_ids(db, ids, &upsert_vectors[0][0],
                                               ARRAY_LEN(ids),
                                               ARRAY_LEN(upsert_vectors[0]),
                                               metas, meta_sizes,
@@ -4515,7 +4621,7 @@ static bool test_upsert_by_ids_reports_insert_and_update_counts(void) {
     TEST_ASSERT(updated_count == 1, "upsert should report one updated row");
     TEST_ASSERT(close_db(db), "database should close after upsert");
 
-    db = qihse_vector_db_open(
+    db = fixture_open(
         QIHSE_VECTOR_DB_INMEMORY,
         env.uma,
         path,
@@ -4577,13 +4683,13 @@ static bool test_read_only_open_rejects_mutations(void) {
     size_t updated_count = 456;
 
     qihse_vector_db_t db =
-        qihse_vector_db_create(QIHSE_VECTOR_DB_INMEMORY, env.uma, path);
+        fixture_create(QIHSE_VECTOR_DB_INMEMORY, env.uma, path);
     TEST_ASSERT(db != NULL, "create should return a database");
     TEST_ASSERT(add_one(db, existing, ARRAY_LEN(existing), 9301, metadata, sizeof(metadata)),
                 "initial readonly mutation row insert should succeed");
     TEST_ASSERT(close_db(db), "database should close before read-only mutation checks");
 
-    db = qihse_vector_db_open(
+    db = fixture_open(
         QIHSE_VECTOR_DB_INMEMORY,
         env.uma,
         path,
@@ -4591,13 +4697,13 @@ static bool test_read_only_open_rejects_mutations(void) {
     );
     TEST_ASSERT(db != NULL, "read-only open should return a database");
 
-    TEST_ASSERT(!qihse_vector_db_delete_by_id(db, 9301),
+    TEST_ASSERT(!fixture_delete_by_id(db, 9301),
                 "read-only delete_by_id should be rejected");
-    TEST_ASSERT(!qihse_vector_db_update_by_id(db, 9301, replacement,
+    TEST_ASSERT(!fixture_update_by_id(db, 9301, replacement,
                                               ARRAY_LEN(replacement),
                                               metadata, sizeof(metadata)),
                 "read-only update_by_id should be rejected");
-    TEST_ASSERT(!qihse_vector_db_upsert_by_ids(db, upsert_ids, &upsert_vectors[0][0],
+    TEST_ASSERT(!fixture_upsert_by_ids(db, upsert_ids, &upsert_vectors[0][0],
                                                ARRAY_LEN(upsert_ids),
                                                ARRAY_LEN(upsert_vectors[0]),
                                                NULL, NULL,
@@ -4617,7 +4723,7 @@ static bool test_read_only_open_rejects_mutations(void) {
                 "read-only rejected mutations should preserve metadata bytes");
     free_results(&result, 1);
 
-    TEST_ASSERT(qihse_vector_db_close(db), "read-only database should close");
+    TEST_ASSERT(fixture_close(db), "read-only database should close");
     remove_tree(path);
     free(path);
     env_destroy(&env);
@@ -4639,7 +4745,7 @@ static bool test_compact_preserves_live_rows_after_mutations(void) {
     const char untouched_meta[] = "untouched-after-compact";
 
     qihse_vector_db_t db =
-        qihse_vector_db_create(QIHSE_VECTOR_DB_INMEMORY, env.uma, path);
+        fixture_create(QIHSE_VECTOR_DB_INMEMORY, env.uma, path);
     TEST_ASSERT(db != NULL, "create should return a database");
     TEST_ASSERT(add_one(db, deleted, ARRAY_LEN(deleted), 9401, NULL, 0),
                 "deleted compact row insert should succeed");
@@ -4649,16 +4755,16 @@ static bool test_compact_preserves_live_rows_after_mutations(void) {
                         untouched_meta, sizeof(untouched_meta)),
                 "untouched compact row insert should succeed");
 
-    TEST_ASSERT(qihse_vector_db_delete_by_id(db, 9401),
+    TEST_ASSERT(fixture_delete_by_id(db, 9401),
                 "delete before compact should succeed");
-    TEST_ASSERT(qihse_vector_db_update_by_id(db, 9402, updated_replacement,
+    TEST_ASSERT(fixture_update_by_id(db, 9402, updated_replacement,
                                              ARRAY_LEN(updated_replacement),
                                              updated_meta, sizeof(updated_meta)),
                 "update before compact should succeed");
     TEST_ASSERT(qihse_vector_db_compact(db), "compact should succeed after mutations");
     TEST_ASSERT(close_db(db), "database should close after compact");
 
-    db = qihse_vector_db_open(
+    db = fixture_open(
         QIHSE_VECTOR_DB_INMEMORY,
         env.uma,
         path,
@@ -4718,7 +4824,7 @@ static bool test_compact_counts_after_delete_update_current_snapshot(void) {
     const char updated_meta[] = "compact-counts-updated";
 
     qihse_vector_db_t db =
-        qihse_vector_db_create(QIHSE_VECTOR_DB_INMEMORY, env.uma, path);
+        fixture_create(QIHSE_VECTOR_DB_INMEMORY, env.uma, path);
     TEST_ASSERT(db != NULL, "create should return a database");
     TEST_ASSERT(add_one(db, deleted, ARRAY_LEN(deleted), 9501, NULL, 0),
                 "deleted count row insert should succeed");
@@ -4733,9 +4839,9 @@ static bool test_compact_counts_after_delete_update_current_snapshot(void) {
     TEST_ASSERT(stats.live_vectors == 3u, "initial live count should include all rows");
     TEST_ASSERT(stats.index_rows == 3u, "initial index row count should include all rows");
 
-    TEST_ASSERT(qihse_vector_db_delete_by_id(db, 9501),
+    TEST_ASSERT(fixture_delete_by_id(db, 9501),
                 "delete before count compact should succeed");
-    TEST_ASSERT(qihse_vector_db_update_by_id(db, 9502, updated_replacement,
+    TEST_ASSERT(fixture_update_by_id(db, 9502, updated_replacement,
                                              ARRAY_LEN(updated_replacement),
                                              updated_meta, sizeof(updated_meta)),
                 "update before count compact should succeed");
@@ -4800,15 +4906,15 @@ static bool test_compact_rebuilds_high_id_idmap_consistency(void) {
     const char high_meta[] = "high-id-compact";
 
     qihse_vector_db_t db =
-        qihse_vector_db_create(QIHSE_VECTOR_DB_INMEMORY, env.uma, path);
+        fixture_create(QIHSE_VECTOR_DB_INMEMORY, env.uma, path);
     TEST_ASSERT(db != NULL, "create should return a database");
-    TEST_ASSERT(qihse_vector_db_add_vectors(db, &vectors[0][0], ARRAY_LEN(vectors),
+    TEST_ASSERT(fixture_add(db, &vectors[0][0], ARRAY_LEN(vectors),
                                             ARRAY_LEN(vectors[0]), ids, NULL, NULL),
                 "high-ID compact fixture insert should succeed");
 
-    TEST_ASSERT(qihse_vector_db_delete_by_id(db, ids[0]),
+    TEST_ASSERT(fixture_delete_by_id(db, ids[0]),
                 "low-ID delete before compact should succeed");
-    TEST_ASSERT(qihse_vector_db_update_by_id(db, ids[1], high_replacement,
+    TEST_ASSERT(fixture_update_by_id(db, ids[1], high_replacement,
                                              ARRAY_LEN(high_replacement),
                                              high_meta, sizeof(high_meta)),
                 "high-ID update before compact should succeed");
@@ -4823,7 +4929,7 @@ static bool test_compact_rebuilds_high_id_idmap_consistency(void) {
 
     TEST_ASSERT(close_db(db), "database should close after high-ID compact");
 
-    db = qihse_vector_db_open(
+    db = fixture_open(
         QIHSE_VECTOR_DB_INMEMORY,
         env.uma,
         path,
@@ -4873,7 +4979,7 @@ static bool test_compact_rewrites_qtri_sidecar_valid(void) {
     const float untouched[] = {0.0f, 0.0f, 1.0f, 1.0f, -1.0f, -1.0f};
 
     qihse_vector_db_t db =
-        qihse_vector_db_create(QIHSE_VECTOR_DB_INMEMORY, env.uma, path);
+        fixture_create(QIHSE_VECTOR_DB_INMEMORY, env.uma, path);
     TEST_ASSERT(db != NULL, "create should return a database");
     TEST_ASSERT(add_one(db, original, ARRAY_LEN(original), 9701, NULL, 0),
                 "qtri original row insert should succeed");
@@ -4881,7 +4987,7 @@ static bool test_compact_rewrites_qtri_sidecar_valid(void) {
                 "qtri untouched row insert should succeed");
     TEST_ASSERT(close_db(db), "database should close before qtri compact fixture");
 
-    db = qihse_vector_db_open(
+    db = fixture_open(
         QIHSE_VECTOR_DB_INMEMORY,
         env.uma,
         path,
@@ -4889,7 +4995,7 @@ static bool test_compact_rewrites_qtri_sidecar_valid(void) {
     );
     TEST_ASSERT(db != NULL, "reopen should return a database for qtri compact");
 
-    TEST_ASSERT(qihse_vector_db_update_by_id(db, 9701, replacement,
+    TEST_ASSERT(fixture_update_by_id(db, 9701, replacement,
                                              ARRAY_LEN(replacement), NULL, 0),
                 "qtri update before compact should succeed");
 
@@ -4930,7 +5036,7 @@ static bool test_compact_rewrites_qtri_sidecar_valid(void) {
 
     TEST_ASSERT(close_db(db), "database should close after qtri compact");
 
-    db = qihse_vector_db_open(
+    db = fixture_open(
         QIHSE_VECTOR_DB_INMEMORY,
         env.uma,
         path,
@@ -4943,7 +5049,7 @@ static bool test_compact_rewrites_qtri_sidecar_valid(void) {
                 "compacted qtri should remain valid across reopen");
     TEST_ASSERT(stats.magnitude_status == QIHSE_VDB_MAGNITUDE_VALID,
                 "compacted qmag should remain valid across reopen");
-    TEST_ASSERT(qihse_vector_db_close(db), "read-only qtri database should close");
+    TEST_ASSERT(fixture_close(db), "read-only qtri database should close");
 
     remove_tree(path);
     free(path);
@@ -4966,7 +5072,7 @@ static bool test_compact_rebuilds_corrupt_derived_sidecars(void) {
     const uint8_t corrupt_qmag[] = {0xde, 0xad, 0xbe, 0xef};
 
     qihse_vector_db_t db =
-        qihse_vector_db_create(QIHSE_VECTOR_DB_INMEMORY, env.uma, path);
+        fixture_create(QIHSE_VECTOR_DB_INMEMORY, env.uma, path);
     TEST_ASSERT(db != NULL, "create should return a database");
     TEST_ASSERT(add_one(db, vectors[0], ARRAY_LEN(vectors[0]), 9801, NULL, 0),
                 "first corrupt-sidecar fixture row insert should succeed");
@@ -4981,7 +5087,7 @@ static bool test_compact_rebuilds_corrupt_derived_sidecars(void) {
     TEST_ASSERT(ctr_write_section(path, QIHSE_CTR_SEC_MAGNITUDE, corrupt_qmag, sizeof(corrupt_qmag)),
                 "test should write corrupt qmag sidecar");
 
-    db = qihse_vector_db_open(
+    db = fixture_open(
         QIHSE_VECTOR_DB_INMEMORY,
         env.uma,
         path,
@@ -5020,7 +5126,7 @@ static bool test_compact_rebuilds_corrupt_derived_sidecars(void) {
 
     TEST_ASSERT(close_db(db), "database should close after corrupt sidecar compact");
 
-    db = qihse_vector_db_open(
+    db = fixture_open(
         QIHSE_VECTOR_DB_INMEMORY,
         env.uma,
         path,
@@ -5043,7 +5149,7 @@ static bool test_compact_rebuilds_corrupt_derived_sidecars(void) {
                 "row vector should survive derived sidecar rebuild");
     free_results(&result, 1);
 
-    TEST_ASSERT(qihse_vector_db_close(db), "read-only rebuilt-sidecar database should close");
+    TEST_ASSERT(fixture_close(db), "read-only rebuilt-sidecar database should close");
     remove_tree(path);
     free(path);
     env_destroy(&env);
@@ -5062,7 +5168,7 @@ static bool test_compact_ignores_stale_tmp_files(void) {
     const uint8_t junk[] = {0xde, 0xad, 0xbe, 0xef};
 
     qihse_vector_db_t db =
-        qihse_vector_db_create(QIHSE_VECTOR_DB_INMEMORY, env.uma, path);
+        fixture_create(QIHSE_VECTOR_DB_INMEMORY, env.uma, path);
     TEST_ASSERT(db != NULL, "create should return a database");
     TEST_ASSERT(add_one(db, first, ARRAY_LEN(first), 9901, NULL, 0),
                 "first stale-tmp row insert should succeed");
@@ -5079,7 +5185,7 @@ static bool test_compact_ignores_stale_tmp_files(void) {
         fclose(fp);
     }
 
-    db = qihse_vector_db_open(
+    db = fixture_open(
         QIHSE_VECTOR_DB_INMEMORY,
         env.uma,
         path,
@@ -5106,7 +5212,7 @@ static bool test_compact_ignores_stale_tmp_files(void) {
                 "row vector should survive stale tmp files");
     free_results(&result, 1);
 
-    TEST_ASSERT(qihse_vector_db_close(db), "read-only stale-tmp database should close");
+    TEST_ASSERT(fixture_close(db), "read-only stale-tmp database should close");
     remove_tree(path);
     free(path);
     env_destroy(&env);
@@ -5139,7 +5245,7 @@ static bool test_wal_mutations_compact_clear_wal_and_prune(void) {
     };
 
     qihse_vector_db_t db =
-        qihse_vector_db_create(QIHSE_VECTOR_DB_INMEMORY, env.uma, path);
+        fixture_create(QIHSE_VECTOR_DB_INMEMORY, env.uma, path);
     TEST_ASSERT(db != NULL, "create should return a database");
     TEST_ASSERT(add_one(db, deleted, ARRAY_LEN(deleted), 9911, NULL, 0),
                 "delete target insert should succeed");
@@ -5149,22 +5255,22 @@ static bool test_wal_mutations_compact_clear_wal_and_prune(void) {
                 "upsert target insert should succeed");
     TEST_ASSERT(close_db(db), "base snapshot should close before WAL compact mutations");
 
-    db = qihse_vector_db_open(
+    db = fixture_open(
         QIHSE_VECTOR_DB_INMEMORY,
         env.uma,
         path,
         QIHSE_TEST_OPEN_FILE_BACKED
     );
     TEST_ASSERT(db != NULL, "writer reopen should return a database");
-    TEST_ASSERT(qihse_vector_db_delete_by_id(db, 9911),
+    TEST_ASSERT(fixture_delete_by_id(db, 9911),
                 "delete before compact should append WAL");
-    TEST_ASSERT(qihse_vector_db_update_by_id(db, 9912, updated_new,
+    TEST_ASSERT(fixture_update_by_id(db, 9912, updated_new,
                                              ARRAY_LEN(updated_new),
                                              updated_meta, sizeof(updated_meta)),
                 "update before compact should append WAL");
     size_t inserted_count = 0;
     size_t updated_count = 0;
-    TEST_ASSERT(qihse_vector_db_upsert_by_ids(db, upsert_ids, &upsert_vectors[0][0],
+    TEST_ASSERT(fixture_upsert_by_ids(db, upsert_ids, &upsert_vectors[0][0],
                                               ARRAY_LEN(upsert_ids),
                                               ARRAY_LEN(upsert_vectors[0]),
                                               upsert_metas, upsert_meta_sizes,
@@ -5196,7 +5302,7 @@ static bool test_wal_mutations_compact_clear_wal_and_prune(void) {
     TEST_ASSERT(wal_size == 0, "compact should truncate WAL file to zero bytes");
     TEST_ASSERT(close_db(db), "database should close after WAL compact");
 
-    db = qihse_vector_db_open(
+    db = fixture_open(
         QIHSE_VECTOR_DB_INMEMORY,
         env.uma,
         path,
@@ -5237,7 +5343,7 @@ static bool test_wal_mutations_compact_clear_wal_and_prune(void) {
                 "compacted WAL upsert insert metadata should match");
     free_results(&result, 1);
 
-    TEST_ASSERT(qihse_vector_db_close(db), "read-only WAL compact database should close");
+    TEST_ASSERT(fixture_close(db), "read-only WAL compact database should close");
     remove_tree(path);
     free(path);
     env_destroy(&env);
@@ -5269,7 +5375,7 @@ static bool test_memory_budget_spills_cold_rows(void) {
     path = make_temp_db_path("budget_spill");
     TEST_ASSERT(path != NULL, "make_temp_db_path should succeed");
 
-    db = qihse_vector_db_open(
+    db = fixture_open(
         QIHSE_VECTOR_DB_INMEMORY,
         env.uma,
         path,
@@ -5287,7 +5393,7 @@ static bool test_memory_budget_spills_cold_rows(void) {
     }
 
     /* Flush so vectors are in the snapshot */
-    TEST_ASSERT(qihse_vector_db_flush(db), "flush should succeed");
+    TEST_ASSERT(fixture_flush(db), "flush should succeed");
 
     /* Verify no budget is set initially */
     size_t budget_bytes = 0, in_ram_bytes = 0, spilled_count = 0;
@@ -5323,7 +5429,7 @@ static bool test_memory_budget_spills_cold_rows(void) {
         TEST_ASSERT(fd < 0, "spill backing must not use a shared fixed pathname");
     }
 
-    TEST_ASSERT(qihse_vector_db_close(db), "database should close");
+    TEST_ASSERT(fixture_close(db), "database should close");
 
     /* Verify spill file is cleaned up after close */
     {
@@ -5353,7 +5459,7 @@ static bool test_memory_budget_search_pages_in_spilled(void) {
     path = make_temp_db_path("budget_pagein");
     TEST_ASSERT(path != NULL, "make_temp_db_path should succeed");
 
-    db = qihse_vector_db_open(
+    db = fixture_open(
         QIHSE_VECTOR_DB_INMEMORY,
         env.uma,
         path,
@@ -5371,7 +5477,7 @@ static bool test_memory_budget_search_pages_in_spilled(void) {
                     "add_one should succeed");
     }
 
-    TEST_ASSERT(qihse_vector_db_flush(db), "flush should succeed");
+    TEST_ASSERT(fixture_flush(db), "flush should succeed");
 
     /* Set budget and run maintenance to spill cold rows */
     TEST_ASSERT(qihse_vector_db_set_memory_budget(db, budget),
@@ -5411,7 +5517,7 @@ static bool test_memory_budget_search_pages_in_spilled(void) {
         free_results(&result, 1);
     }
 
-    TEST_ASSERT(qihse_vector_db_close(db), "database should close");
+    TEST_ASSERT(fixture_close(db), "database should close");
     remove_tree(path);
     free(path);
     env_destroy(&env);
@@ -5430,7 +5536,7 @@ static bool test_memory_budget_zero_restores_spilled(void) {
     path = make_temp_db_path("budget_restore");
     TEST_ASSERT(path != NULL, "make_temp_db_path should succeed");
 
-    db = qihse_vector_db_open(
+    db = fixture_open(
         QIHSE_VECTOR_DB_INMEMORY,
         env.uma,
         path,
@@ -5445,7 +5551,7 @@ static bool test_memory_budget_zero_restores_spilled(void) {
         TEST_ASSERT(add_one(db, vec, dims, 300u + i, NULL, 0),
                     "add_one should succeed");
     }
-    TEST_ASSERT(qihse_vector_db_flush(db), "flush should succeed");
+    TEST_ASSERT(fixture_flush(db), "flush should succeed");
 
     /* Set budget and spill */
     TEST_ASSERT(qihse_vector_db_set_memory_budget(db, budget),
@@ -5500,7 +5606,7 @@ static bool test_memory_budget_zero_restores_spilled(void) {
         free_results(&result, 1);
     }
 
-    TEST_ASSERT(qihse_vector_db_close(db), "database should close");
+    TEST_ASSERT(fixture_close(db), "database should close");
     remove_tree(path);
     free(path);
     env_destroy(&env);

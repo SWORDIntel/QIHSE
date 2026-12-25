@@ -5,6 +5,7 @@
 #include "qihse_vector_db.h"
 #include "qihse_auth.h"
 #include "../persistence/qihse_container.h"
+#include "../persistence/qihse_vector_store.h"
 #include <assert.h>
 #include <errno.h>
 #include <ftw.h>
@@ -60,24 +61,24 @@ static void expect_vector(qihse_vector_db_t db, uint64_t id, const float* expect
     free(got);
 }
 static void test_rejected_add_does_not_poison_wal(const char* path) {
-    qihse_vector_db_t db = qihse_vector_db_create(QIHSE_VECTOR_DB_INMEMORY, NULL, path);
+    qihse_vector_db_t db = qihse_vector_db_create_user(QIHSE_VECTOR_DB_INMEMORY, NULL, path, operator_user);
     assert(db);
     float v[3] = {1,2,3}; uint64_t id = 17;
-    assert(qihse_vector_db_add_vectors(db,v,1,2,&id,NULL,NULL));
-    assert(qihse_vector_db_flush(db));
+    assert(qihse_vector_db_add_vectors_user(db,operator_user,v,1,2,&id,NULL,NULL,QIHSE_CLASS_UNCLASSIFIED,QIHSE_SCI_NONE));
+    assert(qihse_vector_db_flush_user(db,operator_user));
     qihse_vector_db_persistence_stats_t before = stats(db);
     errno = 0;
-    assert(!qihse_vector_db_add_vectors(db,v,1,2,&id,NULL,NULL) && errno == EEXIST);
+    assert(!qihse_vector_db_add_vectors_user(db,operator_user,v,1,2,&id,NULL,NULL,QIHSE_CLASS_UNCLASSIFIED,QIHSE_SCI_NONE) && errno == EEXIST);
     uint64_t other = 18;
     errno = 0;
-    assert(!qihse_vector_db_add_vectors(db,v,1,3,&other,NULL,NULL) && errno == EINVAL);
+    assert(!qihse_vector_db_add_vectors_user(db,operator_user,v,1,3,&other,NULL,NULL,QIHSE_CLASS_UNCLASSIFIED,QIHSE_SCI_NONE) && errno == EINVAL);
     float batch[4] = {3,4,5,6}; uint64_t ids[2] = {18,17};
-    assert(!qihse_vector_db_add_vectors(db,batch,2,2,ids,NULL,NULL));
+    assert(!qihse_vector_db_add_vectors_user(db,operator_user,batch,2,2,ids,NULL,NULL,QIHSE_CLASS_UNCLASSIFIED,QIHSE_SCI_NONE));
     qihse_vector_db_persistence_stats_t after = stats(db);
     assert(before.wal_bytes_pending == after.wal_bytes_pending && after.live_vectors == 1);
     expect_vector(db,id,v,2);
     qihse_vector_db_destroy(db);
-    db = qihse_vector_db_open(QIHSE_VECTOR_DB_INMEMORY,NULL,path,QIHSE_VDB_OPEN_FILE_BACKED);
+    db = qihse_vector_db_open_user(QIHSE_VECTOR_DB_INMEMORY,NULL,path,QIHSE_VDB_OPEN_FILE_BACKED,operator_user);
     assert(db && stats(db).live_vectors == 1);
     expect_vector(db,id,v,2);
     qihse_vector_db_destroy(db);
@@ -145,12 +146,12 @@ static void put64(uint8_t* p, uint64_t n) {
 }
 static void test_wal_read_and_repair_failures(const char* path) {
     float v[2] = {7,8}; uint64_t id = 42;
-    qihse_vector_db_t db = qihse_vector_db_create(QIHSE_VECTOR_DB_INMEMORY,NULL,path); assert(db);
-    assert(qihse_vector_db_add_vectors(db,v,1,2,&id,NULL,NULL));
+    qihse_vector_db_t db = qihse_vector_db_create_user(QIHSE_VECTOR_DB_INMEMORY,NULL,path,operator_user); assert(db);
+    assert(qihse_vector_db_add_vectors_user(db,operator_user,v,1,2,&id,NULL,NULL,QIHSE_CLASS_UNCLASSIFIED,QIHSE_SCI_NONE));
     qihse_vector_db_destroy(db); /* committed WAL, no snapshot */
     size_t valid_size; uint8_t* valid = wal_copy(path,&valid_size);
     fail_wal_read = true; errno = 0;
-    db = qihse_vector_db_open(QIHSE_VECTOR_DB_INMEMORY,NULL,path,QIHSE_VDB_OPEN_FILE_BACKED);
+    db = qihse_vector_db_open_user(QIHSE_VECTOR_DB_INMEMORY,NULL,path,QIHSE_VDB_OPEN_FILE_BACKED,operator_user);
     assert(!db && !fail_wal_read && errno == EIO);
     expect_wal(path,valid,valid_size);
 
@@ -158,13 +159,13 @@ static void test_wal_read_and_repair_failures(const char* path) {
     append_tail(path,tail,sizeof(tail));
     size_t torn_size; uint8_t* torn = wal_copy(path,&torn_size);
     fail_wal_repair = true; errno = 0;
-    db = qihse_vector_db_open(QIHSE_VECTOR_DB_INMEMORY,NULL,path,QIHSE_VDB_OPEN_FILE_BACKED);
+    db = qihse_vector_db_open_user(QIHSE_VECTOR_DB_INMEMORY,NULL,path,QIHSE_VDB_OPEN_FILE_BACKED,operator_user);
     assert(!db && !fail_wal_repair && errno == EIO);
     expect_wal(path,torn,torn_size);
     free(torn);
-    db = qihse_vector_db_open(QIHSE_VECTOR_DB_INMEMORY,NULL,path,QIHSE_VDB_OPEN_FILE_BACKED|QIHSE_VDB_OPEN_READ_ONLY);
+    db = qihse_vector_db_open_user(QIHSE_VECTOR_DB_INMEMORY,NULL,path,QIHSE_VDB_OPEN_FILE_BACKED|QIHSE_VDB_OPEN_READ_ONLY,operator_user);
     assert(db); expect_vector(db,id,v,2); qihse_vector_db_destroy(db);
-    db = qihse_vector_db_open(QIHSE_VECTOR_DB_INMEMORY,NULL,path,QIHSE_VDB_OPEN_FILE_BACKED);
+    db = qihse_vector_db_open_user(QIHSE_VECTOR_DB_INMEMORY,NULL,path,QIHSE_VDB_OPEN_FILE_BACKED,operator_user);
     assert(db); expect_wal(path,valid,valid_size); expect_vector(db,id,v,2);
     qihse_vector_db_destroy(db);
     /* Declared payload arithmetic must not wrap and reach the checksum
@@ -174,11 +175,11 @@ static void test_wal_read_and_repair_failures(const char* path) {
     put64(huge+16,2); put64(huge+24,UINT64_MAX);
     put64(huge+40,valid_size-80u);
     append_tail(path,huge,sizeof(huge));
-    db = qihse_vector_db_open(QIHSE_VECTOR_DB_INMEMORY,NULL,path,QIHSE_VDB_OPEN_FILE_BACKED);
+    db = qihse_vector_db_open_user(QIHSE_VECTOR_DB_INMEMORY,NULL,path,QIHSE_VDB_OPEN_FILE_BACKED,operator_user);
     assert(db); expect_wal(path,valid,valid_size);
-    uint64_t next = 43; assert(qihse_vector_db_add_vectors(db,v,1,2,&next,NULL,NULL));
+    uint64_t next = 43; assert(qihse_vector_db_add_vectors_user(db,operator_user,v,1,2,&next,NULL,NULL,QIHSE_CLASS_UNCLASSIFIED,QIHSE_SCI_NONE));
     qihse_vector_db_destroy(db);
-    db = qihse_vector_db_open(QIHSE_VECTOR_DB_INMEMORY,NULL,path,QIHSE_VDB_OPEN_FILE_BACKED);
+    db = qihse_vector_db_open_user(QIHSE_VECTOR_DB_INMEMORY,NULL,path,QIHSE_VDB_OPEN_FILE_BACKED,operator_user);
     assert(db); expect_vector(db,id,v,2); expect_vector(db,next,v,2);
     qihse_vector_db_destroy(db);
     free(valid);

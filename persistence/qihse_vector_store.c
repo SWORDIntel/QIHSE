@@ -7,11 +7,14 @@
 #include "qihse_persist_format.h"
 
 #include <errno.h>
+#include <openssl/crypto.h>
 #include <fcntl.h>
 #include <limits.h>
 #include <stdlib.h>
 #include <string.h>
 #include <stdio.h>
+#include <sys/stat.h>
+#include <time.h>
 #ifndef _WIN32
 #include <unistd.h>
 #endif
@@ -39,6 +42,12 @@ static bool qihse_u64_to_size(uint64_t value, size_t* out) {
     *out = (size_t)value;
     return true;
 }
+
+static bool qihse_vector_store_edges_check(const uint8_t* data, size_t size,
+                                           uint64_t generation,
+                                           const qihse_index_row_t* rows,
+                                           size_t row_count,
+                                           qihse_user_t* user);
 
 
 
@@ -430,6 +439,7 @@ static bool qihse_validate_index_rows(const qihse_vector_store_manifest_t* manif
                                       const qihse_index_row_t* rows,
                                       size_t row_count) {
     uint64_t vector_row_bytes;
+    uint64_t metadata_cursor = 0u;
     size_t i;
 
     if (!manifest || (!rows && row_count != 0u) ||
@@ -439,23 +449,36 @@ static bool qihse_validate_index_rows(const qihse_vector_store_manifest_t* manif
         errno = EINVAL;
         return false;
     }
+    /* Whole-section reads need every byte covered by a labelled index row.
+     * The writer appends rows in offset order; reject gaps and aliases. */
     for (i = 0u; i < row_count; i++) {
         uint64_t vector_end;
         uint64_t metadata_end;
-        const uint32_t allowed_flags = QIHSE_ROW_F_LIVE | QIHSE_ROW_F_TOMBSTONE;
+        uint64_t expected_vector_offset;
+        const uint32_t allowed_flags = QIHSE_ROW_F_LIVE | QIHSE_ROW_F_TOMBSTONE |
+                                       QIHSE_ROW_F_LABELLED;
 
         if (rows[i].classification > 4u ||
             (rows[i].row_flags & ~allowed_flags) != 0u ||
             rows[i].commit_generation > manifest->commit_generation ||
+            !qihse_checked_mul_u64((uint64_t)i, vector_row_bytes,
+                                   &expected_vector_offset) ||
+            rows[i].vector_offset != expected_vector_offset ||
             !qihse_checked_add_u64(rows[i].vector_offset, vector_row_bytes, &vector_end) ||
             vector_end > manifest->vector_bytes ||
             !qihse_checked_add_u64(rows[i].metadata_offset,
                                    rows[i].metadata_size,
                                    &metadata_end) ||
-            metadata_end > manifest->metadata_bytes) {
+            metadata_end > manifest->metadata_bytes ||
+            rows[i].metadata_offset != metadata_cursor) {
             errno = EINVAL;
             return false;
         }
+        if (rows[i].metadata_size != 0u) metadata_cursor = metadata_end;
+    }
+    if (metadata_cursor != manifest->metadata_bytes) {
+        errno = EINVAL;
+        return false;
     }
     return true;
 }
@@ -490,14 +513,13 @@ static bool qihse_load_index_ctr(const qihse_container_t* ctr,
         errno = EINVAL;
         return false;
     }
-    /* Skip CRC64 verification in pre-prod mode */
-    if (!ctr->skip_integrity) {
-        if (crc64 != manifest->index_crc64 ||
-            !verify_section_crc(ctr, data + QIHSE_FILE_HEADER_SIZE, payload_size, crc64)) {
-            free(data);
-            errno = EINVAL;
-            return false;
-        }
+    /* Index labels gate payload reads; never skip their checksum, even in
+     * explicitly insecure container test mode. */
+    if (crc64 != manifest->index_crc64 ||
+        !verify_section_crc(ctr, data + QIHSE_FILE_HEADER_SIZE, payload_size, crc64)) {
+        free(data);
+        errno = EINVAL;
+        return false;
     }
 
     if (row_count != 0u) {
@@ -511,11 +533,12 @@ static bool qihse_load_index_ctr(const qihse_container_t* ctr,
             qihse_decode_row(data + QIHSE_FILE_HEADER_SIZE + (i * QIHSE_INDEX_ROW_DISK_SIZE),
                              rows + i);
         }
-        if (!qihse_validate_index_rows(manifest, rows, row_count)) {
-            free(rows);
-            free(data);
-            return false;
-        }
+    }
+    /* Also validate zero-row sections: no label can cover orphan metadata. */
+    if (!qihse_validate_index_rows(manifest, rows, row_count)) {
+        free(rows);
+        free(data);
+        return false;
     }
 
     free(data);
@@ -675,6 +698,12 @@ static bool qihse_load_magnitude_optional_ctr(const qihse_container_t* ctr,
     return true;
 }
 
+static int qihse_idmap_key_compare(const void* a, const void* b) {
+    const qihse_idmap_entry_t* ea = (const qihse_idmap_entry_t*)a;
+    const qihse_idmap_entry_t* eb = (const qihse_idmap_entry_t*)b;
+    return ea->key < eb->key ? -1 : ea->key > eb->key;
+}
+
 static int qihse_idmap_compare(const void* a, const void* b) {
     const qihse_idmap_entry_t* ea = (const qihse_idmap_entry_t*)a;
     const qihse_idmap_entry_t* eb = (const qihse_idmap_entry_t*)b;
@@ -767,13 +796,253 @@ bool qihse_vector_store_build_idmap(const qihse_index_row_t* rows,
     return true;
 }
 
-bool qihse_vector_store_load(const char* db_path, qihse_vector_store_snapshot_t* out) {
+/* Authenticate in bounded chunks and authorize labels before allocating the
+ * complete WAL payload. The MAC pass has no payload-returning interface.
+ * On success valid_end is the end of the last complete mutation+commit pair.
+ * Any format or integrity failure after at least one fully validated record
+ * is a torn tail (ENODATA, quarantinable on writable open, ignorable on
+ * read-only open); the same failure as the FIRST record keeps its specific
+ * errno (ENOTSUP legacy bytes, EBADMSG bad MAC). EACCES is never recovered. */
+static bool qihse_vector_store_wal_stream_preflight(const qihse_container_t* ctr,
+                                                     qihse_user_t* user,
+                                                     const uint8_t binding[16],
+                                                     uint64_t length,
+                                                     uint64_t* valid_end) {
+    const qihse_ctr_section_t* sec = qihse_ctr_find_section(ctr, QIHSE_CTR_SEC_WAL);
+    uint64_t pos = 0u, last = UINT64_MAX;
+    uint64_t pending = UINT64_MAX, pending_crc = 0u, pending_generation = 0u;
+    bool stale = false, seen_record = false;
+    *valid_end = 0u;
+    if (!sec || length != sec->length) { errno = EINVAL; return false; }
+    while (pos < length) {
+        uint8_t header[64], mac[48], fixed[32], label_bytes[4], commit[16];
+        if (length - pos < sizeof(header)) {
+            errno = seen_record ? ENODATA : EBADMSG; return false;
+        }
+        if (pread(ctr->fd, header, sizeof(header), (off_t)(sec->offset + pos)) !=
+            (ssize_t)sizeof(header)) { errno = EIO; return false; }
+        if (memcmp(header, "QHWAL02", 7u) != 0 ||
+            qihse_le_read_u32(header + 8u) != 2u) {
+            errno = seen_record ? ENODATA : ENOTSUP; return false;
+        }
+        /* A record bound to an earlier manifest is stale; the whole chain must
+         * stay stale (no mixed bindings) and still carry the keyed MAC. */
+        bool bound = memcmp(header + 48u, binding, 16u) == 0;
+        if (stale && bound) {
+            errno = seen_record ? ENODATA : ENOTSUP; return false;
+        }
+        if (!bound) stale = true;
+        uint64_t n = qihse_le_read_u64(header + 24u);
+        uint32_t type = qihse_le_read_u32(header + 12u);
+        uint64_t generation = qihse_le_read_u64(header + 16u);
+        uint64_t crc = qihse_le_read_u64(header + 32u);
+        if (qihse_le_read_u64(header + 40u) != last) {
+            errno = seen_record ? ENODATA : ENOTSUP; return false;
+        }
+        if (n > UINT64_MAX - 112u || n + 112u > length - pos) {
+            /* Complete header, truncated body: torn tail, quarantinable. */
+            errno = seen_record ? ENODATA : EBADMSG; return false;
+        }
+        uint64_t record_at = sec->offset + pos;
+        if (record_at > INT64_MAX || n + 112u > (uint64_t)INT64_MAX - record_at ||
+            pread(ctr->fd, mac, sizeof(mac), (off_t)(record_at + 64u + n)) !=
+                (ssize_t)sizeof(mac)) { errno = EIO; return false; }
+        if (!qihse_ctr_wal_record_verify_at(ctr, record_at, 64u + n, mac)) {
+            errno = seen_record ? ENODATA : EBADMSG; return false;
+        }
+        if (type == 2u) {
+            if (pending == UINT64_MAX || n != 16u ||
+                pread(ctr->fd, commit, sizeof(commit), (off_t)(record_at + 64u)) !=
+                    (ssize_t)sizeof(commit) ||
+                qihse_le_read_u64(commit) != pending ||
+                qihse_le_read_u64(commit + 8u) != pending_crc ||
+                generation != pending_generation) {
+                errno = seen_record ? ENODATA : EBADMSG; return false;
+            }
+            *valid_end = pos + n + 112u;
+            pending = UINT64_MAX;
+        } else {
+            if (pending != UINT64_MAX || type < 1u || type > 5u ||
+                n < sizeof(fixed) ||
+                pread(ctr->fd, fixed, sizeof(fixed), (off_t)(record_at + 64u)) !=
+                    (ssize_t)sizeof(fixed)) {
+                errno = seen_record ? ENODATA : ENOTSUP; return false;
+            }
+            uint64_t count = qihse_le_read_u64(fixed);
+            if (count == 0u || count > (n - sizeof(fixed)) / 20u) {
+                errno = seen_record ? ENODATA : EBADMSG; return false;
+            }
+            for (uint64_t i = 0u; i < count; ++i) {
+                if (pread(ctr->fd, label_bytes, sizeof(label_bytes),
+                          (off_t)(record_at + 64u + sizeof(fixed) + i * 4u)) !=
+                    (ssize_t)sizeof(label_bytes)) { errno = EIO; return false; }
+                uint32_t label = qihse_le_read_u32(label_bytes);
+                uint16_t classification = (uint16_t)(label >> 16);
+                uint16_t sci = (uint16_t)label;
+                if (classification > 4u ||
+                    (sci & ~(uint16_t)(QIHSE_SCI_SI | QIHSE_SCI_TK |
+                                         QIHSE_SCI_HCS | QIHSE_SCI_G)) ||
+                    !qihse_auth_can_access(user, classification, sci)) {
+                    errno = EACCES; return false;
+                }
+            }
+            pending = pos;
+            pending_crc = crc;
+            pending_generation = generation;
+        }
+        seen_record = true;
+        last = pos;
+        pos += n + 112u;
+    }
+    if (pending != UINT64_MAX) { errno = EBADMSG; return false; }
+    if (stale) { errno = ESTALE; return false; } /* Complete but stale: never replay. */
+    return true;
+}
+
+/* WAL v2: 64-byte header, payload, 48-byte independently keyed MAC.
+ * Bytes 48..63 bind each record to the incumbent manifest section MAC;
+ * each vector payload starts with four classification/SCI label bytes per ID. */
+static bool qihse_vector_store_wal_preflight_ctr(const qihse_container_t* ctr,
+                                                  qihse_user_t* user,
+                                                  uint64_t* valid_end) {
+    uint8_t* data = NULL;
+    size_t size = 0u, pos = 0u;
+    uint64_t last = UINT64_MAX, pending = UINT64_MAX, pending_crc = 0u;
+    uint64_t pending_generation = 0u;
+    qihse_vector_store_manifest_t manifest;
+    qihse_index_row_t* rows = NULL;
+    size_t row_count = 0u;
+    uint8_t binding[16] = {0};
+    bool active = false, ok = false;
+    uint32_t tenant = QIHSE_TENANT_INVALID;
+    *valid_end = 0u;
+    qihse_auth_user_active_and_tenant(user, &active, &tenant);
+    if (!active || tenant != QIHSE_TENANT_SYSTEM) { errno = EACCES; return false; }
+    uint64_t length = qihse_ctr_section_length(ctr, QIHSE_CTR_SEC_WAL);
+    if (length == 0u) return true;
+    const qihse_ctr_section_t* section = qihse_ctr_find_section(ctr, QIHSE_CTR_SEC_MANIFEST);
+    if (!section || !qihse_load_manifest_ctr(ctr, &manifest) ||
+        !qihse_load_index_ctr(ctr, &manifest, &rows, &row_count)) {
+        errno = ENOTSUP; goto done;
+    }
+    for (size_t i = 0u; i < row_count; ++i) {
+        if (!(rows[i].row_flags & QIHSE_ROW_F_LABELLED) ||
+            !qihse_auth_can_access(user, rows[i].classification,
+                                   rows[i].sci_compartment)) {
+            errno = EACCES; goto done;
+        }
+    }
+    memcpy(binding, section->hmac_sha384, sizeof(binding));
+    if (!qihse_vector_store_wal_stream_preflight(ctr, user, binding, length,
+                                                 valid_end)) goto done;
+    if (!qihse_ctr_read_section_alloc(ctr, QIHSE_CTR_SEC_WAL, &data, &size) ||
+        length != (uint64_t)size) { errno = EIO; goto done; }
+    while (pos < size) {
+        const size_t start = pos;
+        if (size - pos < 64u) {
+            errno = size - pos >= 8u && memcmp(data + pos, "QHWAL01", 7u) == 0
+                    ? ENOTSUP : EBADMSG;
+            goto done; /* No unauthenticated tail may be discarded. */
+        }
+        const uint8_t* header = data + pos;
+        if (memcmp(header, "QHWAL02", 7u) != 0 ||
+            qihse_le_read_u32(header + 8u) != 2u ||
+            memcmp(header + 48u, binding, sizeof(binding)) != 0 ||
+            qihse_le_read_u64(header + 40u) != last) {
+            errno = ENOTSUP; goto done;
+        }
+        uint32_t type = qihse_le_read_u32(header + 12u);
+        uint64_t generation = qihse_le_read_u64(header + 16u);
+        uint64_t n = qihse_le_read_u64(header + 24u);
+        uint64_t crc = qihse_le_read_u64(header + 32u);
+        if (n > SIZE_MAX || n > UINT64_MAX - 48u ||
+            (uint64_t)(size - pos - 64u) < n + 48u) {
+            errno = EBADMSG;
+            goto done; /* Preserve incomplete records, including torn tails. */
+        }
+        size_t payload_size = (size_t)n;
+        const uint8_t* payload = header + 64u;
+        uint8_t mac[48];
+        if (!qihse_ctr_wal_record_mac(header, 64u + payload_size, mac) ||
+            CRYPTO_memcmp(mac, payload + payload_size, sizeof(mac)) != 0 ||
+            qihse_fnv1a64(payload, payload_size) != crc) {
+            errno = EBADMSG; goto done;
+        }
+        if (type == 2u) {
+            if (pending == UINT64_MAX || payload_size != 16u ||
+                qihse_le_read_u64(payload) != pending ||
+                qihse_le_read_u64(payload + 8u) != pending_crc ||
+                generation != pending_generation) {
+                errno = EBADMSG; goto done;
+            }
+            pending = UINT64_MAX;
+            *valid_end = (uint64_t)(start + 64u + payload_size + 48u);
+        } else if (type >= 1u && type <= 5u && type != 2u && pending == UINT64_MAX) {
+            if (payload_size < 32u) { errno = EBADMSG; goto done; }
+            uint64_t count = qihse_le_read_u64(payload);
+            if (count == 0u || count > (payload_size - 32u) / 12u) {
+                errno = EBADMSG; goto done;
+            }
+            size_t labels = 32u;
+            for (size_t i = 0u; i < (size_t)count; ++i) {
+                uint32_t label = qihse_le_read_u32(payload + labels + i * 4u);
+                uint16_t classification = (uint16_t)(label >> 16);
+                uint16_t sci = (uint16_t)label;
+                if (classification > 4u ||
+                    (sci & ~(uint16_t)(QIHSE_SCI_SI | QIHSE_SCI_TK |
+                                         QIHSE_SCI_HCS | QIHSE_SCI_G)) ||
+                    !qihse_auth_can_access(user, classification, sci)) {
+                    errno = EACCES; goto done;
+                }
+            }
+            pending = (uint64_t)start;
+            pending_crc = crc;
+            pending_generation = generation;
+        } else { errno = ENOTSUP; goto done; }
+        last = start;
+        pos = start + 64u + payload_size + 48u;
+    }
+    if (pending != UINT64_MAX) { errno = EBADMSG; goto done; }
+    ok = true;
+done:
+    free(rows);
+    free(data);
+    return ok;
+}
+
+bool qihse_vector_store_wal_preflight_user(const char* db_path, qihse_user_t* user,
+                                           uint64_t* valid_end) {
+    qihse_container_t ctr;
+    bool active = false;
+    uint32_t tenant = QIHSE_TENANT_INVALID;
+    qihse_auth_user_active_and_tenant(user, &active, &tenant);
+    if (!active || tenant != QIHSE_TENANT_SYSTEM) { errno = EACCES; return false; }
+    if (!db_path || !valid_end) { errno = EINVAL; return false; }
+    if (!qihse_ctr_open_read(db_path, &ctr)) return false;
+    bool ok = qihse_vector_store_wal_preflight_ctr(&ctr, user, valid_end);
+    int saved = errno;
+    qihse_ctr_close(&ctr);
+    if (!ok) errno = saved;
+    return ok;
+}
+
+bool qihse_vector_store_load_user(const char* db_path, qihse_user_t* user,
+                                  qihse_vector_store_snapshot_t* out) {
     qihse_container_t ctr;
     qihse_vector_store_snapshot_t snapshot;
     bool ok = false;
+    bool active = false;
+    uint32_t tenant = QIHSE_TENANT_INVALID;
 
     if (!db_path || !out) {
         errno = EINVAL;
+        return false;
+    }
+    /* The index has no tenant field. Until the format carries tenant labels,
+     * loading a whole snapshot is restricted to a live system principal. */
+    qihse_auth_user_active_and_tenant(user, &active, &tenant);
+    if (!active || tenant != QIHSE_TENANT_SYSTEM) {
+        errno = EACCES;
         return false;
     }
     memset(&snapshot, 0, sizeof(snapshot));
@@ -790,6 +1059,30 @@ bool qihse_vector_store_load(const char* db_path, qihse_vector_store_snapshot_t*
     if (!qihse_load_index_ctr(&ctr, &snapshot.manifest,
                               &snapshot.rows, &snapshot.row_count)) {
         printf("[DEBUG] qihse_load_index_ctr failed\n");
+        goto done;
+    }
+
+    /* Every row, including tombstones, is backed by the shared payload
+     * sections. Deny before any vector, metadata, or sidecar is read. */
+    for (size_t i = 0u; i < snapshot.row_count; ++i) {
+        if ((snapshot.rows[i].row_flags & QIHSE_ROW_F_LABELLED) == 0u) {
+            errno = EINVAL;
+            goto done;
+        }
+        if ((snapshot.rows[i].sci_compartment &
+             ~(uint16_t)(QIHSE_SCI_SI | QIHSE_SCI_TK | QIHSE_SCI_HCS | QIHSE_SCI_G)) != 0u) {
+            errno = EINVAL;
+            goto done;
+        }
+        if (!qihse_auth_can_access(user, snapshot.rows[i].classification,
+                                   snapshot.rows[i].sci_compartment)) {
+            errno = EACCES;
+            goto done;
+        }
+    }
+    qihse_auth_user_active_and_tenant(user, &active, &tenant);
+    if (!active || tenant != QIHSE_TENANT_SYSTEM) {
+        errno = EACCES;
         goto done;
     }
 
@@ -867,7 +1160,443 @@ done:
     return ok;
 }
 
-bool qihse_vector_store_flush(const char* db_path, const qihse_vector_store_flush_t* in) {
+bool qihse_vector_store_load(const char* db_path, qihse_vector_store_snapshot_t* out) {
+    (void)db_path;
+    (void)out;
+    errno = EACCES;
+    return false;
+}
+
+static bool qihse_vector_store_preflight_write(qihse_user_t* user,
+                                               const qihse_vector_store_flush_t* in) {
+    bool active = false;
+    uint32_t tenant = QIHSE_TENANT_INVALID;
+    qihse_vector_store_manifest_t manifest = {0};
+
+    qihse_auth_user_active_and_tenant(user, &active, &tenant);
+    if (!active || tenant != QIHSE_TENANT_SYSTEM) {
+        errno = EACCES;
+        return false;
+    }
+    manifest.format_version = QIHSE_FORMAT_VERSION;
+    manifest.encoding_id = QIHSE_VSTORE_ENCODING_FLOAT32;
+    manifest.encoding_version = QIHSE_VSTORE_ENCODING_VERSION;
+    manifest.vector_dims = in->vector_dims;
+    manifest.row_count = (uint64_t)in->row_count;
+    manifest.vector_bytes = (uint64_t)in->vector_bytes;
+    manifest.metadata_bytes = (uint64_t)in->metadata_bytes;
+    manifest.commit_generation = in->commit_generation;
+    if (!qihse_validate_manifest(&manifest) ||
+        !qihse_validate_index_rows(&manifest, in->rows, in->row_count) ||
+        (in->row_count == 0u && in->explicit_edges_bytes != 0u) ||
+        (in->explicit_edges_bytes != 0u &&
+         !qihse_vector_store_edges_check(
+             (const uint8_t*)in->explicit_edges, in->explicit_edges_bytes,
+             in->commit_generation, in->rows, in->row_count, user))) {
+        if (in->row_count == 0u && in->explicit_edges_bytes != 0u) errno = EINVAL;
+        return false;
+    }
+    for (size_t i = 0u; i < in->row_count; ++i) {
+        const qihse_index_row_t* row = &in->rows[i];
+        if ((row->row_flags & QIHSE_ROW_F_LABELLED) == 0u ||
+            (row->sci_compartment &
+             ~(uint16_t)(QIHSE_SCI_SI | QIHSE_SCI_TK | QIHSE_SCI_HCS | QIHSE_SCI_G)) != 0u) {
+            errno = EINVAL;
+            return false;
+        }
+        if (!qihse_auth_can_access(user, row->classification, row->sci_compartment)) {
+            errno = EACCES;
+            return false;
+        }
+    }
+    qihse_auth_user_active_and_tenant(user, &active, &tenant);
+    if (!active || tenant != QIHSE_TENANT_SYSTEM) {
+        errno = EACCES;
+        return false;
+    }
+    return true;
+}
+
+/* Verify the incumbent payload without allocating a second full vector image.
+ * A bad CRC or HMAC is unknown content, not authority to overwrite it. */
+static bool qihse_vector_store_payload_intact(const qihse_container_t* ctr,
+                                              uint16_t section_id, uint64_t size,
+                                              uint64_t checksum) {
+    uint8_t byte, chunk[4096];
+    uint64_t fnv = qihse_fnv1a64_init();
+    uint32_t crc = 0u;
+    bool crc_mode = (checksum >> 32) == 0xC32C0000u;
+    const qihse_ctr_section_t* sec = qihse_ctr_find_section(ctr, section_id);
+    if (size == 0u) return true;
+    if (!sec || sec->length != size ||
+        !qihse_ctr_read_section_at(ctr, section_id, &byte, 1u, 0u)) return false;
+    if (crc_mode && !qihse_crc32c_available()) { errno = ENOTSUP; return false; }
+    for (uint64_t offset = 0u; offset < size;) {
+        size_t n = size - offset > sizeof(chunk) ? sizeof(chunk) : (size_t)(size - offset);
+        size_t read_count = 0u;
+        while (read_count < n) {
+            ssize_t got = pread(ctr->fd, chunk + read_count, n - read_count,
+                                (off_t)(sec->offset + offset + read_count));
+            if (got < 0 && errno == EINTR) continue;
+            if (got <= 0) { if (got == 0) errno = EIO; return false; }
+            read_count += (size_t)got;
+        }
+        if (crc_mode) {
+            uint32_t part = qihse_crc32c(chunk, n);
+            crc = offset == 0u ? part : qihse_crc32c_combine(crc, part, n);
+        } else {
+            fnv = qihse_fnv1a64_update(fnv, chunk, n);
+        }
+        offset += n;
+    }
+    if ((crc_mode ? (((uint64_t)0xC32C0000u << 32) | crc) : fnv) != checksum) {
+        errno = ENOTSUP;
+        return false;
+    }
+    return true;
+}
+
+/* Verify an EDGES payload against verified labelled index rows: strict
+ * structure, FNV, generation, full byte coverage, and every edge endpoint
+ * must reference a live row the user can access. Used for both the incumbent
+ * section and the replacement buffer; the 72-byte empty header also passes. */
+#define QIHSE_VSTORE_EDGE_HEADER_SIZE 72u
+#define QIHSE_VSTORE_EDGE_SOURCE_SIZE 24u
+#define QIHSE_VSTORE_EDGE_RECORD_SIZE 40u
+#define QIHSE_VSTORE_EDGE_TYPE_MAX    31u
+static bool qihse_vector_store_edges_check(const uint8_t* data, size_t size,
+                                           uint64_t generation,
+                                           const qihse_index_row_t* rows,
+                                           size_t row_count,
+                                           qihse_user_t* user) {
+    qihse_idmap_entry_t* idmap = NULL;
+    size_t idmap_count = 0u;
+    uint64_t source_count, edge_count, source_offset, record_offset, data_offset;
+    uint64_t expected_first = 0u, prev_from_id = 0u;
+    bool ok = false;
+
+    if (size == 0u) return true;
+    if (size < QIHSE_VSTORE_EDGE_HEADER_SIZE ||
+        memcmp(data, "QIHSEEDG", 8u) != 0 ||
+        qihse_le_read_u32(data + 8u) != 1u ||
+        qihse_le_read_u32(data + 12u) != QIHSE_VSTORE_EDGE_HEADER_SIZE ||
+        qihse_le_read_u64(data + 16u) != generation ||
+        qihse_fnv1a64(data + QIHSE_VSTORE_EDGE_HEADER_SIZE,
+                      size - QIHSE_VSTORE_EDGE_HEADER_SIZE) !=
+            qihse_le_read_u64(data + 64u)) {
+        errno = ENOTSUP;
+        return false;
+    }
+    source_count = qihse_le_read_u64(data + 24u);
+    edge_count = qihse_le_read_u64(data + 32u);
+    source_offset = qihse_le_read_u64(data + 40u);
+    record_offset = qihse_le_read_u64(data + 48u);
+    data_offset = qihse_le_read_u64(data + 56u);
+    if (source_count > SIZE_MAX || edge_count > SIZE_MAX ||
+        source_offset != QIHSE_VSTORE_EDGE_HEADER_SIZE ||
+        source_count > ((uint64_t)size - source_offset) / QIHSE_VSTORE_EDGE_SOURCE_SIZE ||
+        record_offset != source_offset + source_count * QIHSE_VSTORE_EDGE_SOURCE_SIZE ||
+        edge_count > ((uint64_t)size - record_offset) / QIHSE_VSTORE_EDGE_RECORD_SIZE ||
+        data_offset != record_offset + edge_count * QIHSE_VSTORE_EDGE_RECORD_SIZE ||
+        data_offset > size) {
+        errno = ENOTSUP; /* Orphan or unmapped bytes have no endpoint label. */
+        return false;
+    }
+    if (!qihse_vector_store_build_idmap(rows, row_count, &idmap, &idmap_count))
+        return false;
+    for (uint64_t i = 0u; i < source_count; ++i) {
+        const uint8_t* source = data + source_offset + i * QIHSE_VSTORE_EDGE_SOURCE_SIZE;
+        uint64_t from_id = qihse_le_read_u64(source + 0u);
+        uint64_t first = qihse_le_read_u64(source + 8u);
+        uint64_t count = qihse_le_read_u64(source + 16u);
+        if (count == 0u || first != expected_first || first > edge_count ||
+            count > edge_count - first ||
+            (i != 0u && from_id <= prev_from_id)) {
+            errno = ENOTSUP;
+            goto done;
+        }
+        prev_from_id = from_id;
+        expected_first = first + count;
+        for (uint64_t j = first; j < first + count; ++j) {
+            const uint8_t* record = data + record_offset + j * QIHSE_VSTORE_EDGE_RECORD_SIZE;
+            uint64_t to_id = qihse_le_read_u64(record + 0u);
+            uint64_t type_off = qihse_le_read_u64(record + 8u);
+            uint32_t type_len = qihse_le_read_u32(record + 16u);
+            uint64_t meta_off = qihse_le_read_u64(record + 24u);
+            uint64_t meta_len = qihse_le_read_u64(record + 32u);
+            if (type_len == 0u || type_len > QIHSE_VSTORE_EDGE_TYPE_MAX ||
+                type_off < data_offset || type_off > size ||
+                type_len > (uint64_t)size - type_off ||
+                meta_off < data_offset || meta_off > size ||
+                meta_len > (uint64_t)size - meta_off || meta_len > SIZE_MAX) {
+                errno = ENOTSUP;
+                goto done;
+            }
+            /* Both endpoints must be live rows the principal can access. */
+            qihse_idmap_entry_t key_from = {qihse_u64_to_sortable_i64(from_id), 0u};
+            qihse_idmap_entry_t key_to = {qihse_u64_to_sortable_i64(to_id), 0u};
+            qihse_idmap_entry_t* hit_from = (qihse_idmap_entry_t*)bsearch(
+                &key_from, idmap, idmap_count, sizeof(*idmap), qihse_idmap_key_compare);
+            qihse_idmap_entry_t* hit_to = (qihse_idmap_entry_t*)bsearch(
+                &key_to, idmap, idmap_count, sizeof(*idmap), qihse_idmap_key_compare);
+            if (!hit_from || !hit_to) {
+                errno = ENOTSUP; goto done;
+            }
+            const qihse_index_row_t* row_from = &rows[hit_from->row_index];
+            const qihse_index_row_t* row_to = &rows[hit_to->row_index];
+            if (!qihse_auth_can_access(user, row_from->classification,
+                                       row_from->sci_compartment) ||
+                !qihse_auth_can_access(user, row_to->classification,
+                                       row_to->sci_compartment)) {
+                errno = EACCES;
+                goto done;
+            }
+        }
+    }
+    if (expected_first != edge_count ||
+        ((edge_count == 0u) != (source_count == 0u))) {
+        errno = ENOTSUP;
+        goto done;
+    }
+    ok = true;
+done:
+    free(idmap);
+    return ok;
+}
+
+static bool qihse_vector_store_edges_intact(const qihse_container_t* ctr,
+                                            const qihse_vector_store_manifest_t* manifest,
+                                            const qihse_index_row_t* rows,
+                                            size_t row_count,
+                                            qihse_user_t* user) {
+    uint8_t* data = NULL;
+    size_t size = 0u;
+    bool ok;
+    if (!qihse_ctr_section_length(ctr, QIHSE_CTR_SEC_EDGES)) return true;
+    if (!qihse_ctr_read_section_alloc(ctr, QIHSE_CTR_SEC_EDGES, &data, &size)) {
+        errno = ENOTSUP;
+        return false;
+    }
+    ok = qihse_vector_store_edges_check(data, size, manifest->commit_generation,
+                                        rows, row_count, user);
+    free(data);
+    return ok;
+}
+
+/* Public gate for a file-backed handle about to materialize persisted edge
+ * sidecars: the manifest and index are verified first, then every edge
+ * endpoint must reference a live labelled row the principal can access. */
+bool qihse_vector_store_edges_authorized(const char* db_path, qihse_user_t* user) {
+    qihse_container_t ctr;
+    qihse_vector_store_manifest_t manifest;
+    qihse_index_row_t* rows = NULL;
+    size_t row_count = 0u;
+    bool active = false, ok = false;
+    uint32_t tenant = QIHSE_TENANT_INVALID;
+
+    if (!db_path || !user) { errno = EINVAL; return false; }
+    qihse_auth_user_active_and_tenant(user, &active, &tenant);
+    if (!active || tenant != QIHSE_TENANT_SYSTEM) { errno = EACCES; return false; }
+    if (!qihse_ctr_open_read(db_path, &ctr)) return false;
+    if (!qihse_ctr_find_section(&ctr, QIHSE_CTR_SEC_EDGES)) {
+        qihse_ctr_close(&ctr);
+        return true;
+    }
+    if (!qihse_load_manifest_ctr(&ctr, &manifest) ||
+        !qihse_load_index_ctr(&ctr, &manifest, &rows, &row_count)) {
+        int saved = errno ? errno : ENOTSUP;
+        qihse_ctr_close(&ctr);
+        errno = saved;
+        return false;
+    }
+    ok = qihse_vector_store_edges_intact(&ctr, &manifest, rows, row_count, user);
+    {
+        int saved = errno;
+        free(rows);
+        qihse_ctr_close(&ctr);
+        if (!ok) errno = saved;
+    }
+    return ok;
+}
+
+static bool qihse_vector_store_tier_intact(const qihse_container_t* ctr,
+                                            const qihse_vector_store_manifest_t* manifest) {
+    if (!qihse_ctr_section_length(ctr, QIHSE_CTR_SEC_TIER)) return true;
+    uint8_t* data = NULL;
+    size_t size = 0u;
+    uint64_t payload_size;
+    bool ok = false;
+    if (!qihse_checked_mul_u64(manifest->row_count,
+                                (uint64_t)(sizeof(uint64_t) + sizeof(int)),
+                                &payload_size) ||
+        payload_size > SIZE_MAX - 36u ||
+        !qihse_ctr_read_section_alloc(ctr, QIHSE_CTR_SEC_TIER, &data, &size))
+        goto done;
+    ok = size == 36u + (size_t)payload_size &&
+         memcmp(data, "QIHSEQTZ", 8u) == 0 &&
+         qihse_le_read_u32(data + 8u) == 1u &&
+         qihse_le_read_u64(data + 12u) == manifest->commit_generation &&
+         qihse_le_read_u64(data + 28u) == payload_size &&
+         qihse_le_read_u64(data + 20u) == qihse_fnv1a64(data + 36u, (size_t)payload_size);
+done:
+    free(data);
+    if (!ok) errno = ENOTSUP;
+    return ok;
+}
+
+/* Check the incumbent labels before opening a writer: replacement labels do not
+ * authorize deleting bytes in the existing image or an unlabelled WAL/sidecar. */
+static bool qihse_vector_store_incumbent(const char* path, qihse_user_t* user,
+                                         struct stat* stamp, bool* exists) {
+    qihse_container_t ctr;
+    qihse_vector_store_manifest_t manifest;
+    qihse_index_row_t* rows = NULL;
+    size_t count = 0u;
+    struct stat after;
+    bool ok = false, active = false;
+    uint32_t tenant = QIHSE_TENANT_INVALID;
+
+    *exists = false;
+    qihse_auth_user_active_and_tenant(user, &active, &tenant);
+    if (!active || tenant != QIHSE_TENANT_SYSTEM) { errno = EACCES; return false; }
+    if (!qihse_ctr_open_read(path, &ctr)) {
+        if (errno == ENOENT) return true;
+        if (errno != EACCES) errno = ENOTSUP;
+        return false;
+    }
+    *exists = true;
+    if (fstat(ctr.fd, stamp) != 0) goto done;
+    if (!S_ISREG(stamp->st_mode) || stamp->st_nlink != 1u ||
+        (stamp->st_mode & 0002) != 0) { errno = EACCES; goto done; }
+    if (qihse_ctr_section_length(&ctr, QIHSE_CTR_SEC_WAL) != 0u) {
+        uint64_t valid_wal_end = 0u;
+        if (!qihse_vector_store_wal_preflight_ctr(&ctr, user, &valid_wal_end))
+            goto done;
+        if (valid_wal_end != qihse_ctr_section_length(&ctr, QIHSE_CTR_SEC_WAL)) {
+            errno = ENOTSUP; /* Cannot erase an incomplete incumbent WAL. */
+            goto done;
+        }
+    }
+    if (ctr.section_count == 1u &&
+        ctr.sections[0].section_id == QIHSE_CTR_SEC_WAL &&
+        stamp->st_size == (off_t)QIHSE_CTR_PAYLOAD_BASE) {
+        ok = true; /* Initialized but no incumbent payload. */
+        goto done;
+    }
+    uint64_t covered = 0u;
+    for (uint32_t i = 0u; i < ctr.section_count; ++i) {
+        const qihse_ctr_section_t* sec = &ctr.sections[i];
+        covered += sec->length; /* Container table validates bounded, disjoint extents. */
+        if (sec->length == 0u) continue;
+        switch (sec->section_id) {
+        case QIHSE_CTR_SEC_WAL: case QIHSE_CTR_SEC_MANIFEST: case QIHSE_CTR_SEC_INDEX:
+        case QIHSE_CTR_SEC_IDMAP: case QIHSE_CTR_SEC_VECTORS:
+        case QIHSE_CTR_SEC_METADATA: case QIHSE_CTR_SEC_TRINARY:
+        case QIHSE_CTR_SEC_MAGNITUDE: case QIHSE_CTR_SEC_EDGES:
+        case QIHSE_CTR_SEC_TIER: break;
+        default: errno = ENOTSUP; goto done;
+        }
+    }
+    if (covered != (uint64_t)stamp->st_size - QIHSE_CTR_PAYLOAD_BASE) {
+        errno = ENOTSUP; /* Unmapped file bytes have no security label. */
+        goto done;
+    }
+    if (!qihse_load_manifest_ctr(&ctr, &manifest) ||
+        !qihse_load_index_ctr(&ctr, &manifest, &rows, &count) ||
+        qihse_ctr_section_length(&ctr, QIHSE_CTR_SEC_VECTORS) != manifest.vector_bytes ||
+        qihse_ctr_section_length(&ctr, QIHSE_CTR_SEC_METADATA) != manifest.metadata_bytes ||
+        (count == 0u && manifest.metadata_bytes != 0u)) {
+        errno = ENOTSUP;
+        goto done;
+    }
+    for (size_t i = 0u; i < count; ++i) {
+        if ((rows[i].row_flags & QIHSE_ROW_F_LABELLED) == 0u ||
+            (rows[i].sci_compartment &
+             ~(uint16_t)(QIHSE_SCI_SI | QIHSE_SCI_TK | QIHSE_SCI_HCS | QIHSE_SCI_G))) {
+            errno = ENOTSUP;
+            goto done;
+        }
+        if (!qihse_auth_can_access(user, rows[i].classification,
+                                   rows[i].sci_compartment)) {
+            errno = EACCES;
+            goto done;
+        }
+    }
+    qihse_auth_user_active_and_tenant(user, &active, &tenant);
+    if (!active || tenant != QIHSE_TENANT_SYSTEM) { errno = EACCES; goto done; }
+    if (!qihse_vector_store_edges_intact(&ctr, &manifest, rows, count, user) ||
+        !qihse_vector_store_tier_intact(&ctr, &manifest) ||
+        !qihse_vector_store_payload_intact(&ctr, QIHSE_CTR_SEC_VECTORS,
+                                           manifest.vector_bytes, manifest.vector_crc64) ||
+        !qihse_vector_store_payload_intact(&ctr, QIHSE_CTR_SEC_METADATA,
+                                           manifest.metadata_bytes, manifest.metadata_crc64)) {
+        errno = ENOTSUP;
+        goto done;
+    }
+    /* Derived sidecars (IDMAP, TRINARY, MAGNITUDE) carry no labels of their
+     * own and are rebuilt deterministically from the verified labelled rows;
+     * a corrupt incumbent sidecar does not authorize or block its replacement,
+     * and the flush below writes freshly built, checksummed sections. */
+    if (fstat(ctr.fd, &after) != 0) goto done;
+    if (after.st_dev != stamp->st_dev || after.st_ino != stamp->st_ino ||
+        after.st_size != stamp->st_size ||
+        after.st_ctim.tv_sec != stamp->st_ctim.tv_sec ||
+        after.st_ctim.tv_nsec != stamp->st_ctim.tv_nsec ||
+        after.st_mtim.tv_sec != stamp->st_mtim.tv_sec ||
+        after.st_mtim.tv_nsec != stamp->st_mtim.tv_nsec) {
+        errno = ESTALE;
+        goto done;
+    }
+    ok = true;
+done:
+    {
+        int saved = errno;
+        free(rows);
+        qihse_ctr_close(&ctr);
+        if (!ok) errno = saved;
+    }
+    return ok;
+}
+
+static bool qihse_vector_store_same_inode(const char* path, int fd,
+                                          const struct stat* stamp) {
+    struct stat held, current;
+    if (fstat(fd, &held) != 0 || stat(path, &current) != 0 ||
+        held.st_dev != stamp->st_dev || held.st_ino != stamp->st_ino ||
+        current.st_dev != held.st_dev || current.st_ino != held.st_ino) {
+        errno = ESTALE;
+        return false;
+    }
+    return true;
+}
+
+static bool qihse_vector_store_same_file(const char* path, int fd,
+                                         const struct stat* stamp) {
+    struct stat held, current;
+    if (fstat(fd, &held) != 0 || stat(path, &current) != 0) {
+        errno = ESTALE;
+        return false;
+    }
+    if (held.st_dev != stamp->st_dev || held.st_ino != stamp->st_ino ||
+        current.st_dev != held.st_dev || current.st_ino != held.st_ino ||
+        held.st_size != stamp->st_size ||
+        held.st_ctim.tv_sec != stamp->st_ctim.tv_sec ||
+        held.st_ctim.tv_nsec != stamp->st_ctim.tv_nsec ||
+        held.st_mtim.tv_sec != stamp->st_mtim.tv_sec ||
+        held.st_mtim.tv_nsec != stamp->st_mtim.tv_nsec ||
+        current.st_size != held.st_size ||
+        current.st_ctim.tv_sec != held.st_ctim.tv_sec ||
+        current.st_ctim.tv_nsec != held.st_ctim.tv_nsec ||
+        current.st_mtim.tv_sec != held.st_mtim.tv_sec ||
+        current.st_mtim.tv_nsec != held.st_mtim.tv_nsec) {
+        errno = ESTALE;
+        return false;
+    }
+    return true;
+}
+
+bool qihse_vector_store_flush_user(const char* db_path, qihse_user_t* user,
+                                   const qihse_vector_store_flush_t* in) {
     qihse_container_t ctr;
     bool ctr_open = false;
     qihse_vector_store_manifest_t manifest;
@@ -882,6 +1611,8 @@ bool qihse_vector_store_flush(const char* db_path, const qihse_vector_store_flus
     uint64_t index_crc64 = 0u;
     uint64_t idmap_crc64 = 0u;
     bool ok = false;
+    bool incumbent_exists = false;
+    struct stat incumbent_stamp;
 
     if (!db_path || !in ||
         (!in->rows && in->row_count != 0u) ||
@@ -892,6 +1623,9 @@ bool qihse_vector_store_flush(const char* db_path, const qihse_vector_store_flus
         (!in->magnitude && in->magnitude_bytes != 0u) ||
         (!in->explicit_edges && in->explicit_edges_bytes != 0u)) {
         errno = EINVAL;
+        return false;
+    }
+    if (!qihse_vector_store_preflight_write(user, in)) {
         return false;
     }
     if (in->trinary_bytes != 0u &&
@@ -923,11 +1657,35 @@ bool qihse_vector_store_flush(const char* db_path, const qihse_vector_store_flus
         }
     }
 
-    /* Open (or create) the container and hold the write lock for the flush. */
-    if (!qihse_ctr_open_write(db_path, true, &ctr)) {
+    /* Read-only incumbent authorization must precede opening the writer:
+     * create=true can repair a short malformed existing file in place. */
+    if (!qihse_vector_store_incumbent(db_path, user, &incumbent_stamp,
+                                      &incumbent_exists)) {
+        return false;
+    }
+    if (!incumbent_exists) {
+        int fd = open(db_path, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0600);
+        if (fd < 0) {
+            if (errno == EEXIST) errno = ESTALE;
+            return false;
+        }
+        if (fstat(fd, &incumbent_stamp) != 0) {
+            int saved = errno;
+            close(fd);
+            errno = saved;
+            return false;
+        }
+        close(fd);
+    }
+    if (!qihse_ctr_open_write(db_path, false, &ctr)) {
         return false;
     }
     ctr_open = true;
+    if (incumbent_exists ?
+        !qihse_vector_store_same_file(db_path, ctr.fd, &incumbent_stamp) :
+        !qihse_vector_store_same_inode(db_path, ctr.fd, &incumbent_stamp)) {
+        goto done;
+    }
 
     if (in->idmap) {
         idmap = in->idmap;
@@ -995,7 +1753,7 @@ bool qihse_vector_store_flush(const char* db_path, const qihse_vector_store_flus
     {
         /* Build the section buffer list for the atomic container flush.
          * Order: MANIFEST last so a partial write can be detected on reopen. */
-        qihse_ctr_section_buf_t bufs[9];
+        qihse_ctr_section_buf_t bufs[11];
         size_t nb = 0u;
         bufs[nb].section_id = QIHSE_CTR_SEC_VECTORS;
         bufs[nb].data       = in->vectors;
@@ -1033,8 +1791,21 @@ bool qihse_vector_store_flush(const char* db_path, const qihse_vector_store_flus
         bufs[nb].data       = manifest_data;
         bufs[nb].size       = sizeof(manifest_data);
         nb++;
+        bufs[nb].section_id = QIHSE_CTR_SEC_WAL;
+        bufs[nb].data       = NULL;
+        bufs[nb].size       = 0u;
+        nb++;
+        bufs[nb].section_id = QIHSE_CTR_SEC_TIER;
+        bufs[nb].data       = NULL;
+        bufs[nb].size       = 0u;
+        nb++;
 
-        ok = qihse_ctr_flush(&ctr, bufs, nb);
+        if (qihse_vector_store_preflight_write(user, in) &&
+            (incumbent_exists ?
+             qihse_vector_store_same_file(db_path, ctr.fd, &incumbent_stamp) :
+             qihse_vector_store_same_inode(db_path, ctr.fd, &incumbent_stamp))) {
+            ok = qihse_ctr_flush(&ctr, bufs, nb);
+        }
     }
 
 done:
@@ -1045,6 +1816,13 @@ done:
         qihse_ctr_close(&ctr);
     }
     return ok;
+}
+
+bool qihse_vector_store_flush(const char* db_path, const qihse_vector_store_flush_t* in) {
+    (void)db_path;
+    (void)in;
+    errno = EACCES;
+    return false;
 }
 
 void qihse_vector_store_snapshot_free(qihse_vector_store_snapshot_t* snapshot) {

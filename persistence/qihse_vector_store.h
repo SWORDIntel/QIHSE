@@ -11,6 +11,7 @@
 #include <stddef.h>
 #include <stdint.h>
 #include <stdbool.h>
+#include "qihse_auth.h"
 
 #ifdef __cplusplus
 extern "C" {
@@ -18,6 +19,7 @@ extern "C" {
 
 #define QIHSE_ROW_F_LIVE      0x00000001u
 #define QIHSE_ROW_F_TOMBSTONE 0x00000002u
+#define QIHSE_ROW_F_LABELLED   0x00000004u
 
 #define QIHSE_VSTORE_ENCODING_FLOAT32 1u
 #define QIHSE_VSTORE_ENCODING_VERSION 1u
@@ -124,7 +126,30 @@ typedef struct qihse_vector_store_flush_s {
     size_t explicit_edges_bytes;
 } qihse_vector_store_flush_t;
 
+/* A whole-snapshot read requires a live system-tenant principal and access to
+ * every index row; tenant labels are not represented in this index format. */
+bool qihse_vector_store_load_user(const char* db_path, qihse_user_t* user,
+                                  qihse_vector_store_snapshot_t* out);
+/* Authenticate all WAL v2 records and their row labels before snapshot payload reads.
+ * On failure valid_end is the end of the last complete mutation+commit pair. */
+bool qihse_vector_store_wal_preflight_user(const char* db_path, qihse_user_t* user,
+                                           uint64_t* valid_end);
+/* Verify a persisted EDGES sidecar against the container's verified manifest
+ * and index rows: strict structure, FNV, generation, full byte coverage and
+ * every edge endpoint must reference a live labelled row the principal can
+ * access. No section -> true. */
+bool qihse_vector_store_edges_authorized(const char* db_path, qihse_user_t* user);
+/* Legacy context-free load is retained as an ABI symbol but always denies. */
 bool qihse_vector_store_load(const char* db_path, qihse_vector_store_snapshot_t* out);
+/* Whole-snapshot writes require a live system-tenant principal authorized for
+ * every explicitly labelled replacement AND incumbent row, with complete
+ * replacement payload coverage. Only complete authenticated WAL v2 may be
+ * retired atomically with the replacement; legacy/torn WAL, unlabelled sidecars,
+ * malformed incumbent content and stale inode replacements fail closed before
+ * publication (ENOTSUP/EACCES/ESTALE). */
+bool qihse_vector_store_flush_user(const char* db_path, qihse_user_t* user,
+                                   const qihse_vector_store_flush_t* in);
+/* Legacy context-free flush is retained as an ABI symbol but always denies. */
 bool qihse_vector_store_flush(const char* db_path, const qihse_vector_store_flush_t* in);
 void qihse_vector_store_snapshot_free(qihse_vector_store_snapshot_t* snapshot);
 

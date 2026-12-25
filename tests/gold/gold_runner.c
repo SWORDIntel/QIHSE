@@ -38,8 +38,10 @@
  *   2  --strict/GOLD_STRICT=1 and the verdict is not fully green (known
  *      defects, stale expectations, or coverage gaps)
  */
+#include <dirent.h>
 #include <errno.h>
 #include <fcntl.h>
+#include <limits.h>
 #include <signal.h>
 #include <stdarg.h>
 #include <stdbool.h>
@@ -90,6 +92,7 @@ typedef struct {
     char* match;       /* required failure substring (expect=known-fail) */
     char* ref;         /* relative reference path (known states) */
     char* bin;         /* relative binary path, used by the Makefile */
+    bool serial_only;  /* serial=1: daemon-spawning; never run concurrently */
     char** argv;
     size_t argc;
     char* command;     /* run= as written, for reporting */
@@ -457,6 +460,8 @@ static int parse_pack(const char* path, gold_pack_t* pack) {
             char* ref = token_get(tokens, ntok, "ref");
             char* bin = token_get(tokens, ntok, "bin");
             char* run = token_get(tokens, ntok, "run");
+            char* serial = token_get(tokens, ntok, "serial");
+            w.serial_only = serial && strcmp(serial, "1") == 0;
 
             if (!area_id || !expect || !run) {
                 pack_error(path, line_number,
@@ -694,10 +699,49 @@ static double monotonic_seconds(void) {
     return (double)ts.tv_sec + (double)ts.tv_nsec * 1e-9;
 }
 
-/* Run one workload.  Returns 0 when the process ran (status/exit_code set),
- * -1 when it could not be run at all. */
-static int run_workload(gold_workload_t* w, const char* capture_path,
-                        char** out_output) {
+static void remove_recursive(const char* path) {
+    /* Bounded cleanup for the runner's own .tmp capture and data dirs. */
+    struct stat st;
+    if (lstat(path, &st) != 0) return;
+    if (S_ISDIR(st.st_mode)) {
+        DIR* d = opendir(path);
+        if (!d) return;
+        struct dirent* e;
+        while ((e = readdir(d)) != NULL) {
+            if (strcmp(e->d_name, ".") == 0 || strcmp(e->d_name, "..") == 0)
+                continue;
+            char child[PATH_MAX];
+            if (snprintf(child, sizeof(child), "%s/%s", path, e->d_name) <
+                (int)sizeof(child))
+                remove_recursive(child);
+        }
+        closedir(d);
+        rmdir(path);
+    } else {
+        unlink(path);
+    }
+}
+
+/* Spawn one workload concurrently; finish_workload() collects it. */
+typedef struct gold_spawn_s {
+    pid_t pid;
+    int exec_fd;      /* read end of the exec-error pipe */
+    double start;
+    double end;       /* set at reap */
+    int status;       /* raw wait status */
+    bool reaped;
+    bool timed_out;
+} gold_spawn_t;
+
+static int spawn_workload(gold_workload_t* w, const char* capture_path,
+                          const char* data_dir, gold_spawn_t* sp,
+                          int port_base) {
+    sp->pid = -1;
+    sp->exec_fd = -1;
+    sp->reaped = true;
+    sp->timed_out = false;
+    sp->status = 0;
+    sp->end = 0;
     int cap_fd = open(capture_path, O_WRONLY | O_CREAT | O_TRUNC, 0600);
     if (cap_fd < 0) {
         w->status = GOLD_STATUS_ERROR;
@@ -714,9 +758,9 @@ static int run_workload(gold_workload_t* w, const char* capture_path,
     }
     fcntl(exec_pipe[1], F_SETFD, FD_CLOEXEC);
 
-    double start = monotonic_seconds();
-    pid_t pid = fork();
-    if (pid < 0) {
+    sp->start = monotonic_seconds();
+    sp->pid = fork();
+    if (sp->pid < 0) {
         close(cap_fd);
         close(exec_pipe[0]);
         close(exec_pipe[1]);
@@ -724,7 +768,7 @@ static int run_workload(gold_workload_t* w, const char* capture_path,
         w->detail = xstrdup("fork() failed");
         return -1;
     }
-    if (pid == 0) {
+    if (sp->pid == 0) {
         setpgid(0, 0);
         if (dup2(cap_fd, STDOUT_FILENO) < 0 || dup2(cap_fd, STDERR_FILENO) < 0)
             _exit(120);
@@ -733,6 +777,23 @@ static int run_workload(gold_workload_t* w, const char* capture_path,
         /* A nested make must not inherit this make's jobserver descriptors. */
         unsetenv("MAKEFLAGS");
         unsetenv("MFLAGS");
+        /* Each workload runs against its own empty data directory so
+         * concurrent workloads cannot collide on keys or auth state. */
+        setenv("QIHSE_DATA_DIR", data_dir, 1);
+        /* Disjoint loopback port block so daemon-spawning workloads can run
+         * concurrently: node/bus ports for the cluster smokes, plus the CT
+         * drill's UDP bus block. */
+        char pbuf[64];
+        snprintf(pbuf, sizeof(pbuf), "%d", port_base);
+        setenv("QIHSE_NODE0_PORT", pbuf, 1);
+        snprintf(pbuf, sizeof(pbuf), "%d", port_base + 1);
+        setenv("QIHSE_NODE0_BUS_PORT", pbuf, 1);
+        snprintf(pbuf, sizeof(pbuf), "%d", port_base + 2);
+        setenv("QIHSE_NODE1_PORT", pbuf, 1);
+        snprintf(pbuf, sizeof(pbuf), "%d", port_base + 3);
+        setenv("QIHSE_NODE1_BUS_PORT", pbuf, 1);
+        snprintf(pbuf, sizeof(pbuf), "%d", port_base + 64);
+        setenv("QIHSE_CT_UDP_BASE", pbuf, 1);
         execvp(w->argv[0], w->argv);
         int err = errno;
         ssize_t ignored = write(exec_pipe[1], &err, sizeof(err));
@@ -742,33 +803,29 @@ static int run_workload(gold_workload_t* w, const char* capture_path,
 
     close(cap_fd);
     close(exec_pipe[1]);
+    sp->exec_fd = exec_pipe[0];
+    sp->status = 0;
+    sp->reaped = false;
+    sp->timed_out = false;
+    return 0;
+}
 
-    int exit_status = 0;
-    bool timed_out = false;
-    for (;;) {
-        pid_t r = waitpid(pid, &exit_status, WNOHANG);
-        if (r == pid) break;
-        if (r < 0 && errno != EINTR) {
-            w->status = GOLD_STATUS_ERROR;
-            w->detail = xstrdup("waitpid() failed");
-            close(exec_pipe[0]);
-            return -1;
-        }
-        if (monotonic_seconds() - start > (double)w->timeout) {
-            timed_out = true;
-            kill(-pid, SIGKILL);
-            kill(pid, SIGKILL);
-            waitpid(pid, &exit_status, 0);
-            break;
-        }
-        struct timespec nap = {0, 10 * 1000 * 1000};   /* 10 ms */
-        nanosleep(&nap, NULL);
+static void finish_workload(gold_workload_t* w, gold_spawn_t* sp,
+                            const char* capture_path, char** out_output) {
+    int exit_status;
+    if (sp->pid <= 0) return; /* spawn failed; status already recorded */
+    if (!sp->reaped) {
+        pid_t r = waitpid(sp->pid, &sp->status, 0);
+        if (r != sp->pid) sp->status = 0;
+        sp->reaped = true;
     }
-    w->seconds = monotonic_seconds() - start;
+    exit_status = sp->status;
+    w->seconds = sp->end > 0 ? sp->end - sp->start
+                             : monotonic_seconds() - sp->start;
 
     int exec_errno = 0;
-    ssize_t got = read(exec_pipe[0], &exec_errno, sizeof(exec_errno));
-    close(exec_pipe[0]);
+    ssize_t got = read(sp->exec_fd, &exec_errno, sizeof(exec_errno));
+    close(sp->exec_fd);
 
     if (out_output) {
         size_t len = 0;
@@ -776,12 +833,12 @@ static int run_workload(gold_workload_t* w, const char* capture_path,
         *out_output = text ? text : xstrdup("");
     }
 
-    if (timed_out) {
+    if (sp->timed_out) {
         w->status = GOLD_STATUS_TIMEOUT;
         char buf[128];
         snprintf(buf, sizeof(buf), "killed after %lds", w->timeout);
         w->detail = xstrdup(buf);
-        return 0;
+        return;
     }
     if (got == (ssize_t)sizeof(exec_errno)) {
         w->status = GOLD_STATUS_ERROR;
@@ -789,7 +846,7 @@ static int run_workload(gold_workload_t* w, const char* capture_path,
         snprintf(buf, sizeof(buf), "cannot run '%s': %s",
                  w->argv[0], strerror(exec_errno));
         w->detail = xstrdup(buf);
-        return -1;
+        return;
     }
     if (WIFSIGNALED(exit_status)) {
         w->exit_code = 128 + WTERMSIG(exit_status);
@@ -804,7 +861,6 @@ static int run_workload(gold_workload_t* w, const char* capture_path,
     } else {
         w->exit_code = -1;
     }
-    return 0;
 }
 
 /* The first line of output containing `needle`, heap allocated. */
@@ -1101,8 +1157,89 @@ int main(int argc, char** argv) {
     char capture_path[128];
     snprintf(capture_path, sizeof(capture_path),
              "tests/gold/.tmp/gold-runner-%ld.out", (long)getpid());
+    (void)capture_path; /* legacy single capture superseded by per-workload files */
 
-    /* Run every workload, grouped by area. */
+    /* Parallel phase: spawn every workload with an isolated capture file and
+     * data directory, reap concurrently with per-workload timeouts, then
+     * classify and print in pack order. */
+    size_t nw = pack.n_workloads ? pack.n_workloads : 1u;
+    gold_spawn_t* spawns = (gold_spawn_t*)calloc(nw, sizeof(gold_spawn_t));
+    if (!spawns) {
+        fprintf(stderr, "gold_runner: out of memory\n");
+        return 1;
+    }
+    /* Serial phase: daemon-spawning workloads (serial=1) run one at a time
+     * so their fixed ports and cluster state never collide. */
+    for (size_t i = 0; i < pack.n_workloads; i++) {
+        if (!pack.workloads[i].serial_only) continue;
+        char cap[192], datadir[192];
+        snprintf(cap, sizeof(cap), "tests/gold/.tmp/gold-runner-%ld-%zu.out",
+                 (long)getpid(), i);
+        snprintf(datadir, sizeof(datadir), "tests/gold/.tmp/gold-data-%ld-%zu",
+                 (long)getpid(), i);
+        (void)mkdir(datadir, 0700);
+        if (spawn_workload(&pack.workloads[i], cap, datadir, &spawns[i],
+                           15000 + (int)i * 256) != 0) {
+            pack.workloads[i].status = GOLD_STATUS_ERROR;
+            continue;
+        }
+        pid_t r = waitpid(spawns[i].pid, &spawns[i].status, 0);
+        if (r != spawns[i].pid) spawns[i].status = 0;
+        spawns[i].reaped = true;
+        spawns[i].end = monotonic_seconds();
+        pack.workloads[i].seconds = spawns[i].end - spawns[i].start;
+    }
+
+    /* Parallel phase: the remaining workloads run concurrently, each with an
+     * isolated capture file and data directory. */
+    for (size_t i = 0; i < pack.n_workloads; i++) {
+        if (spawns[i].reaped || spawns[i].pid > 0) continue;
+        char cap[192], datadir[192];
+        snprintf(cap, sizeof(cap), "tests/gold/.tmp/gold-runner-%ld-%zu.out",
+                 (long)getpid(), i);
+        snprintf(datadir, sizeof(datadir), "tests/gold/.tmp/gold-data-%ld-%zu",
+                 (long)getpid(), i);
+        (void)mkdir(datadir, 0700);
+        if (spawn_workload(&pack.workloads[i], cap, datadir, &spawns[i],
+                           15000 + (int)i * 256) != 0)
+            pack.workloads[i].status = GOLD_STATUS_ERROR;
+    }
+    size_t remaining = 0u;
+    for (size_t i = 0; i < pack.n_workloads; i++)
+        if (!spawns[i].reaped && spawns[i].pid > 0) remaining++;
+    while (remaining != 0u) {
+        for (size_t i = 0; i < pack.n_workloads; i++) {
+            gold_spawn_t* sp = &spawns[i];
+            if (sp->reaped || sp->pid <= 0) continue;
+            pid_t r = waitpid(sp->pid, &sp->status, WNOHANG);
+            if (r == sp->pid) {
+                sp->reaped = true;
+                sp->end = monotonic_seconds();
+                pack.workloads[i].seconds = sp->end - sp->start;
+                remaining--;
+            } else if (r < 0 && errno != EINTR) {
+                sp->reaped = true;
+                sp->end = sp->start;
+                remaining--;
+            } else if (monotonic_seconds() - sp->start >
+                       (double)pack.workloads[i].timeout) {
+                sp->timed_out = true;
+                kill(-sp->pid, SIGKILL);
+                kill(sp->pid, SIGKILL);
+                waitpid(sp->pid, &sp->status, 0);
+                sp->reaped = true;
+                sp->end = monotonic_seconds();
+                pack.workloads[i].seconds = sp->end - sp->start;
+                remaining--;
+            }
+        }
+        if (remaining != 0u) {
+            struct timespec nap = {0, 10 * 1000 * 1000};   /* 10 ms */
+            nanosleep(&nap, NULL);
+        }
+    }
+
+    /* Run every workload, grouped by area (collection and reporting only). */
     for (size_t a = 0; a < pack.n_areas; a++) {
         gold_area_t* area = &pack.areas[a];
         printf("\n%s  %s\n", area->id, area->desc);
@@ -1110,16 +1247,24 @@ int main(int argc, char** argv) {
             gold_workload_t* w = &pack.workloads[i];
             if (strcmp(w->area, area->id) != 0) continue;
 
+            char cap[192];
+            snprintf(cap, sizeof(cap), "tests/gold/.tmp/gold-runner-%ld-%zu.out",
+                     (long)getpid(), i);
             char* output = NULL;
-            if (run_workload(w, capture_path, &output) == 0)
+            finish_workload(w, &spawns[i], cap, &output);
+            if (w->status == GOLD_STATUS_PENDING)
                 classify_workload(w, output);
-            else if (w->status == GOLD_STATUS_PENDING)
-                w->status = GOLD_STATUS_ERROR;
 
             printf("  [%-10s] %-30s %6.2fs  %s\n", status_name(w->status),
                    w->id, w->seconds, w->command);
             if (w->detail && *w->detail)
                 print_indented_lines(w->detail, "      ");
+            if ((w->status == GOLD_STATUS_FAIL || w->status == GOLD_STATUS_ERROR ||
+                 w->status == GOLD_STATUS_TIMEOUT) && output && *output) {
+                printf("      full failing workload output (max %u bytes):\n",
+                       GOLD_MAX_OUTPUT);
+                print_indented_lines(output, "      ");
+            }
             if (w->ref) printf("      ref: %s\n", w->ref);
             free(output);
         }
@@ -1151,6 +1296,18 @@ int main(int argc, char** argv) {
             printf(")\n");
         }
     }
+
+    /* Retire the per-workload capture files and data directories. */
+    for (size_t i = 0; i < pack.n_workloads; i++) {
+        char cap[192], datadir[192];
+        snprintf(cap, sizeof(cap), "tests/gold/.tmp/gold-runner-%ld-%zu.out",
+                 (long)getpid(), i);
+        snprintf(datadir, sizeof(datadir), "tests/gold/.tmp/gold-data-%ld-%zu",
+                 (long)getpid(), i);
+        unlink(cap);
+        remove_recursive(datadir);
+    }
+    free(spawns);
 
     /* Coverage gaps. */
     if (pack.n_gaps) {

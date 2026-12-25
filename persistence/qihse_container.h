@@ -180,10 +180,18 @@ bool qihse_ctr_flush(qihse_container_t* ctr,
  * Append `size` bytes at the end of the WAL section, extending the
  * section. V1 containers are atomically upgraded to V2 on their first WAL
  * mutation. V2 derives WAL length from EOF, so append does not rewrite section
- * metadata. WAL record checksums are NOT cryptographic authentication.
+ * metadata. This helper does not authenticate WAL; vector WAL v2 callers
+ * must independently MAC each record with qihse_ctr_wal_record_mac.
  * Does NOT fsync; caller is responsible.
  */
 bool qihse_ctr_wal_append(qihse_container_t* ctr, const void* data, size_t size);
+
+/* Domain-separated WAL v2 record MAC, keyed by the same verified container key.
+ * The zero test key is available only under explicit insecure-container opt-in. */
+bool qihse_ctr_wal_record_mac(const void* record, size_t size, uint8_t out[48]);
+/* Verify a record against the container key using bounded streaming I/O. */
+bool qihse_ctr_wal_record_verify_at(const qihse_container_t* ctr, uint64_t offset,
+                                    uint64_t size, const uint8_t expected[48]);
 
 /*
  * Truncate the WAL section to `new_length` bytes. V2 truncates the file because

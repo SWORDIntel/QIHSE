@@ -3,6 +3,7 @@
 #endif
 #include "qihse_container_keys_fixture.h"
 #include "qihse_vector_db.h"
+#include "persistence/qihse_vector_store.h"
 #include "qihse_auth.h"
 #include "qihse_audit.h"
 #include <assert.h>
@@ -34,27 +35,29 @@ static void query_mode(qihse_vector_db_t db, qihse_vector_db_query_mode_t mode,
     assert(n == 1 && result[0].id == expected_id);
 }
 
-static qihse_vector_db_t seed(const char* path) {
+/* Derived candidate indexes (graph, INT8, binary) are ephemeral-only under the
+ * principal-bound persistence model: build and exercise them on an in-memory
+ * handle so the raw builder calls remain raw. */
+static qihse_vector_db_t seed_ephemeral(void) {
     const float vectors[] = {1.0f, 0.0f, 0.0f, 1.0f};
     const uint64_t ids[] = {1u, 2u};
-    qihse_vector_db_t db = qihse_vector_db_create(QIHSE_VECTOR_DB_INMEMORY, NULL, path);
+    qihse_vector_db_t db = qihse_vector_db_create(QIHSE_VECTOR_DB_INMEMORY, NULL, NULL);
     assert(db);
     if (!qihse_vector_db_add_vectors(db, vectors, 2u, 2u, ids, NULL, NULL)) {
         perror("add_vectors");
         abort();
     }
-    assert(qihse_vector_db_flush(db));
     assert(qihse_vector_db_build_graph(db, 2u, 8u));
     assert(qihse_vector_db_build_int8(db));
     assert(qihse_vector_db_build_binary(db));
     return db;
 }
 
-static void test_mutation_invalidates_candidate_indexes(const char* path) {
+static void test_mutation_invalidates_candidate_indexes(void) {
     const float nearest[] = {0.8f, 0.6f};
     const float updated[] = {0.8f, 0.6f};
     const uint64_t id = 3u;
-    qihse_vector_db_t db = seed(path);
+    qihse_vector_db_t db = seed_ephemeral();
     assert(qihse_vector_db_add_vectors(db, nearest, 1u, 2u, &id, NULL, NULL));
     query_mode(db, QIHSE_VDB_QUERY_GRAPH, nearest, id);
     query_mode(db, QIHSE_VDB_QUERY_INT8, nearest, id);
@@ -65,26 +68,58 @@ static void test_mutation_invalidates_candidate_indexes(const char* path) {
     query_mode(db, QIHSE_VDB_QUERY_GRAPH, updated, 1u);
     query_mode(db, QIHSE_VDB_QUERY_INT8, updated, 1u);
     query_mode(db, QIHSE_VDB_QUERY_BINARY, updated, 1u);
+    qihse_vector_db_destroy(db);
+}
+
+/* File-backed persistence is principal-bound: every lifecycle call uses the
+ * operator principal, and a destroy leaves committed mutations in WAL for the
+ * next authenticated open to replay. */
+static void test_wal_freshness(const char* path) {
+    const float vectors[] = {1.0f, 0.0f, 0.0f, 1.0f};
+    const uint64_t ids[] = {1u, 2u};
+    const float nearest[] = {0.8f, 0.6f};
+    const float updated[] = {0.8f, 0.6f};
+    const uint64_t id = 3u;
+    qihse_vector_db_t db = qihse_vector_db_create_user(QIHSE_VECTOR_DB_INMEMORY,
+                                                       NULL, path, operator_user);
+    assert(db);
+    if (!qihse_vector_db_add_vectors_user(db, operator_user, vectors, 2u, 2u,
+                                          ids, NULL, NULL,
+                                          QIHSE_CLASS_UNCLASSIFIED, QIHSE_SCI_NONE)) {
+        perror("add_vectors_user");
+        abort();
+    }
+    assert(qihse_vector_db_flush_user(db, operator_user));
+    assert(qihse_vector_db_add_vectors_user(db, operator_user, nearest, 1u, 2u,
+                                            &id, NULL, NULL,
+                                            QIHSE_CLASS_UNCLASSIFIED, QIHSE_SCI_NONE));
+    assert(qihse_vector_db_delete_by_id_user(db, operator_user, id));
+    assert(qihse_vector_db_update_by_id_user(db, operator_user, 1u, updated,
+                                             2u, NULL, 0u));
     qihse_vector_db_destroy(db); /* leave committed mutation in WAL */
 
-    db = qihse_vector_db_open(QIHSE_VECTOR_DB_INMEMORY, NULL, path,
-                              QIHSE_VDB_OPEN_FILE_BACKED);
+    db = qihse_vector_db_open_user(QIHSE_VECTOR_DB_INMEMORY, NULL, path,
+                                   QIHSE_VDB_OPEN_FILE_BACKED, operator_user);
     assert(db);
-    query_mode(db, QIHSE_VDB_QUERY_GRAPH, updated, 1u);
-    query_mode(db, QIHSE_VDB_QUERY_INT8, updated, 1u);
     float loaded[2];
     size_t loaded_dims = 0;
     assert(!qihse_vector_db_get_vector_by_id_user(db, operator_user, id,
                                                   loaded, &loaded_dims));
-    assert(qihse_vector_db_flush(db));
+    assert(qihse_vector_db_get_vector_by_id_user(db, operator_user, 1u,
+                                                 loaded, &loaded_dims));
+    assert(loaded_dims == 2u && loaded[0] == updated[0] && loaded[1] == updated[1]);
+    assert(qihse_vector_db_flush_user(db, operator_user));
     qihse_vector_db_destroy(db);
 }
 
+/* Derived sidecars are in-memory on a read-only file-backed handle: the
+ * builds succeed and leave the container bytes and mtime untouched. */
 static void test_read_only_build_is_ephemeral(const char* path) {
     struct stat before, after;
     assert(stat(path, &before) == 0);
-    qihse_vector_db_t db = qihse_vector_db_open(QIHSE_VECTOR_DB_INMEMORY, NULL, path,
-        QIHSE_VDB_OPEN_FILE_BACKED | QIHSE_VDB_OPEN_READ_ONLY | QIHSE_VDB_OPEN_MMAP);
+    qihse_vector_db_t db = qihse_vector_db_open_user(QIHSE_VECTOR_DB_INMEMORY, NULL,
+        path, QIHSE_VDB_OPEN_FILE_BACKED | QIHSE_VDB_OPEN_READ_ONLY | QIHSE_VDB_OPEN_MMAP,
+        operator_user);
     assert(db);
     assert(qihse_vector_db_build_graph(db, 2u, 8u));
     assert(qihse_vector_db_build_int8(db));
@@ -117,12 +152,13 @@ int main(void) {
     assert(operator_user);
     char path[256];
     assert(snprintf(path, sizeof(path), "%s/vector.qdb", root) < (int)sizeof(path));
-    test_mutation_invalidates_candidate_indexes(path);
+    test_wal_freshness(path);
     test_read_only_build_is_ephemeral(path);
+    test_mutation_invalidates_candidate_indexes();
     qihse_auth_shutdown_rate_limiter();
     qihse_auth_shutdown_volume_limiter();
     qihse_audit_shutdown();
     assert(nftw(root, remove_entry, 16, FTW_DEPTH | FTW_PHYS) == 0);
-    puts("PASS derived vector index invalidation, WAL freshness, and readonly builds");
+    puts("PASS derived vector index invalidation, WAL freshness, and read-only ephemeral builds");
     return 0;
 }

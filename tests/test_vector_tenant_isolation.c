@@ -236,9 +236,9 @@ int main(void) {
         const float* vecs[3] = { t7_vec, commons_vec, t8_vec };
         const void* meta[3] = { tag7, tagc, tag8 };
         const size_t sizes[3] = { strlen(tag7), strlen(tagc), strlen(tag8) };
-        assert(qihse_vector_db_upsert_by_ids(vdb, ids, vecs[0], 1u, 2u, &meta[0], &sizes[0], NULL, NULL));
-        assert(qihse_vector_db_upsert_by_ids(vdb, &ids[1], vecs[1], 1u, 2u, &meta[1], &sizes[1], NULL, NULL));
-        assert(qihse_vector_db_upsert_by_ids(vdb, &ids[2], vecs[2], 1u, 2u, &meta[2], &sizes[2], NULL, NULL));
+        assert(qihse_vector_db_upsert_by_ids_user(vdb, operator_user, ids, vecs[0], 1u, 2u, &meta[0], &sizes[0], NULL, NULL));
+        assert(qihse_vector_db_upsert_by_ids_user(vdb, operator_user, &ids[1], vecs[1], 1u, 2u, &meta[1], &sizes[1], NULL, NULL));
+        assert(qihse_vector_db_upsert_by_ids_user(vdb, operator_user, &ids[2], vecs[2], 1u, 2u, &meta[2], &sizes[2], NULL, NULL));
     }
 
     float probe[2] = { 0.9f, 0.1f }; /* exact match to tenant 7's vector */

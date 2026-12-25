@@ -216,7 +216,7 @@ int main(void) {
         qihse_index_row_t row;
         memset(&row, 0, sizeof(row));
         row.vector_id = 444u;
-        row.row_flags = QIHSE_ROW_F_LIVE;
+        row.row_flags = QIHSE_ROW_F_LIVE | QIHSE_ROW_F_LABELLED;
         row.commit_generation = 1u;
         row.classification = QIHSE_CLASS_SECRET;
         row.sci_compartment = QIHSE_SCI_SI;
@@ -229,10 +229,10 @@ int main(void) {
         flush.row_count = 1u;
         flush.vectors = initial_vector;
         flush.vector_bytes = sizeof(initial_vector);
-        assert(qihse_vector_store_flush(path, &flush));
-        qihse_vector_db_t protected_vdb = qihse_vector_db_open(
+        assert(qihse_vector_store_flush_user(path, op, &flush));
+        qihse_vector_db_t protected_vdb = qihse_vector_db_open_user(
             QIHSE_VECTOR_DB_INMEMORY, NULL, path,
-            QIHSE_VDB_OPEN_FILE_BACKED);
+            QIHSE_VDB_OPEN_FILE_BACKED, op);
         assert(protected_vdb != NULL);
         qihse_resp_server_config_t protected_cfg;
         qihse_resp_server_config_init(&protected_cfg);
@@ -260,7 +260,7 @@ int main(void) {
         assert(strstr(reply, "$-1\r\n") != NULL && strstr(reply, "5\r\n") == NULL);
         g_server = prior_server;
         qihse_resp_server_destroy(protected_server);
-        assert(qihse_vector_db_close(protected_vdb));
+        assert(qihse_vector_db_close_user(protected_vdb, op));
         unlink(path);
         printf("PASS resp VECSET: protected mutation denied to low user and retained for Operator\n");
     }

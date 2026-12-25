@@ -64,19 +64,20 @@ static int contains(const uint64_t* ids, size_t n, uint64_t id) {
 }
 
 static qihse_vector_db_t build_protected_vector_db(const char* path,
-                                                   const uint64_t ids[2]) {
+                                                   const uint64_t ids[2],
+                                                   qihse_user_t* op) {
     qihse_index_row_t rows[2];
     memset(rows, 0, sizeof rows);
     rows[0].vector_id = ids[0];
     rows[0].vector_offset = 0u;
     rows[0].commit_generation = 1u;
-    rows[0].row_flags = QIHSE_ROW_F_LIVE;
+    rows[0].row_flags = QIHSE_ROW_F_LIVE | QIHSE_ROW_F_LABELLED;
     rows[0].classification = QIHSE_CLASS_UNCLASSIFIED;
     rows[0].sci_compartment = QIHSE_SCI_NONE;
     rows[1].vector_id = ids[1];
     rows[1].vector_offset = DIMS * sizeof(float);
     rows[1].commit_generation = 1u;
-    rows[1].row_flags = QIHSE_ROW_F_LIVE;
+    rows[1].row_flags = QIHSE_ROW_F_LIVE | QIHSE_ROW_F_LABELLED;
     rows[1].classification = QIHSE_CLASS_SECRET;
     rows[1].sci_compartment = QIHSE_SCI_SI;
     const float vectors[2 * DIMS] = {
@@ -91,9 +92,9 @@ static qihse_vector_db_t build_protected_vector_db(const char* path,
     flush.row_count = 2u;
     flush.vectors = vectors;
     flush.vector_bytes = sizeof vectors;
-    assert(qihse_vector_store_flush(path, &flush));
-    qihse_vector_db_t db = qihse_vector_db_open(
-        QIHSE_VECTOR_DB_INMEMORY, NULL, path, QIHSE_VDB_OPEN_FILE_BACKED);
+    assert(qihse_vector_store_flush_user(path, op, &flush));
+    qihse_vector_db_t db = qihse_vector_db_open_user(
+        QIHSE_VECTOR_DB_INMEMORY, NULL, path, QIHSE_VDB_OPEN_FILE_BACKED, op);
     assert(db != NULL);
     return db;
 }
@@ -106,6 +107,7 @@ int main(void) {
 }
     (void)setenv("QIHSE_ALLOW_INSECURE_CONTAINER", "1", 0);
     qihse_auth_init();
+    assert(qihse_auth_bootstrap_operator("GraphVectorOperatorPass1!"));
     qihse_user_t* op = qihse_auth_get_user(0);
     assert(op != NULL);
     assert(setenv("QIHSE_ALLOW_INSECURE_CONTAINER", "1", 0) == 0 || errno == EEXIST);
@@ -344,7 +346,7 @@ int main(void) {
         assert(qihse_graph_edge_create(protected_graph, "PROTECTED",
             protected_ids[0], protected_ids[1], NULL, NULL, 0u) != 0u);
         qihse_vector_db_t protected_vdb = build_protected_vector_db(
-            path, protected_ids);
+            path, protected_ids, op);
         qihse_user_t* low = qihse_auth_create_user(op, 74u,
             QIHSE_ROLE_ANALYST, 0u, 0u, "GraphLowPass123!", false);
         qihse_user_t* no_sci = qihse_auth_create_user(op, 75u,
