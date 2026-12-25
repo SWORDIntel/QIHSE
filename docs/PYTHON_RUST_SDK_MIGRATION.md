@@ -252,6 +252,16 @@ principal-bound, with Python routed through the same typed APIs:
   server-pinned Operator QKP session (`CLUSTER NODES`, `DBSIZE`, scoped
   SET/GET/DEL on owned slots). `qihse-fan-agent` and `qihse-studio` restarted
   onto the new library. Other owners untouched (owner-only scope).
+- **Rollout (T320 owner C, 2026-12-25):** clean clone `4f4ff24b` at
+  `/opt/qihse-upgrade-4f4ff24b`, host-native `make build-native`; owner C
+  runtime is the maintenance-package exec path into `/opt/qihse-data/{bin,lib}`
+  — installed daemon `f82bded9…`, lib `72645717…` (previous lib backed up as
+  `libqihse.so.bak-20261225`), admin-cli `9fffafb8…`; previous runtime also
+  kept at `/opt/qihse-releases/rolling-4f4ff24b-t320/`. Owner unit manifest
+  check passed; `qihse-node1` restarted and verified over an authenticated
+  server-pinned Operator QKP session (`CLUSTER NODES`, `DBSIZE` 59238, scoped
+  SET/GET/DEL on owned slots 5461–10921); `qihse-fan-agent` restarted onto the
+  new library.
 
 Until the inventory, per-surface security and behavior evidence, matched
 export, full suite and explicit local switch/rollback approval are complete,
