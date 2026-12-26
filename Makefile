@@ -1866,7 +1866,7 @@ GOLD_WORKLOAD_BINS := $(shell sed -n '/^[[:space:]]*#/d; s/.*[[:space:]]bin=\([^
 # parallel lane, so they ride the suite's serial lane instead of make's -j60
 # prerequisite graph (which would run them concurrently with test-parallel).
 .PHONY: test-serial test-parallel test-parallel-runner
-test: test-parallel
+test: test-parallel test-ct1-recovery-host-auth test-ct1-source-hold-resp test-ct-target-epoch-fence test-ct1-target-disposition test-ct1-target-disposition-resp test-ct-source-floor test-ct1-source-floor-resp
 test-serial: test-ct1-recovery-host-auth test-ct1-source-hold-resp test-ct-target-epoch-fence test-ct1-target-disposition test-ct1-target-disposition-resp test-ct-source-floor test-ct1-source-floor-resp
 test-parallel-runner:
 	PYTHONPATH=tests python3 -m unittest -v test_parallel_suite test_gold_parallel
